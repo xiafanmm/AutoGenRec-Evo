@@ -48,3 +48,19 @@
 | **4×4090（可选冲刺）** | 24–36h 极限交付 | 非必需 | ~148 h / 159.8 元 | ~0.8–1.4 天 | 提速 ~3.2×；批内 4 路同源假设降低前期 Reflection 收益（+14% 损耗） |
 
 **明确结论**：**不需要为显存开启多卡**。当前 19.3M 模型全程可在单卡 24G RTX 4090 稳妥跑完且预算仅占 ~70%（140.4 / 200 元）。**强烈建议默认全程单卡 24G 执行**；仅在项目所有者明确要求将墙钟时间压至 36 小时内时，再审批开启 2×/4×4090 并发（且必须保证 `num_workers <= GPU 数`）。
+
+---
+
+## 5. commit `35631d6` 复核结论：**READY**
+
+已完成 `xiafan/算法实现`（`35631d6`）合入 `xiafan/线上` 后的逐项复核，全部高危项已闭环，满足单卡 24G 安全上线标准：
+
+| 复核项 | 落位验证（`35631d6`） | 修正后单卡 24G 评估 | 状态 |
+| :--- | :--- | :--- | :--- |
+| **O1 默认单卡与超时** | `p1_kuairand_4090.yaml` 已改 `num_workers: 1`、`timeout_seconds: 1200` | 消除单卡 4 并发 OOM 隐患；与 `deploy/run_single_4090_p0_p1.sh` 完全对齐 | **PASS** |
+| **O2 bf16 + 梯度累积** | `models/utils.py` 新增 `amp_autocast_context`（CUDA `bf16`）；SFT 改为 `bs=128, grad_accum=2`；DPO/GRPO 均接入 `bf16` + `grad_accum=2` | GenRec-SFT 峰值由 17.5–21.5 GB 降至 **~5.5–7.0 GB**；DPO 降至 **~3.0–4.0 GB**（余量 >15 GB） | **PASS** |
+| **O3 批量 GRPO Rollout** | `posttrain/reward.py` 实现 `_sample_branch_batched_from_trie`（4 步批量 KV-cache 解码）与 `compute_slate_logprobs_batch` | 单用户前向由 ~416 次降至 9 次批量调用；GRPO 峰值 **~2.5–3.5 GB**，单轮耗时压至 ~3–6 分钟（远低于 1200s 熔断） | **PASS** |
+| **部署脚本与安全校验** | `deploy/check_gpu_env.py` 与 `deploy/run_single_4090_p0_p1.sh` 语法及配置键全兼容；`eval_locked` SHA256 与 P1 13 项单测全通过 | 可直接上卡执行 `bash deploy/run_single_4090_p0_p1.sh` | **PASS** |
+
+**最终放行状态**：**READY（准予单卡 24G RTX 4090 上线执行）**。
+
