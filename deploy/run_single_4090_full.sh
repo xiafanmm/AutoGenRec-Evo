@@ -11,10 +11,12 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
 # 默认参数
+PROFILE="${PROFILE:-24g}" # 24g (RTX 4090) | 8g (RTX 5060 Ti 8GB)
 STAGE="${STAGE:-all}" # preflight | p0 | p1 | p2 | report | all
-P0_CONFIG="${P0_CONFIG:-configs/p0_kuairand_4090.yaml}"
-P1_CONFIG="${P1_CONFIG:-configs/p1_kuairand_4090.yaml}"
-P2_CONFIG="${P2_CONFIG:-configs/p2_kuairand_4090.yaml}"
+P0_CONFIG="${P0_CONFIG:-}"
+P1_CONFIG="${P1_CONFIG:-}"
+P2_CONFIG="${P2_CONFIG:-}"
+MIN_VRAM_GB="${MIN_VRAM_GB:-}"
 P1_ROUNDS="${P1_ROUNDS:-60}"
 P2_STAGES="${P2_STAGES:-all}"            # 传给 run_p2_ablations.py --stages
 P2_SEEDS="${P2_SEEDS:-42,1024,2026}"     # 3-seed 默认配置
@@ -23,14 +25,15 @@ MAX_GPU_HOURS="${MAX_GPU_HOURS:-150.0}"  # 预留 ~35h 调试缓冲（硬上限 
 MOCK_LLM="${MOCK_LLM:-0}"
 FORCE_RERUN="${FORCE_RERUN:-0}"
 RESET_STATE="${RESET_STATE:-0}"
-STATE_DIR="${STATE_DIR:-artifacts/kuairand_4090/.run_state}"
-P2_OUT_DIR="${P2_OUT_DIR:-artifacts/kuairand_4090/p2_ablation}"
+STATE_DIR="${STATE_DIR:-}"
+P2_OUT_DIR="${P2_OUT_DIR:-}"
 FIGURES_DIR="${FIGURES_DIR:-reports/figures}"
-PRICE_PER_GPU_HOUR="1.08"
+PRICE_PER_GPU_HOUR="${PRICE_PER_GPU_HOUR:-}"
 
 usage() {
   cat <<EOF
 用法: bash deploy/run_single_4090_full.sh [选项]
+  --profile <24g|8g>     显存档位：24g (RTX 4090, 默认) 或 8g (RTX 5060 Ti 8GB)
   --stage <preflight|p0|p1|p2|report|all>  执行阶段 (默认: all)
   --p1-rounds <N>        P1 Auto Research 主探索轮数 (默认: 60)
   --p2-stages <list>     P2 跑批子集，如 b0,b1,b2_dpo,b2_grpo 或 all (默认: all)
@@ -46,6 +49,7 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --profile) PROFILE="$2"; shift 2 ;;
     --stage) STAGE="$2"; shift 2 ;;
     --p1-rounds) P1_ROUNDS="$2"; shift 2 ;;
     --p2-stages) P2_STAGES="$2"; shift 2 ;;
@@ -60,8 +64,35 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+case "${PROFILE}" in
+  24g)
+    P0_CONFIG="${P0_CONFIG:-configs/p0_kuairand_4090.yaml}"
+    P1_CONFIG="${P1_CONFIG:-configs/p1_kuairand_4090.yaml}"
+    P2_CONFIG="${P2_CONFIG:-configs/p2_kuairand_4090.yaml}"
+    MIN_VRAM_GB="${MIN_VRAM_GB:-22.0}"
+    STATE_DIR="${STATE_DIR:-artifacts/kuairand_4090/.run_state}"
+    P2_OUT_DIR="${P2_OUT_DIR:-artifacts/kuairand_4090/p2_ablation}"
+    P1_TRAJ_PATH="artifacts/kuairand_4090/p1_runs/trajectory.jsonl"
+    PRICE_PER_GPU_HOUR="${PRICE_PER_GPU_HOUR:-1.08}"
+    ;;
+  8g)
+    P0_CONFIG="${P0_CONFIG:-configs/p0_kuairand_8g.yaml}"
+    P1_CONFIG="${P1_CONFIG:-configs/p1_kuairand_8g.yaml}"
+    P2_CONFIG="${P2_CONFIG:-configs/p2_kuairand_8g.yaml}"
+    MIN_VRAM_GB="${MIN_VRAM_GB:-7.0}"
+    STATE_DIR="${STATE_DIR:-artifacts/kuairand_8g/.run_state}"
+    P2_OUT_DIR="${P2_OUT_DIR:-artifacts/kuairand_8g/p2_ablation}"
+    P1_TRAJ_PATH="artifacts/kuairand_8g/p1_runs/trajectory.jsonl"
+    PRICE_PER_GPU_HOUR="${PRICE_PER_GPU_HOUR:-0.00}"
+    ;;
+  *)
+    echo "[ERROR] 无效 --profile: ${PROFILE}（仅支持 24g 或 8g）" >&2
+    exit 1
+    ;;
+esac
+
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
-LOG_DIR="${REPO_ROOT}/logs/single_4090_full_${TS}"
+LOG_DIR="${REPO_ROOT}/logs/single_${PROFILE}_full_${TS}"
 mkdir -p "${LOG_DIR}" "${STATE_DIR}"
 TIMING_LOG="${LOG_DIR}/stage_timings.log"
 RUN_START_TS="$(date +%s)"
@@ -129,7 +160,7 @@ run_stage_with_checkpoint() {
 }
 
 do_preflight() {
-  run_logged "00_preflight.log" uv run python deploy/check_gpu_env.py --config "${P2_CONFIG}" --min-vram-gb 22.0
+  run_logged "00_preflight.log" uv run python deploy/check_gpu_env.py --config "${P2_CONFIG}" --min-vram-gb "${MIN_VRAM_GB}"
 }
 
 do_p0() {
@@ -159,9 +190,8 @@ do_p1_research() {
       --num-workers 1 \
       --max-gpu-hours "${MAX_GPU_HOURS}" \
       "${extra[@]}"
-  local traj="artifacts/kuairand_4090/p1_runs/trajectory.jsonl"
-  if [[ -f "${traj}" ]]; then
-    run_logged "09_p1_replay.log" uv run python -m agent_harness.replay --trajectory "${traj}"
+  if [[ -f "${P1_TRAJ_PATH}" ]]; then
+    run_logged "09_p1_replay.log" uv run python -m agent_harness.replay --trajectory "${P1_TRAJ_PATH}"
   fi
 }
 
