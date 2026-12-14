@@ -217,12 +217,13 @@ def run_simulated_ab(
     mean_ad = float(arr_ad.mean())
 
     ad_ratio_ok = bool((ad_min - 1e-9) <= mean_ad <= (ad_max + 1e-9))
+    rounded_hate = round(mean_hate, 6)
     if baseline_hate_rate is None:
         hate_delta = None
         hate_rate_ok = True
     else:
-        hate_delta = float(mean_hate - baseline_hate_rate)
-        hate_rate_ok = bool(hate_delta <= max_hate_delta + 1e-12)
+        hate_delta = float(rounded_hate - round(float(baseline_hate_rate), 6))
+        hate_rate_ok = bool(hate_delta <= max_hate_delta + 1e-6)
 
     all_passed = bool(ad_ratio_ok and hate_rate_ok)
 

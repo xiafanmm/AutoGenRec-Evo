@@ -1,13 +1,14 @@
-"""Lightweight Decoder-only Transformer for Generative Mix-Ranking (GenRec-SFT)."""
+"""Lightweight Decoder-only Transformer for Generative Mix-Ranking (GenRec-SFT) with KV-cache."""
 
 from __future__ import annotations
 
-import math
-from typing import Optional
+from typing import List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+KVCache = List[Tuple[torch.Tensor, torch.Tensor]]
 
 
 class RMSNorm(nn.Module):
@@ -44,7 +45,12 @@ class CausalSelfAttention(nn.Module):
         self.out_proj = nn.Linear(d_model, d_model, bias=False)
         self.dropout = dropout
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        past_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        use_cache: bool = False,
+    ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
         bsz, seq_len, dim = x.shape
         qkv = self.qkv(x).view(bsz, seq_len, 3, self.n_heads, self.head_dim)
         q, k, v = qkv.unbind(dim=2)
@@ -52,15 +58,24 @@ class CausalSelfAttention(nn.Module):
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
 
+        if past_kv is not None:
+            pk, pv = past_kv
+            k = torch.cat([pk, k], dim=2)
+            v = torch.cat([pv, v], dim=2)
+            is_causal = False if seq_len == 1 else True
+        else:
+            is_causal = True
+
+        present = (k, v) if use_cache else None
         y = F.scaled_dot_product_attention(
             q,
             k,
             v,
             dropout_p=self.dropout if self.training else 0.0,
-            is_causal=True,
+            is_causal=is_causal,
         )
         y = y.transpose(1, 2).contiguous().view(bsz, seq_len, dim)
-        return self.out_proj(y)
+        return self.out_proj(y), present
 
 
 class DecoderBlock(nn.Module):
@@ -72,10 +87,16 @@ class DecoderBlock(nn.Module):
         self.norm2 = RMSNorm(d_model)
         self.ffn = SwiGLU(d_model, d_ff, dropout)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.drop1(self.attn(self.norm1(x)))
+    def forward(
+        self,
+        x: torch.Tensor,
+        past_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        use_cache: bool = False,
+    ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
+        attn_out, present = self.attn(self.norm1(x), past_kv=past_kv, use_cache=use_cache)
+        x = x + self.drop1(attn_out)
         x = x + self.ffn(self.norm2(x))
-        return x
+        return x, present
 
 
 class GenRecDecoder(nn.Module):
@@ -106,7 +127,6 @@ class GenRecDecoder(nn.Module):
         )
         self.norm = RMSNorm(d_model)
         self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
-        # Weight tying
         self.lm_head.weight = self.token_emb.weight
 
         self.apply(self._init_weights)
@@ -124,9 +144,33 @@ class GenRecDecoder(nn.Module):
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
+    def forward_with_cache(
+        self,
+        input_ids: torch.Tensor,
+        past_kvs: Optional[KVCache] = None,
+    ) -> Tuple[torch.Tensor, KVCache]:
+        """Incremental forward pass with KV-cache for fast autoregressive beam decoding."""
+        bsz, seq_len = input_ids.shape
+        past_len = past_kvs[0][0].shape[2] if past_kvs is not None else 0
+        if past_len + seq_len > self.max_seq_len:
+            raise ValueError(
+                f"Sequence length {past_len + seq_len} exceeds max_seq_len={self.max_seq_len}"
+            )
+
+        pos = torch.arange(past_len, past_len + seq_len, device=input_ids.device).unsqueeze(0).expand(bsz, seq_len)
+        x = self.drop(self.token_emb(input_ids) + self.pos_emb(pos))
+        new_kvs: KVCache = []
+        for idx, block in enumerate(self.blocks):
+            pkv = past_kvs[idx] if past_kvs is not None else None
+            x, present = block(x, past_kv=pkv, use_cache=True)
+            assert present is not None
+            new_kvs.append(present)
+        logits = self.lm_head(self.norm(x))
+        return logits, new_kvs
+
     def forward(
         self, input_ids: torch.Tensor, targets: Optional[torch.Tensor] = None
-    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         bsz, seq_len = input_ids.shape
         if seq_len > self.max_seq_len:
             input_ids = input_ids[:, -self.max_seq_len :]
@@ -137,7 +181,7 @@ class GenRecDecoder(nn.Module):
         pos = torch.arange(seq_len, device=input_ids.device).unsqueeze(0).expand(bsz, seq_len)
         x = self.drop(self.token_emb(input_ids) + self.pos_emb(pos))
         for block in self.blocks:
-            x = block(x)
+            x, _ = block(x, past_kv=None, use_cache=False)
         logits = self.lm_head(self.norm(x))
 
         loss = None

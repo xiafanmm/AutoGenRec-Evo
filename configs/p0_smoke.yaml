@@ -25,7 +25,6 @@ rqvae:
   num_layers: 3
   codebook_size: 16
   commitment_cost: 0.25
-  ema_decay: 0.99
   batch_size: 64
   epochs: 25
   lr: 1.0e-3
@@ -64,7 +63,8 @@ genrec:
   top_k: 10
   beam_size: 16
   temperature: 1.0
-  length_penalty: 1.0
+  window_stride_items: 2
+  eval_batch_size: 32
   target_ad_slots: 2 # target ~0.15-0.20 ad ratio in top-10 slate (1-2 ads)
   ad_slot_min: 1
   ad_slot_max: 2

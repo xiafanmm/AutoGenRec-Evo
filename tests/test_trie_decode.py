@@ -4,7 +4,11 @@ import numpy as np
 import torch
 
 from models.genrec.model import GenRecDecoder
-from models.genrec.trie import SemanticIDTrie, trie_constrained_mix_decode
+from models.genrec.trie import (
+    SemanticIDTrie,
+    trie_constrained_mix_decode,
+    trie_constrained_mix_decode_batch,
+)
 from models.rqvae.train_rqvae import BOS_TOKEN_ID, assign_semantic_ids
 
 
@@ -51,3 +55,19 @@ def test_trie_constrained_mix_decode_valid_slate_and_ad_ratio() -> None:
     # Ensure ads are not placed consecutively
     for i in range(len(ad_flags) - 1):
         assert not (ad_flags[i] == 1 and ad_flags[i + 1] == 1)
+
+    # Batch KV-cached decoder must match single-user decoder exactly
+    batch_slates = trie_constrained_mix_decode_batch(
+        model=model,
+        user_contexts={0: ctx, 1: ctx},
+        trie=trie,
+        top_k=10,
+        beam_size=12,
+        tokens_per_item=5,
+        target_ad_slots=2,
+        ad_slot_min=1,
+        ad_slot_max=2,
+        device=torch.device("cpu"),
+    )
+    assert batch_slates[0] == slate
+    assert batch_slates[1] == slate

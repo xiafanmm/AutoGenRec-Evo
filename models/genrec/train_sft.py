@@ -15,28 +15,38 @@ from eval_locked.metrics import build_metrics_report, compute_offline_metrics
 from eval_locked.train_simulator import load_frozen_simulator
 from eval_locked.user_simulator import run_simulated_ab
 from models.genrec.model import GenRecDecoder
-from models.genrec.trie import SemanticIDTrie, trie_constrained_mix_decode
+from models.genrec.trie import SemanticIDTrie, trie_constrained_mix_decode_batch
 from models.rqvae.train_rqvae import BOS_TOKEN_ID, PAD_TOKEN_ID
 from models.utils import load_config, load_json, resolve_device, save_json, set_seed
 
 
 class SIDSequenceDataset(Dataset):
-    """Next-SID Prediction dataset constructed from chronological user histories."""
+    """Sliding-window Next-SID Prediction dataset from chronological user histories."""
 
     def __init__(
         self,
         sequences: List[List[int]],
         max_seq_len: int,
+        tokens_per_item: int = 5,
+        window_stride_items: int = 2,
         pad_token_id: int = PAD_TOKEN_ID,
     ) -> None:
         self.samples: List[Tuple[List[int], List[int]]] = []
+        stride_toks = max(1, window_stride_items) * tokens_per_item
         for seq in sequences:
             if len(seq) < 2:
                 continue
-            clipped = seq[-max_seq_len:]
-            inp = clipped[:-1]
-            tgt = clipped[1:]
-            self.samples.append((inp, tgt))
+            if len(seq) <= max_seq_len:
+                self.samples.append((seq[:-1], seq[1:]))
+            else:
+                # Slide item-aligned windows across full history and always include the tail window
+                starts = list(range(0, len(seq) - max_seq_len + 1, stride_toks))
+                last_start = len(seq) - max_seq_len
+                if not starts or starts[-1] != last_start:
+                    starts.append(last_start)
+                for st in starts:
+                    window = seq[st : st + max_seq_len]
+                    self.samples.append((window[:-1], window[1:]))
         self.max_len = max_seq_len - 1
         self.pad_token_id = pad_token_id
 
@@ -97,7 +107,12 @@ def train_and_evaluate_sft(
 
     train_df = pd.read_csv(data_dir / "train_interactions.csv")
     test_df = pd.read_csv(data_dir / "test_interactions.csv")
-    rand_df = pd.read_csv(data_dir / "rand_eval_interactions.csv")
+    rand_ope_path = data_dir / "rand_ope_interactions.csv"
+    rand_df = (
+        pd.read_csv(rand_ope_path)
+        if rand_ope_path.exists()
+        else pd.read_csv(data_dir / "rand_eval_interactions.csv")
+    )
     items_df = pd.read_csv(data_dir / "items.csv")
     user_features = np.load(data_dir / "user_features.npy")
     item_features = np.load(data_dir / "item_features.npy")
@@ -105,16 +120,29 @@ def train_and_evaluate_sft(
 
     max_hist_items = int(cfg["data"].get("max_history_len", 16))
     histories = _build_user_token_histories(
-        train_df, sid_payload["items"], max_history_items=max_hist_items, positive_only=True
+        train_df, sid_payload["items"], max_history_items=max_hist_items * 2, positive_only=True
     )
 
     gcfg = cfg["genrec"]
     max_seq_len = int(gcfg.get("max_seq_len", 128))
-    ds = SIDSequenceDataset(list(histories.values()), max_seq_len=max_seq_len)
+    ds = SIDSequenceDataset(
+        list(histories.values()),
+        max_seq_len=max_seq_len,
+        tokens_per_item=tokens_per_item,
+        window_stride_items=int(gcfg.get("window_stride_items", 2)),
+    )
     if len(ds) == 0:
         raise ValueError("No valid training sequences constructed for GenRec-SFT.")
 
-    loader = DataLoader(ds, batch_size=int(gcfg.get("batch_size", 32)), shuffle=True)
+    use_cuda = device.type == "cuda"
+    num_workers = int(gcfg.get("num_workers", 4 if use_cuda else 0))
+    loader = DataLoader(
+        ds,
+        batch_size=int(gcfg.get("batch_size", 32)),
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=use_cuda,
+    )
 
     model = GenRecDecoder(
         vocab_size=vocab_size,
@@ -167,23 +195,21 @@ def train_and_evaluate_sft(
     ad_slot_min = int(gcfg.get("ad_slot_min", 1))
     ad_slot_max = int(gcfg.get("ad_slot_max", 2))
 
-    recommendations: Dict[int, List[int]] = {}
-    for uid in eval_users:
-        ctx = histories.get(uid, [BOS_TOKEN_ID])
-        slate = trie_constrained_mix_decode(
-            model=model,
-            context_tokens=ctx,
-            trie=trie,
-            top_k=top_k,
-            beam_size=beam_size,
-            tokens_per_item=tokens_per_item,
-            temperature=temperature,
-            target_ad_slots=target_ad_slots,
-            ad_slot_min=ad_slot_min,
-            ad_slot_max=ad_slot_max,
-            device=device,
-        )
-        recommendations[uid] = slate
+    user_contexts = {uid: histories.get(uid, [BOS_TOKEN_ID]) for uid in eval_users}
+    recommendations = trie_constrained_mix_decode_batch(
+        model=model,
+        user_contexts=user_contexts,
+        trie=trie,
+        top_k=top_k,
+        beam_size=beam_size,
+        tokens_per_item=tokens_per_item,
+        temperature=temperature,
+        target_ad_slots=target_ad_slots,
+        ad_slot_min=ad_slot_min,
+        ad_slot_max=ad_slot_max,
+        device=device,
+        prefill_batch_size=int(gcfg.get("eval_batch_size", 64)),
+    )
 
     save_json({str(k): v for k, v in recommendations.items()}, out_dir / "recommendations.json")
 
