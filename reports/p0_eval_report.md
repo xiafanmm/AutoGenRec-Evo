@@ -59,3 +59,24 @@
 1. **立即修复 B1~B3（上 4090 前必做）**：移除 `video_features_statistic`（或仅用 `train_df` 重算统计特征）且仅在 `train` 集 fit 标准化器；`hate_rate` 比较统一使用未舍入值或放宽容差至 `1e-6`（注意修复后须由维护者重签 `manifest.sha256.json`）；`run_experiment.py` 改为记录基线 `best_commit`，`DISCARD` 时执行 `git reset --hard <best_commit>` 或校验新 commit 后再 revert。
 2. **4090 实跑前优化 W1~W2**：为 `trie.py` 增加 KV-cache 或多用户 batch 解码，开启 `DataLoader(num_workers=4, pin_memory=True)`，改滑窗构造 `SIDSequenceDataset`，并白名单筛选 KuaiRand-Pure 静态内容/类别特征。
 3. **P1 演进同步加固 W3~W4**：互斥切分 `rand_cal`/`rand_ope`，并将 `eval_locked/` 校验锚定到只读基线 commit，再启动 DPO/GRPO 与四角色 Auto Research 闭环。
+
+---
+
+## 5. P0 修复复验结论（commit `ccf9038`）
+
+- **复验对象**：`xiafan/算法实现` commit `ccf9038`（已合并至 `xiafan/算法测评`）
+- **最终放行签核**：**PASS（正式放行进入 P1 与 RTX 4090 真实 KuaiRand-Pure 实验）**
+
+### 5.1 独立复验实测结果
+- **`uv sync` & `uv run pytest -v`**：依赖同步 4ms；**13 / 13 PASSED（2.73s）**，新增 B1/B2/B3/W1-W4 回归单测全部通过。
+- **连续 2 次 `bash scripts/run_p0_smoke.sh`**（Run 1 `11.82s` / Run 2 `11.45s`）：
+  - 数据拆分：`train=3360, val=720, test=720, rand_cal=600, rand_ope=600`（`is_rand=1` 互斥隔离生效）。
+  - 指标 6 位小数完全一致：`NDCG@10=0.077151`, `HR@10=0.285714`, `IPS-NDCG@10=0.025146`, `Utility=14.062065`, `WatchTime=134.151855`, `eCPM=2.684409`, `hate_rate=0.037516`, `ad_ratio=0.200`（滑窗数据集显著提升 SFT 离线与模拟指标）。
+  - 护栏判定修复验证：Run 1 `KEEP`；Run 2 `ad_ratio_ok=True`, **`hate_rate_ok=True`**, `all_passed=True`, `hate_rate_delta=0.0`，因指标未超越基线正常触发 `DISCARD (Utility did not improve)`，舍入误杀已根除。
+
+### 5.2 缺陷闭环核查
+- **B1 已闭环**：`data/preprocess.py` 彻底移除 `video_features_statistic*.csv` 合并，改由 `train_df` 重算统计特征、仅在训练集 fit Z-score scaler，并启用静态白名单排除 `author_id`/`music_id`/`upload_dt`。
+- **B2 已闭环**：`user_simulator.py` 统一 6 位舍入 + `1e-6` 容差；`rand_cal`/`rand_ope` 严格按时间互斥切分；`verify_harness.py` 纳入 `__init__.py` 并拦截 `UNEXPECTED` 新增文件，`manifest.sha256.json` 已重签通过。
+- **B3 已闭环**：`run_experiment.py` 追踪 `best_commit`，支持脏工作区清理且不再误回滚基线 commit，仅对新于 `best_commit` 的祖先链执行 `git reset --hard`。
+- **W1-W4 已闭环**：`GenRecDecoder` + `trie_constrained_mix_decode_batch` 已实现 KV-cache 与同长度 batch prefill、`SIDSequenceDataset` 已改滑窗采样、CUDA 下 `DataLoader` 自动开启 `num_workers=4, pin_memory=True`、修复无 `is_rand` 列 `KeyError` 与差异化 `ecpm_proxy`、清理死配置 `ema_decay`/`length_penalty` 并修正 `~19.3M` 参数注释。（P1 开启自主 Agent 改代码时，建议补充外部只读 commit 锚点校验 `manifest.sha256.json`。）
+
