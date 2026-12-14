@@ -1,0 +1,135 @@
+seed: 42
+device: "auto" # auto -> cuda / mps / cpu
+
+paths:
+  data_dir: "artifacts/smoke/data"
+  rqvae_dir: "artifacts/smoke/rqvae"
+  simulator_dir: "artifacts/smoke/simulator"
+  genrec_dir: "artifacts/smoke/genrec"
+  posttrain_dir: "artifacts/smoke/posttrain"
+  baselines_dir: "artifacts/smoke/baselines"
+  runs_dir: "artifacts/smoke/p2_runs"
+  p2_output_dir: "artifacts/smoke/p2_ablation"
+  figures_dir: "artifacts/smoke/p2_figures"
+
+data:
+  synthetic_smoke: true
+  num_users: 160
+  num_items: 240
+  ad_ratio: 0.18
+  num_interactions: 4800
+  num_rand_interactions: 1200
+  item_feature_dim: 24
+  max_history_len: 16
+
+rqvae:
+  input_dim: 24
+  hidden_dim: 64
+  latent_dim: 32
+  num_layers: 3
+  codebook_size: 16
+  commitment_cost: 0.25
+  batch_size: 64
+  epochs: 25
+  lr: 1.0e-3
+  kmeans_init: true
+
+simulator:
+  hidden_dim: 64
+  num_experts: 2
+  dropout: 0.1
+  batch_size: 128
+  epochs: 8
+  lr: 2.0e-3
+  fatigue_alpha: 0.15
+  consecutive_ad_penalty: 0.20
+  utility_weights:
+    watch_time: 1.0
+    ecpm: 0.8
+    hate_penalty: 4.0
+  guardrails:
+    ad_ratio_min: 0.10
+    ad_ratio_max: 0.20
+    max_hate_rate_delta: 0.0
+  bootstrap_samples: 200
+
+baseline_ple:
+  hidden_dim: 64
+  num_experts: 2
+  dropout: 0.1
+  batch_size: 128
+  epochs: 6
+  lr: 2.0e-3
+  weight_decay: 1.0e-4
+  top_k: 10
+  target_ad_slots: 2
+  ad_slot_min: 1
+  ad_slot_max: 2
+  max_eval_users: 64
+  candidate_pool_size: 240
+  score_weights:
+    click: 1.0
+    play_time: 0.15
+    ecpm: 0.6
+    hate_penalty: 3.0
+
+genrec:
+  d_model: 64
+  n_heads: 4
+  n_layers: 2
+  d_ff: 128
+  dropout: 0.1
+  max_seq_len: 128
+  batch_size: 32
+  grad_accum_steps: 1
+  epochs: 5
+  lr: 1.0e-3
+  weight_decay: 0.01
+  top_k: 10
+  beam_size: 16
+  temperature: 1.0
+  window_stride_items: 2
+  eval_batch_size: 32
+  target_ad_slots: 2
+  ad_slot_min: 1
+  ad_slot_max: 2
+  max_eval_users: 64
+
+posttrain:
+  method: "grpo"
+  sft_ckpt: "artifacts/smoke/genrec/genrec_sft.pt"
+  lr: 3.0e-4
+  weight_decay: 0.01
+  epochs: 2
+  batch_size: 8
+  grad_accum_steps: 1
+  max_train_users: 24
+  dpo_beta: 0.1
+  dpo_candidates_per_user: 4
+  grpo_group_size: 4
+  grpo_clip_eps: 0.2
+  grpo_kl_beta: 0.05
+  sampling_temperature: 1.15
+  reward_weights:
+    watch_time: 1.0
+    ecpm: 0.8
+    hate_penalty: 4.0
+    ad_ratio_penalty: 2.0
+
+harness:
+  timeout_seconds: 300
+  min_utility_gain: 0.0
+  git_anchor_ref: "v0.1-p0"
+  max_gpu_hours: 5.0
+  loop_detection_threshold: 3
+  top_k_memory_context: 5
+  skill_min_successes: 1
+  num_workers: 1
+  whitelist_prefixes:
+    - "configs/"
+    - "models/genrec/"
+    - "posttrain/"
+
+p2:
+  ablation_rounds: 3
+  seeds: [42]
