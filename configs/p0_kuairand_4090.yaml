@@ -1,0 +1,72 @@
+seed: 42
+device: "auto" # auto -> cuda on RTX 4090
+
+paths:
+  raw_data_dir: "data/raw/KuaiRand-Pure"
+  data_dir: "data/processed/kuairand_pure"
+  rqvae_dir: "artifacts/kuairand_4090/rqvae"
+  simulator_dir: "artifacts/kuairand_4090/simulator"
+  genrec_dir: "artifacts/kuairand_4090/genrec"
+  runs_dir: "artifacts/kuairand_4090/runs"
+
+data:
+  synthetic_smoke: false
+  item_feature_dim: 32
+  max_history_len: 32
+
+rqvae:
+  input_dim: 32
+  hidden_dim: 256
+  latent_dim: 64
+  num_layers: 3
+  codebook_size: 256
+  commitment_cost: 0.25
+  ema_decay: 0.99
+  batch_size: 512
+  epochs: 80
+  lr: 1.0e-3
+  kmeans_init: true
+
+simulator:
+  hidden_dim: 256
+  num_experts: 4
+  dropout: 0.1
+  batch_size: 1024
+  epochs: 15
+  lr: 1.0e-3
+  fatigue_alpha: 0.15
+  consecutive_ad_penalty: 0.20
+  utility_weights:
+    watch_time: 1.0
+    ecpm: 0.8
+    hate_penalty: 4.0
+  guardrails:
+    ad_ratio_min: 0.10
+    ad_ratio_max: 0.20
+    max_hate_rate_delta: 0.0
+  bootstrap_samples: 1000
+
+genrec:
+  # ~25M parameters: 8 layers, d_model=384, n_heads=6, d_ff=1536 (SwiGLU)
+  d_model: 384
+  n_heads: 6
+  n_layers: 8
+  d_ff: 1536
+  dropout: 0.1
+  max_seq_len: 256
+  batch_size: 256
+  epochs: 12
+  lr: 3.0e-4
+  weight_decay: 0.01
+  top_k: 10
+  beam_size: 24
+  temperature: 1.0
+  length_penalty: 1.0
+  target_ad_slots: 2
+  ad_slot_min: 1
+  ad_slot_max: 2
+  max_eval_users: 2000
+
+harness:
+  timeout_seconds: 720
+  min_utility_gain: 0.0

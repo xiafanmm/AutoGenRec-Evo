@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AutoGenRec-Evo Metrics Schema",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "offline",
+    "simulated_ab",
+    "guardrails",
+    "meta"
+  ],
+  "properties": {
+    "schema_version": { "type": "string" },
+    "offline": {
+      "type": "object",
+      "required": ["ndcg_at_10", "hr_at_10", "ips_ndcg_at_10"],
+      "properties": {
+        "ndcg_at_10": { "type": "number" },
+        "hr_at_10": { "type": "number" },
+        "ips_ndcg_at_10": { "type": "number" }
+      }
+    },
+    "simulated_ab": {
+      "type": "object",
+      "required": [
+        "composite_utility",
+        "sim_watch_time",
+        "sim_ecpm",
+        "hate_rate",
+        "ad_ratio",
+        "ci_95"
+      ],
+      "properties": {
+        "composite_utility": { "type": "number" },
+        "sim_watch_time": { "type": "number" },
+        "sim_ecpm": { "type": "number" },
+        "hate_rate": { "type": "number" },
+        "ad_ratio": { "type": "number" },
+        "ci_95": {
+          "type": "object",
+          "required": [
+            "composite_utility",
+            "sim_watch_time",
+            "sim_ecpm",
+            "hate_rate",
+            "ad_ratio"
+          ]
+        }
+      }
+    },
+    "guardrails": {
+      "type": "object",
+      "required": ["ad_ratio_ok", "hate_rate_ok", "all_passed"],
+      "properties": {
+        "ad_ratio_ok": { "type": "boolean" },
+        "hate_rate_ok": { "type": "boolean" },
+        "all_passed": { "type": "boolean" },
+        "ad_ratio_bounds": { "type": "array" },
+        "baseline_hate_rate": { "type": ["number", "null"] },
+        "hate_rate_delta": { "type": ["number", "null"] }
+      }
+    },
+    "meta": {
+      "type": "object",
+      "required": ["num_eval_users", "top_k"]
+    }
+  }
+}

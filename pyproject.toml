@@ -1,0 +1,22 @@
+[project]
+name = "autogenrec-evo"
+version = "0.1.0"
+description = "AutoGenRec-Evo: Generative Mix-Ranking Recommendation with Multi-Agent Auto Research"
+readme = "README.md"
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    "torch>=2.2.0",
+    "numpy>=1.26.0",
+    "pandas>=2.1.0",
+    "pyyaml>=6.0.1",
+    "scikit-learn>=1.4.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

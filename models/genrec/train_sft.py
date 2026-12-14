@@ -1,0 +1,246 @@
+"""Train GenRec-SFT (Next-SID Prediction) and evaluate via locked Eval Harness."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+import numpy as np
+import pandas as pd
+import torch
+from torch.utils.data import DataLoader, Dataset
+
+from eval_locked.metrics import build_metrics_report, compute_offline_metrics
+from eval_locked.train_simulator import load_frozen_simulator
+from eval_locked.user_simulator import run_simulated_ab
+from models.genrec.model import GenRecDecoder
+from models.genrec.trie import SemanticIDTrie, trie_constrained_mix_decode
+from models.rqvae.train_rqvae import BOS_TOKEN_ID, PAD_TOKEN_ID
+from models.utils import load_config, load_json, resolve_device, save_json, set_seed
+
+
+class SIDSequenceDataset(Dataset):
+    """Next-SID Prediction dataset constructed from chronological user histories."""
+
+    def __init__(
+        self,
+        sequences: List[List[int]],
+        max_seq_len: int,
+        pad_token_id: int = PAD_TOKEN_ID,
+    ) -> None:
+        self.samples: List[Tuple[List[int], List[int]]] = []
+        for seq in sequences:
+            if len(seq) < 2:
+                continue
+            clipped = seq[-max_seq_len:]
+            inp = clipped[:-1]
+            tgt = clipped[1:]
+            self.samples.append((inp, tgt))
+        self.max_len = max_seq_len - 1
+        self.pad_token_id = pad_token_id
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        inp, tgt = self.samples[idx]
+        pad_len = self.max_len - len(inp)
+        if pad_len > 0:
+            inp = inp + [self.pad_token_id] * pad_len
+            tgt = tgt + [self.pad_token_id] * pad_len
+        return torch.tensor(inp, dtype=torch.long), torch.tensor(tgt, dtype=torch.long)
+
+
+def _build_user_token_histories(
+    df: pd.DataFrame,
+    sid_items: Dict[str, Dict[str, Any]],
+    max_history_items: int,
+    positive_only: bool = True,
+) -> Dict[int, List[int]]:
+    work = df[df["click"] > 0] if positive_only else df
+    if len(work) == 0:
+        work = df
+    work = work.sort_values("timestamp", kind="mergesort")
+
+    histories: Dict[int, List[int]] = {}
+    for uid, grp in work.groupby("user_id"):
+        item_ids = grp["item_id"].tolist()[-max_history_items:]
+        toks = [BOS_TOKEN_ID]
+        for iid in item_ids:
+            rec = sid_items.get(str(int(iid)))
+            if rec is not None:
+                toks.extend(rec["token_ids"])
+        histories[int(uid)] = toks
+    return histories
+
+
+def train_and_evaluate_sft(
+    cfg: Dict[str, Any],
+    baseline_hate_rate: float | None = None,
+    output_dir: Path | None = None,
+) -> Dict[str, Any]:
+    seed = int(cfg.get("seed", 42))
+    set_seed(seed)
+    device = resolve_device(cfg.get("device", "auto"))
+
+    data_dir = Path(cfg["paths"]["data_dir"])
+    rq_dir = Path(cfg["paths"]["rqvae_dir"])
+    sim_dir = Path(cfg["paths"]["simulator_dir"])
+    out_dir = Path(output_dir or cfg["paths"]["genrec_dir"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    sid_payload = load_json(rq_dir / "semantic_ids.json")
+    vocab_size = int(sid_payload["vocab_size"])
+    tokens_per_item = int(sid_payload["tokens_per_item"])
+    trie = SemanticIDTrie.from_sid_payload(sid_payload)
+
+    train_df = pd.read_csv(data_dir / "train_interactions.csv")
+    test_df = pd.read_csv(data_dir / "test_interactions.csv")
+    rand_df = pd.read_csv(data_dir / "rand_eval_interactions.csv")
+    items_df = pd.read_csv(data_dir / "items.csv")
+    user_features = np.load(data_dir / "user_features.npy")
+    item_features = np.load(data_dir / "item_features.npy")
+    item_is_ad = items_df["is_ad"].to_numpy(dtype=np.int64)
+
+    max_hist_items = int(cfg["data"].get("max_history_len", 16))
+    histories = _build_user_token_histories(
+        train_df, sid_payload["items"], max_history_items=max_hist_items, positive_only=True
+    )
+
+    gcfg = cfg["genrec"]
+    max_seq_len = int(gcfg.get("max_seq_len", 128))
+    ds = SIDSequenceDataset(list(histories.values()), max_seq_len=max_seq_len)
+    if len(ds) == 0:
+        raise ValueError("No valid training sequences constructed for GenRec-SFT.")
+
+    loader = DataLoader(ds, batch_size=int(gcfg.get("batch_size", 32)), shuffle=True)
+
+    model = GenRecDecoder(
+        vocab_size=vocab_size,
+        d_model=int(gcfg.get("d_model", 64)),
+        n_heads=int(gcfg.get("n_heads", 4)),
+        n_layers=int(gcfg.get("n_layers", 2)),
+        d_ff=int(gcfg.get("d_ff", 128)),
+        max_seq_len=max_seq_len,
+        dropout=float(gcfg.get("dropout", 0.1)),
+        pad_token_id=PAD_TOKEN_ID,
+    ).to(device)
+
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=float(gcfg.get("lr", 1e-3)),
+        weight_decay=float(gcfg.get("weight_decay", 0.01)),
+    )
+
+    epochs = int(gcfg.get("epochs", 5))
+    last_loss = 0.0
+    for _ in range(epochs):
+        model.train()
+        tot_loss = 0.0
+        n_b = 0
+        for inp, tgt in loader:
+            inp = inp.to(device)
+            tgt = tgt.to(device)
+            _, loss = model(inp, tgt)
+            optimizer.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            tot_loss += float(loss.item())
+            n_b += 1
+        last_loss = tot_loss / max(1, n_b)
+
+    torch.save(model.state_dict(), out_dir / "genrec_sft.pt")
+
+    # Select evaluation users from test & rand splits
+    eval_users = sorted(
+        set(test_df["user_id"].unique().tolist()).union(set(rand_df["user_id"].unique().tolist()))
+    )
+    max_eval_users = int(gcfg.get("max_eval_users", 64))
+    eval_users = eval_users[:max_eval_users]
+
+    top_k = int(gcfg.get("top_k", 10))
+    beam_size = int(gcfg.get("beam_size", 16))
+    temperature = float(gcfg.get("temperature", 1.0))
+    target_ad_slots = int(gcfg.get("target_ad_slots", 2))
+    ad_slot_min = int(gcfg.get("ad_slot_min", 1))
+    ad_slot_max = int(gcfg.get("ad_slot_max", 2))
+
+    recommendations: Dict[int, List[int]] = {}
+    for uid in eval_users:
+        ctx = histories.get(uid, [BOS_TOKEN_ID])
+        slate = trie_constrained_mix_decode(
+            model=model,
+            context_tokens=ctx,
+            trie=trie,
+            top_k=top_k,
+            beam_size=beam_size,
+            tokens_per_item=tokens_per_item,
+            temperature=temperature,
+            target_ad_slots=target_ad_slots,
+            ad_slot_min=ad_slot_min,
+            ad_slot_max=ad_slot_max,
+            device=device,
+        )
+        recommendations[uid] = slate
+
+    save_json({str(k): v for k, v in recommendations.items()}, out_dir / "recommendations.json")
+
+    offline_metrics = compute_offline_metrics(
+        recommendations=recommendations, test_df=test_df, rand_df=rand_df, k=top_k
+    )
+    simulator = load_frozen_simulator(sim_dir / "user_simulator.pt", device=device)
+    sim_ab_result = run_simulated_ab(
+        simulator=simulator,
+        recommendations=recommendations,
+        user_features=user_features,
+        item_features=item_features,
+        item_is_ad=item_is_ad,
+        sim_cfg=cfg["simulator"],
+        device=device,
+        baseline_hate_rate=baseline_hate_rate,
+        seed=seed,
+    )
+
+    report = build_metrics_report(
+        offline_metrics=offline_metrics,
+        sim_ab_result=sim_ab_result,
+        num_eval_users=len(recommendations),
+        top_k=top_k,
+        extra_meta={
+            "model_params": int(model.count_parameters()),
+            "train_sft_loss": round(last_loss, 6),
+            "device": str(device),
+        },
+    )
+    save_json(report, out_dir / "metrics.json")
+    return report
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train GenRec-SFT and run locked evaluation.")
+    parser.add_argument("--config", type=str, required=True)
+    parser.add_argument("--baseline-hate-rate", type=float, default=None)
+    parser.add_argument("--output-dir", type=str, default=None)
+    args = parser.parse_args()
+
+    cfg = load_config(args.config)
+    report = train_and_evaluate_sft(
+        cfg=cfg,
+        baseline_hate_rate=args.baseline_hate_rate,
+        output_dir=Path(args.output_dir) if args.output_dir else None,
+    )
+    sab = report["simulated_ab"]
+    off = report["offline"]
+    print(
+        f"[genrec_sft] Done: NDCG@10={off['ndcg_at_10']:.4f}, HR@10={off['hr_at_10']:.4f}, "
+        f"IPS-NDCG@10={off['ips_ndcg_at_10']:.4f} | "
+        f"Utility={sab['composite_utility']:.4f}, WatchTime={sab['sim_watch_time']:.2f}, "
+        f"eCPM={sab['sim_ecpm']:.3f}, Hate={sab['hate_rate']:.4f}, AdRatio={sab['ad_ratio']:.3f}, "
+        f"Guardrails={report['guardrails']['all_passed']}"
+    )
+
+
+if __name__ == "__main__":
+    main()

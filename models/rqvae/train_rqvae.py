@@ -1,0 +1,202 @@
+"""Train 3-layer RQ-VAE and export collision-deduplicated Semantic IDs with <ORG>/<AD> tokens."""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+import numpy as np
+import pandas as pd
+import torch
+from torch.utils.data import DataLoader, TensorDataset
+
+from models.rqvae.model import RQVAE
+from models.utils import load_config, resolve_device, save_json, set_seed
+
+# Reserved special token IDs for GenRec vocabulary
+PAD_TOKEN_ID = 0
+BOS_TOKEN_ID = 1
+EOS_TOKEN_ID = 2
+ORG_TOKEN_ID = 3
+AD_TOKEN_ID = 4
+CODE_TOKEN_OFFSET = 5
+
+
+def assign_semantic_ids(
+    codes_3layer: np.ndarray,
+    video_types: List[str],
+    codebook_size: int,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Assign collision-dedup [c0, c1, c2, c3] + <ORG>/<AD> token sequences and compute stats."""
+    num_items, num_layers = codes_3layer.shape
+    if num_layers != 3:
+        raise ValueError(f"Expected 3-layer RQ-VAE codes, got shape {codes_3layer.shape}")
+
+    bucket_counts: Dict[Tuple[str, int, int, int], int] = defaultdict(int)
+    max_dedup = 0
+    raw_collisions = 0
+
+    item_records: Dict[str, Dict[str, Any]] = {}
+    for item_id in range(num_items):
+        vtype = str(video_types[item_id]).upper()
+        type_token = "<AD>" if vtype == "AD" else "<ORG>"
+        type_id = AD_TOKEN_ID if vtype == "AD" else ORG_TOKEN_ID
+
+        c0, c1, c2 = (int(codes_3layer[item_id, 0]), int(codes_3layer[item_id, 1]), int(codes_3layer[item_id, 2]))
+        key = (type_token, c0, c1, c2)
+        c3 = bucket_counts[key]
+        if c3 > 0:
+            raw_collisions += 1
+        bucket_counts[key] += 1
+        max_dedup = max(max_dedup, c3)
+
+        item_records[str(item_id)] = {
+            "item_id": item_id,
+            "video_type": "AD" if vtype == "AD" else "NORMAL",
+            "type_token": type_token,
+            "codes": [c0, c1, c2, c3],
+        }
+
+    # Build globally disjoint token IDs for each position:
+    # [type_id, t0, t1, t2, t3]
+    dedup_vocab_size = max_dedup + 1
+    c0_offset = CODE_TOKEN_OFFSET
+    c1_offset = c0_offset + codebook_size
+    c2_offset = c1_offset + codebook_size
+    c3_offset = c2_offset + codebook_size
+    vocab_size = c3_offset + dedup_vocab_size
+
+    for rec in item_records.values():
+        c0, c1, c2, c3 = rec["codes"]
+        type_id = AD_TOKEN_ID if rec["type_token"] == "<AD>" else ORG_TOKEN_ID
+        rec["token_ids"] = [
+            type_id,
+            c0_offset + c0,
+            c1_offset + c1,
+            c2_offset + c2,
+            c3_offset + c3,
+        ]
+
+    # Utilization per layer
+    layer_utilizations = [
+        round(float(len(np.unique(codes_3layer[:, l])) / codebook_size), 6) for l in range(3)
+    ]
+    mean_utilization = round(float(np.mean(layer_utilizations)), 6)
+    raw_collision_rate = round(float(raw_collisions / max(1, num_items)), 6)
+
+    sid_payload = {
+        "vocab_size": int(vocab_size),
+        "codebook_size": int(codebook_size),
+        "dedup_vocab_size": int(dedup_vocab_size),
+        "tokens_per_item": 5,
+        "special_tokens": {
+            "PAD": PAD_TOKEN_ID,
+            "BOS": BOS_TOKEN_ID,
+            "EOS": EOS_TOKEN_ID,
+            "<ORG>": ORG_TOKEN_ID,
+            "<AD>": AD_TOKEN_ID,
+        },
+        "offsets": {
+            "c0": c0_offset,
+            "c1": c1_offset,
+            "c2": c2_offset,
+            "c3": c3_offset,
+        },
+        "items": item_records,
+    }
+    stats = {
+        "num_items": int(num_items),
+        "codebook_size": int(codebook_size),
+        "layer_utilization": layer_utilizations,
+        "mean_codebook_utilization": mean_utilization,
+        "raw_collision_count": int(raw_collisions),
+        "raw_collision_rate": raw_collision_rate,
+        "max_dedup_index": int(max_dedup),
+        "post_dedup_collision_rate": 0.0,
+    }
+    return sid_payload, stats
+
+
+def train_rqvae_pipeline(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    seed = int(cfg.get("seed", 42))
+    set_seed(seed)
+    device = resolve_device(cfg.get("device", "auto"))
+
+    data_dir = Path(cfg["paths"]["data_dir"])
+    rq_dir = Path(cfg["paths"]["rqvae_dir"])
+    rq_dir.mkdir(parents=True, exist_ok=True)
+
+    item_features = np.load(data_dir / "item_features.npy").astype(np.float32)
+    items_df = pd.read_csv(data_dir / "items.csv")
+    video_types = items_df["video_type"].tolist()
+
+    rcfg = cfg["rqvae"]
+    codebook_size = int(rcfg.get("codebook_size", 16))
+    model = RQVAE(
+        input_dim=item_features.shape[1],
+        hidden_dim=int(rcfg.get("hidden_dim", 64)),
+        latent_dim=int(rcfg.get("latent_dim", 32)),
+        num_layers=int(rcfg.get("num_layers", 3)),
+        codebook_size=codebook_size,
+        commitment_cost=float(rcfg.get("commitment_cost", 0.25)),
+    ).to(device)
+
+    x_all = torch.from_numpy(item_features).to(device)
+    if bool(rcfg.get("kmeans_init", True)):
+        model.kmeans_init(x_all, seed=seed)
+
+    ds = TensorDataset(torch.from_numpy(item_features))
+    loader = DataLoader(ds, batch_size=int(rcfg.get("batch_size", 64)), shuffle=True)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=float(rcfg.get("lr", 1e-3)), weight_decay=1e-4)
+
+    epochs = int(rcfg.get("epochs", 25))
+    last_loss = 0.0
+    last_recon = 0.0
+    for epoch in range(1, epochs + 1):
+        model.train()
+        tot_l, tot_r, n_b = 0.0, 0.0, 0
+        for (bx,) in loader:
+            bx = bx.to(device)
+            out = model(bx)
+            optimizer.zero_grad()
+            out["loss"].backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            optimizer.step()
+            tot_l += float(out["loss"].item())
+            tot_r += float(out["recon_loss"].item())
+            n_b += 1
+        if epoch < epochs and epoch % 5 == 0:
+            model.reset_dead_codes(x_all)
+        last_loss = tot_l / max(1, n_b)
+        last_recon = tot_r / max(1, n_b)
+
+    codes = model.encode_codes(x_all)
+    sid_payload, stats = assign_semantic_ids(codes, video_types, codebook_size)
+    stats["device"] = str(device)
+    stats["epochs"] = epochs
+    stats["final_loss"] = round(last_loss, 6)
+    stats["final_recon_mse"] = round(last_recon, 6)
+
+    torch.save(model.state_dict(), rq_dir / "rqvae.pt")
+    save_json(sid_payload, rq_dir / "semantic_ids.json")
+    save_json(stats, rq_dir / "rqvae_report.json")
+    return stats
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train 3-layer RQ-VAE and export Semantic IDs.")
+    parser.add_argument("--config", type=str, required=True)
+    args = parser.parse_args()
+    cfg = load_config(args.config)
+    stats = train_rqvae_pipeline(cfg)
+    print(
+        f"[rqvae] Done: mean_utilization={stats['mean_codebook_utilization']:.3f}, "
+        f"raw_collision_rate={stats['raw_collision_rate']:.3f}, "
+        f"recon_mse={stats['final_recon_mse']:.4f}"
+    )
+
+
+if __name__ == "__main__":
+    main()
