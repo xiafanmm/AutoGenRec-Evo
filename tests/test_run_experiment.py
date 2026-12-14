@@ -86,6 +86,7 @@ def test_b3_git_rollback_dirty_worktree_and_baseline_protection(tmp_path: Path) 
     subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=repo, check=True)
 
     f = repo / "model.py"
     f.write_text("v = 0\n", encoding="utf-8")

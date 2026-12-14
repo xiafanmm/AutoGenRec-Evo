@@ -36,6 +36,11 @@ P1 DPO/GRPO + 3-round Multi-Agent Auto Research smoke (`--mock-llm`):
 bash scripts/run_p1_smoke.sh
 ```
 
+P2 full comparison (B0 PLE + B1 SFT + B2 DPO/GRPO + A0~A3 ablations + 3 PNG figures + Case Studies):
+```bash
+bash scripts/run_p2_smoke.sh
+```
+
 Run unit tests:
 
 ```bash

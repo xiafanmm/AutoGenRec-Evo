@@ -30,6 +30,8 @@ def test_external_git_anchor_catches_manifest_rewrite(tmp_path: Path) -> None:
     subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "tag.gpgSign", "false"], cwd=repo, check=True)
 
     m_file = ev_dir / "metrics.py"
     m_file.write_text("x = 1\n", encoding="utf-8")
