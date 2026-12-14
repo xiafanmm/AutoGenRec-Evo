@@ -37,6 +37,23 @@ def _agg_mean_std(vals: Sequence[float]) -> Dict[str, float]:
     }
 
 
+def aggregate_ragged_curves(
+    curves: Sequence[Sequence[float]],
+) -> tuple[List[float], List[float]]:
+    """Forward-fill ragged per-seed utility curves to max length and return (mean_curve, std_curve)."""
+    non_empty = [list(c) for c in curves if len(c) > 0]
+    if not non_empty:
+        return [], []
+    max_len = max(len(c) for c in non_empty)
+    padded = np.asarray(
+        [c + [c[-1]] * (max_len - len(c)) for c in non_empty],
+        dtype=np.float64,
+    )
+    mean_c = [round(float(x), 6) for x in padded.mean(axis=0)]
+    std_c = [round(float(x), 6) for x in padded.std(axis=0, ddof=0)]
+    return mean_c, std_c
+
+
 def _extract_model_metrics(report: Dict[str, Any]) -> Dict[str, Any]:
     off = report["offline"]
     sab = report["simulated_ab"]
@@ -194,7 +211,14 @@ def render_ablation_markdown(summary: Dict[str, Any]) -> str:
         bm = ab.get("best_metrics_agg")
         util_s = _fmt_ms(bm["composite_utility"], multi) if bm else "N/A"
         ttt = ab.get("time_to_target_round_mean")
-        ttt_s = f"{ttt:.1f}" if ttt is not None else "-"
+        reached = ab.get("ttt_reached_seeds")
+        total_s = ab.get("ttt_total_seeds")
+        if ttt is None:
+            ttt_s = f"N/A ({reached}/{total_s})" if (reached is not None and total_s is not None) else "N/A"
+        elif reached is not None and total_s is not None:
+            ttt_s = f"{ttt:.1f} ({reached}/{total_s})"
+        else:
+            ttt_s = f"{ttt:.1f}"
         lines.append(
             f"| {ab['label']} | **{util_s}** | {_fmt_ms(ab['early_keep_rate'], multi, 3)} | "
             f"{_fmt_ms(ab['late_keep_rate'], multi, 3)} | {_fmt_ms(ab['overall_keep_rate'], multi, 3)} | "
@@ -221,17 +245,29 @@ def run_p2_ablations(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     summary_path = out_dir / "ablation_summary.json"
+    existing_summary = summary_path.exists()
     summary: Dict[str, Any] = (
         load_json(summary_path)
-        if summary_path.exists()
+        if existing_summary
         else {"models": {}, "ablations": {}, "trajectories": {}}
     )
-    summary["config_path"] = str(config_path)
-    summary["seeds"] = seed_list
-    summary["ablation_rounds"] = n_rounds
-    summary["mock_llm"] = mock_llm
-
     stage_set = set(s.lower() for s in stages)
+    is_partial_resume = existing_summary and stage_set != set(ALL_STAGES)
+
+    if not is_partial_resume:
+        summary["config_path"] = str(config_path)
+        summary["seeds"] = seed_list
+        summary["ablation_rounds"] = n_rounds
+        summary["mock_llm"] = mock_llm
+    else:
+        # Preserve original metadata on --stages partial resume while recording resume history
+        summary.setdefault("config_path", str(config_path))
+        summary.setdefault("seeds", seed_list)
+        summary.setdefault("ablation_rounds", n_rounds)
+        summary.setdefault("mock_llm", mock_llm)
+        summary.setdefault("resume_history", []).append(
+            {"stages": sorted(stage_set), "seeds": seed_list, "ablation_rounds": n_rounds}
+        )
 
     # 1. Model Baselines (B0, B1, B2-DPO, B2-GRPO)
     for stage_key in ("b0", "b1", "b2_dpo", "b2_grpo"):
@@ -319,12 +355,10 @@ def run_p2_ablations(
             if diag["best_utility_curve"]:
                 curves.append(diag["best_utility_curve"])
 
-        # Mean utility curve across seeds
-        mean_curve = (
-            [round(float(x), 6) for x in np.mean(np.asarray(curves, dtype=np.float64), axis=0)]
-            if curves
-            else []
-        )
+        # Forward-fill ragged curves (e.g. when a seed stops early due to GPU-hour fuse)
+        mean_curve, std_curve = aggregate_ragged_curves(curves)
+        ttt_reached = len(ttt_rounds)
+        ttt_total = len(seed_list)
         summary["ablations"][a_key] = {
             "label": label,
             "ablation_mode": mode,
@@ -334,7 +368,11 @@ def run_p2_ablations(
             "skills_count_mean": round(float(np.mean(skill_cnts)), 2) if skill_cnts else 0.0,
             "gpu_hours_mean": round(float(np.mean(gpu_hrs)), 6) if gpu_hrs else 0.0,
             "time_to_target_round_mean": round(float(np.mean(ttt_rounds)), 2) if ttt_rounds else None,
+            "ttt_reached_seeds": ttt_reached,
+            "ttt_total_seeds": ttt_total,
+            "ttt_reached_rate": round(float(ttt_reached / max(1, ttt_total)), 4),
             "best_utility_curve": mean_curve,
+            "best_utility_curve_std": std_curve,
             "best_metrics_agg": _aggregate_model_runs(best_metrics_list) if best_metrics_list else None,
             "trajectory_paths": traj_paths,
         }

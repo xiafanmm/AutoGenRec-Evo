@@ -113,20 +113,26 @@ def _plot_keep_rate_evolution(summary: Dict[str, Any], out_path: Path) -> None:
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.5, 4.6), dpi=300)
     colors = {"a0": "#9ca3af", "a1": "#f59e0b", "a2": "#3b82f6", "a3": "#10b981"}
 
-    # Left: Best Utility vs Round
+    # Left: Best Utility vs Round (supports ragged lengths & optional ±1 std band)
     for k in keys:
         ab = ablations[k]
         curve = ab.get("best_utility_curve", [])
         if curve:
-            rounds = list(range(1, len(curve) + 1))
+            arr = np.asarray(curve, dtype=np.float64)
+            rounds = np.arange(1, len(arr) + 1)
+            col = colors.get(k, "#111827")
             ax1.plot(
                 rounds,
-                curve,
+                arr,
                 marker="o",
                 linewidth=2.0,
-                color=colors.get(k, "#111827"),
+                color=col,
                 label=ab["label"],
             )
+            std_c = ab.get("best_utility_curve_std", [])
+            if std_c and len(std_c) == len(arr):
+                std_arr = np.asarray(std_c, dtype=np.float64)
+                ax1.fill_between(rounds, arr - std_arr, arr + std_arr, color=col, alpha=0.14)
     ax1.set_title("Best Composite Utility vs Iteration Round", fontsize=11, fontweight="bold")
     ax1.set_xlabel("Iteration Round", fontsize=9)
     ax1.set_ylabel("Best Composite Utility", fontsize=9)
