@@ -1,0 +1,50 @@
+# AutoGenRec-Evo 单卡 24G（RTX 4090）显存安全线与 200 元预算核对报告
+
+> 审计基线：commit `29b36a5`（`configs/p0_kuairand_4090.yaml`、`configs/p1_kuairand_4090.yaml`、`models/genrec/`、`posttrain/{dpo,grpo,reward}.py`、`agent_harness/orchestrator.py`）。
+> 硬件与预算约束：默认 **1×RTX 4090（24 GB 显存，可用约 22.5 GB）**；计价 **1.08 元/卡时**，总上限 **200 元（185.18 卡时）**。
+
+## 1. 单卡 24G 分阶段峰值显存核算（按当前纯 FP32 代码实测架构）
+
+| 阶段 | 模型参数量 | 模型+Ref+AdamW | 批次/采样与激活峰值（FP32） | CUDA/碎片开销 | 预计峰值显存 | 24G 安全结论 |
+| :--- | ---: | ---: | :--- | ---: | ---: | :--- |
+| **RQ-VAE** (`bs=512`) | 0.23M | ~4 MB | < 5 MB（含全量 7.5K item 特征 1 MB） | ~0.6 GB | **0.7–1.0 GB** | 安全 |
+| **User Simulator** (`bs=1024`) | 0.67M | ~11 MB | ~25 MB（4 共享+4 任务 PLE 专家） | ~0.9 GB | **1.0–1.5 GB** | 安全 |
+| **GenRec-SFT** (`bs=256, T=255`) | 19.29M | 0.31 GB | **15.2–18.4 GB**（SwiGLU 9.2G + Attn/SDPA 6–9G） | ~2.0 GB | **17.5–21.5 GB** | **高风险（近 OOM）** |
+| **DPO 后训练** (`bs=32`, 6 cands) | 19.29M×2 | 0.39 GB（含冻结 Ref） | **3.8–4.6 GB**（`2×32=64` 静态计算图同时留存） | ~1.2 GB | **5.5–6.5 GB** | 单进程安全；4 并发 OOM |
+| **GRPO 后训练** (`G=8`, 逐用户) | 19.29M×2 | 0.39 GB（含冻结 Ref） | **0.5–0.6 GB**（`B_eff=8` 图；采样与 Ref 均 `no_grad`） | ~1.0 GB | **2.0–2.5 GB** | 显存安全（有超时风险） |
+| **单轮 Auto Research** (`workers=1`) | 同 DPO/GRPO | 0.39 GB | 同单次 DPO/GRPO + 评测 prefill (`bs=64`, ~1.2 GB) | ~1.2 GB | **2.5–6.5 GB** | 单进程安全 |
+
+*注：GenRecDecoder 参数精确为 `19,288,320`（`vocab≈805, d=384, L=8, H=6, d_ff=1536`，embedding 与 `lm_head` 共享权重）；冻结 `ref_policy`（77 MB）与 `simulator`（3 MB）均已正确设置 `requires_grad_(False)`，且采样、Ref log-prob 与仿真打分均包裹 `torch.no_grad()`，无梯度泄漏。*
+
+## 2. 必须关注的显存与运行隐患（共 4 项）
+
+1. **[高危·OOM] `p1_kuairand_4090.yaml` 默认 `harness.num_workers: 4` 与单卡冲突**：
+   `orchestrator.py` 按 `gpu_id = b % n_cuda` 调度。单卡（`n_cuda=1`）若不覆盖 `--num-workers 1`，将并发启动 4 个 `posttrain` 子进程争抢 GPU 0；若同时命中 DPO（`4 × 6.5 GB ≈ 26 GB`）会**直接 OOM**，且 4 路抢卡导致全部超时。**对策**：`deploy/run_single_4090_p0_p1.sh` 已强制 `CUDA_VISIBLE_DEVICES=0` 与 `--num-workers 1`。
+2. **[高危·近 OOM] `models/genrec/train_sft.py` 纯 FP32 + `batch_size=256` 激活逼近红线**：
+   全链路训练均**未启用 `bf16` autocast 与梯度累积**。FP32 下 SDPA 无法走 FlashAttention-2，叠加 SwiGLU 3 份中间张量（`256×255×1536×4B×3×8L = 9.18 GiB`），峰值达 **17.5–21.5 GB**。**建议算法侧后续修复**：开启 `torch.amp.autocast('cuda', dtype=torch.bfloat16)` 或将 `batch_size` 降至 `128`（配合 2 步梯度累积），峰值可压至 **9–11 GB**；上线前已通过 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` 降低碎片风险。
+3. **[高危·超时熔断] `posttrain/grpo.py` 单轮耗时可能超过 `timeout_seconds: 720`**：
+   `sample_candidate_slates` 与 `compute_slate_logprob` 均为 `B=1` Python 串行循环，且 GRPO 忽略 `batch_size` 逐用户更新。`max_train_users=2000 × G=8 × 4 epochs` 约需 **~83 万次单步前向**，预计单轮耗时 **18–25 分钟**，极易触发 12 分钟超时熔断。**建议**：上卡后先跑 1 轮实测耗时，若超 10 分钟则请算法侧批处理采样或下调 `max_train_users` / 上调 `timeout_seconds`。
+4. **[中危·Agent 越界改参] Brainstorm 调大 `batch_size` 风险**：
+   `dpo.py` 在循环内累加 `2 × batch_size` 份计算图后再 `backward()`，若 Agent 将 `posttrain.batch_size` 改至 `>= 128`，显存将超 20 GB；建议后续在 `CodingAgent` 白名单校验中对 `batch_size <= 64`、`grpo_group_size <= 16` 加硬上限。
+
+## 3. 全单卡 24G 稳妥预算方案（200 元 / 185 卡时上限）
+
+| 阶段 | 执行内容（单卡 `CUDA_VISIBLE_DEVICES=0`, `--num-workers 1`） | 预计卡时 | 预计费用（元） | 预计墙钟时长 |
+| :--- | :--- | ---: | ---: | ---: |
+| **1. P0 基础流水线** | 预处理 + RQ-VAE + Frozen Simulator + GenRec-SFT + 评测校验 | 6.0 h | 6.48 | ~6 h |
+| **2. P1 后训练基线** | DPO 基线 + GRPO 基线单跑与单轮耗时校准（含 2 组初测） | 4.0 h | 4.32 | ~4 h |
+| **3. P1 Auto Research 主探索** | `ablation=full` 80 轮自主迭代（保守按 0.5h/轮封顶；正常 ~0.2h/轮） | 40.0 h | 43.20 | 16–40 h |
+| **4. 消融与 3-seed 复现** | `random` / `no_reflection` / `no_skill` 各 30 轮（90 轮）+ 3-seed | 45.0 h | 48.60 | 22–45 h |
+| **5. 调试与容错缓冲** | 环境联调、超时/OOM 重试、Trajectory Replay 终验（预留 19% 预算） | 35.0 h | 37.80 | 视调试而定 |
+| **全单卡合计** | **默认执行方案（启动脚本硬熔断 `--max-gpu-hours 150` 留足安全垫）** | **130.0 h** | **140.40** | **~2.5–4.5 天** |
+| **预算余量** | 距 200 元（185.18 卡时）硬上限剩余缓冲 | **+55.2 h** | **+59.60** | — |
+
+## 4. 可选多卡加速对比表（仅建议、不默认启用，须所有者批准）
+
+| 方案 | 适用场景 | 显存必要性 | 预计总卡时 / 费用 | 墙钟时长 | 收益与代价评估 |
+| :--- | :--- | :--- | ---: | ---: | :--- |
+| **1×4090（默认推荐）** | 全流程 P0 + P1 + 消融 | **完全够用**（19.3M 模型） | 130 h / 140.4 元 | ~2.5–4.5 天 | 零并发碎片风险；每轮顺序更新 Memory/Skill，样本效率最高 |
+| **2×4090（可选加速）** | 压缩主探索/消融墙钟 | 非必需 | ~138 h / 149.0 元 | ~1.5–2.5 天 | 提速 ~1.8×；存在批内木桶等待（+6% 损耗）及同批未共享反思 |
+| **4×4090（可选冲刺）** | 24–36h 极限交付 | 非必需 | ~148 h / 159.8 元 | ~0.8–1.4 天 | 提速 ~3.2×；批内 4 路同源假设降低前期 Reflection 收益（+14% 损耗） |
+
+**明确结论**：**不需要为显存开启多卡**。当前 19.3M 模型全程可在单卡 24G RTX 4090 稳妥跑完且预算仅占 ~70%（140.4 / 200 元）。**强烈建议默认全程单卡 24G 执行**；仅在项目所有者明确要求将墙钟时间压至 36 小时内时，再审批开启 2×/4×4090 并发（且必须保证 `num_workers <= GPU 数`）。
