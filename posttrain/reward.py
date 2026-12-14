@@ -135,74 +135,99 @@ def compute_slate_logprob(
     device: torch.device,
 ) -> torch.Tensor:
     """Compute differentiable average log-prob of `slate_tokens` conditioned on `context_tokens`."""
-    n_slate = len(slate_tokens)
+    return compute_slate_logprobs_batch(model, context_tokens, [slate_tokens], device)[0]
+
+
+def compute_slate_logprobs_batch(
+    model: torch.nn.Module,
+    context_tokens: Sequence[int],
+    slate_tokens_list: Sequence[Sequence[int]],
+    device: torch.device,
+) -> torch.Tensor:
+    """Compute differentiable average log-probs for G equal-length slates in a single batched forward."""
+    if not slate_tokens_list:
+        return torch.zeros(0, device=device)
+    n_slate = len(slate_tokens_list[0])
     if n_slate == 0:
-        return torch.tensor(0.0, device=device)
+        return torch.zeros(len(slate_tokens_list), device=device)
 
     max_ctx = max(1, model.max_seq_len - n_slate)
     ctx = list(context_tokens)[-max_ctx:]
-    full = ctx + list(slate_tokens)
-    inp = torch.tensor([full[:-1]], dtype=torch.long, device=device)
-    tgt = torch.tensor([full[1:]], dtype=torch.long, device=device)
+    inps = [ctx + list(st)[:-1] for st in slate_tokens_list]
+    tgts = [ctx[1:] + list(st) for st in slate_tokens_list]
 
-    logits, _ = model(inp)
-    log_probs = F.log_softmax(logits, dim=-1)
-    # Gather log-probs for target tokens belonging strictly to the slate suffix
+    inp_t = torch.tensor(inps, dtype=torch.long, device=device)
+    tgt_t = torch.tensor(tgts, dtype=torch.long, device=device)
+
+    logits, _ = model(inp_t)
+    log_probs = F.log_softmax(logits.float(), dim=-1)
     slate_start = len(ctx) - 1
-    slate_lp = log_probs[0, slate_start : slate_start + n_slate, :]
-    slate_tgt = tgt[0, slate_start : slate_start + n_slate]
+    slate_lp = log_probs[:, slate_start : slate_start + n_slate, :]
+    slate_tgt = tgt_t[:, slate_start : slate_start + n_slate]
     gathered = slate_lp.gather(dim=-1, index=slate_tgt.unsqueeze(-1)).squeeze(-1)
-    return gathered.mean()
+    return gathered.mean(dim=-1)
 
 
 @torch.no_grad()
-def _sample_branch_from_trie(
+def _sample_branch_batched_from_trie(
     model: torch.nn.Module,
     ctx_kvs: Any,
     trie: SemanticIDTrie,
     first_token: int,
     tokens_per_item: int,
-    num_items: int,
+    num_candidates: int,
+    items_per_candidate: int,
     temperature: float,
     device: torch.device,
-) -> List[Tuple[int, float]]:
-    """Stochastically sample `num_items` distinct valid items from the Trie under model distribution."""
+) -> List[List[Tuple[int, float]]]:
+    """Sample all `num_candidates` x `oversample` valid items in 4 batched KV-cached forward steps."""
     if first_token not in trie.valid_next_tokens([]):
-        return []
+        return [[] for _ in range(num_candidates)]
 
-    sampled: List[Tuple[int, float]] = []
-    seen = set()
-    max_attempts = max(num_items * 3, 12)
+    oversample = max(items_per_candidate + 4, int(items_per_candidate * 1.5))
+    total_streams = num_candidates * oversample
     temp = max(temperature, 1e-4)
 
-    for _ in range(max_attempts):
-        if len(sampled) >= num_items:
-            break
-        prefix = [first_token]
-        cur_kvs = ctx_kvs
-        cur_tok = torch.tensor([[first_token]], dtype=torch.long, device=device)
-        score = 0.0
-        valid = True
-        for _step in range(1, tokens_per_item):
-            logits, cur_kvs = model.forward_with_cache(cur_tok, past_kvs=cur_kvs)
-            valid_toks = trie.valid_next_tokens(prefix)
+    # Expand prefilled user KV-cache (1, H, T, Dh) -> (total_streams, H, T, Dh)
+    cur_kvs = [
+        (k.expand(total_streams, -1, -1, -1).contiguous(), v.expand(total_streams, -1, -1, -1).contiguous())
+        for k, v in ctx_kvs
+    ]
+    prefixes: List[List[int]] = [[first_token] for _ in range(total_streams)]
+    scores = [0.0] * total_streams
+    cur_toks = torch.full((total_streams, 1), first_token, dtype=torch.long, device=device)
+
+    for _step in range(1, tokens_per_item):
+        logits, cur_kvs = model.forward_with_cache(cur_toks, past_kvs=cur_kvs)
+        step_logits_all = (logits[:, -1, :].float() / temp).cpu()
+        next_tok_ids: List[int] = []
+        for s_idx in range(total_streams):
+            valid_toks = trie.valid_next_tokens(prefixes[s_idx])
             if not valid_toks:
-                valid = False
-                break
-            step_logits = logits[0, -1, valid_toks] / temp
-            probs = F.softmax(step_logits, dim=-1)
-            choice_idx = int(torch.multinomial(probs, num_samples=1).item())
-            chosen_tok = valid_toks[choice_idx]
-            score += float(torch.log(probs[choice_idx] + 1e-12).item())
-            prefix.append(chosen_tok)
-            cur_tok = torch.tensor([[chosen_tok]], dtype=torch.long, device=device)
-        if not valid:
-            continue
-        iid = trie.lookup_item(prefix)
-        if iid is not None and iid not in seen:
-            seen.add(iid)
-            sampled.append((iid, score))
-    return sampled
+                next_tok_ids.append(first_token)
+                continue
+            probs = F.softmax(step_logits_all[s_idx, valid_toks], dim=-1)
+            choice = int(torch.multinomial(probs, num_samples=1).item())
+            chosen_tok = valid_toks[choice]
+            scores[s_idx] += float(torch.log(probs[choice] + 1e-12).item())
+            prefixes[s_idx].append(chosen_tok)
+            next_tok_ids.append(chosen_tok)
+        cur_toks = torch.tensor(next_tok_ids, dtype=torch.long, device=device).unsqueeze(1)
+
+    grouped: List[List[Tuple[int, float]]] = []
+    for c_idx in range(num_candidates):
+        start = c_idx * oversample
+        seen = set()
+        cands: List[Tuple[int, float]] = []
+        for s_idx in range(start, start + oversample):
+            iid = trie.lookup_item(prefixes[s_idx])
+            if iid is not None and iid not in seen:
+                seen.add(iid)
+                cands.append((iid, scores[s_idx]))
+                if len(cands) >= items_per_candidate:
+                    break
+        grouped.append(cands)
+    return grouped
 
 
 @torch.no_grad()
@@ -219,7 +244,7 @@ def sample_candidate_slates(
     ad_slot_max: int = 2,
     device: torch.device | None = None,
 ) -> List[List[int]]:
-    """Sample `num_candidates` diverse valid mix-ranked slates for DPO/GRPO training."""
+    """Sample `num_candidates` diverse valid mix-ranked slates via batched KV-cached rollout."""
     model.eval()
     dev = device or next(model.parameters()).device
     max_ctx = max(1, model.max_seq_len - tokens_per_item)
@@ -227,28 +252,31 @@ def sample_candidate_slates(
     ctx_inp = torch.tensor([base_ctx], dtype=torch.long, device=dev)
     _, ctx_kvs = model.forward_with_cache(ctx_inp, past_kvs=None)
 
+    org_groups = _sample_branch_batched_from_trie(
+        model=model,
+        ctx_kvs=ctx_kvs,
+        trie=trie,
+        first_token=ORG_TOKEN_ID,
+        tokens_per_item=tokens_per_item,
+        num_candidates=num_candidates,
+        items_per_candidate=top_k,
+        temperature=temperature,
+        device=dev,
+    )
+    ad_groups = _sample_branch_batched_from_trie(
+        model=model,
+        ctx_kvs=ctx_kvs,
+        trie=trie,
+        first_token=AD_TOKEN_ID,
+        tokens_per_item=tokens_per_item,
+        num_candidates=num_candidates,
+        items_per_candidate=max(ad_slot_max + 1, 3),
+        temperature=temperature,
+        device=dev,
+    )
+
     slates: List[List[int]] = []
-    for _ in range(num_candidates):
-        org_cands = _sample_branch_from_trie(
-            model=model,
-            ctx_kvs=ctx_kvs,
-            trie=trie,
-            first_token=ORG_TOKEN_ID,
-            tokens_per_item=tokens_per_item,
-            num_items=top_k,
-            temperature=temperature,
-            device=dev,
-        )
-        ad_cands = _sample_branch_from_trie(
-            model=model,
-            ctx_kvs=ctx_kvs,
-            trie=trie,
-            first_token=AD_TOKEN_ID,
-            tokens_per_item=tokens_per_item,
-            num_items=max(ad_slot_max + 1, 3),
-            temperature=temperature,
-            device=dev,
-        )
+    for org_cands, ad_cands in zip(org_groups, ad_groups):
         slate = _interleave_mix_slate(
             org_cands=org_cands,
             ad_cands=ad_cands,

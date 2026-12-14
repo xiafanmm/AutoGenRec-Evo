@@ -9,10 +9,12 @@ import torch
 import torch.nn.functional as F
 
 from models.genrec.trie import SemanticIDTrie
+from models.utils import amp_autocast_context
 from posttrain.interfaces import PostTrainConfig, PostTrainerInterface
 from posttrain.reward import (
     SimulatorRewardScorer,
     compute_slate_logprob,
+    compute_slate_logprobs_batch,
     sample_candidate_slates,
     slate_to_token_ids,
 )
@@ -128,35 +130,44 @@ class DPOTrainer(PostTrainerInterface):
             weight_decay=float(pcfg.get("weight_decay", 0.01)),
         )
         batch_size = max(1, int(pcfg.get("batch_size", 8)))
+        grad_accum_steps = max(1, int(pcfg.get("grad_accum_steps", 1)))
 
         last_loss = 0.0
         last_acc = 0.0
         for _epoch in range(max(1, int(config.epochs))):
             self.policy.train()
             tot_loss, tot_acc, steps = 0.0, 0.0, 0
-            for start in range(0, len(pairs), batch_size):
+            optimizer.zero_grad()
+            num_chunks = (len(pairs) + batch_size - 1) // batch_size
+            for c_idx, start in enumerate(range(0, len(pairs), batch_size), start=1):
                 chunk = pairs[start : start + batch_size]
                 ref_chunk = ref_cache[start : start + batch_size]
 
-                p_chosen, p_rej, r_chosen, r_rej = [], [], [], []
-                for (uid, c_toks, r_toks, _), (rc, rr) in zip(chunk, ref_chunk):
-                    ctx = self.user_histories[uid]
-                    p_chosen.append(compute_slate_logprob(self.policy, ctx, c_toks, self.device))
-                    p_rej.append(compute_slate_logprob(self.policy, ctx, r_toks, self.device))
-                    r_chosen.append(rc)
-                    r_rej.append(rr)
+                with amp_autocast_context(self.device):
+                    p_chosen, p_rej, r_chosen, r_rej = [], [], [], []
+                    for (uid, c_toks, r_toks, _), (rc, rr) in zip(chunk, ref_chunk):
+                        ctx = self.user_histories[uid]
+                        pair_lps = compute_slate_logprobs_batch(
+                            self.policy, ctx, [c_toks, r_toks], self.device
+                        )
+                        p_chosen.append(pair_lps[0])
+                        p_rej.append(pair_lps[1])
+                        r_chosen.append(rc)
+                        r_rej.append(rr)
 
-                loss, diag = compute_dpo_loss(
-                    torch.stack(p_chosen),
-                    torch.stack(p_rej),
-                    torch.stack(r_chosen),
-                    torch.stack(r_rej),
-                    beta=beta,
-                )
-                optimizer.zero_grad()
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(self.policy.parameters(), 1.0)
-                optimizer.step()
+                    loss, diag = compute_dpo_loss(
+                        torch.stack(p_chosen),
+                        torch.stack(p_rej),
+                        torch.stack(r_chosen),
+                        torch.stack(r_rej),
+                        beta=beta,
+                    )
+                    scaled_loss = loss / grad_accum_steps
+                scaled_loss.backward()
+                if c_idx % grad_accum_steps == 0 or c_idx == num_chunks:
+                    torch.nn.utils.clip_grad_norm_(self.policy.parameters(), 1.0)
+                    optimizer.step()
+                    optimizer.zero_grad()
 
                 tot_loss += float(loss.item())
                 tot_acc += diag["dpo_acc"]

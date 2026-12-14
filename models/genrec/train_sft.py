@@ -17,7 +17,14 @@ from eval_locked.user_simulator import run_simulated_ab
 from models.genrec.model import GenRecDecoder
 from models.genrec.trie import SemanticIDTrie, trie_constrained_mix_decode_batch
 from models.rqvae.train_rqvae import BOS_TOKEN_ID, PAD_TOKEN_ID
-from models.utils import load_config, load_json, resolve_device, save_json, set_seed
+from models.utils import (
+    amp_autocast_context,
+    load_config,
+    load_json,
+    resolve_device,
+    save_json,
+    set_seed,
+)
 
 
 class SIDSequenceDataset(Dataset):
@@ -120,7 +127,7 @@ def train_and_evaluate_sft(
 
     max_hist_items = int(cfg["data"].get("max_history_len", 16))
     histories = _build_user_token_histories(
-        train_df, sid_payload["items"], max_history_items=max_hist_items * 2, positive_only=True
+        train_df, sid_payload["items"], max_history_items=max_hist_items, positive_only=True
     )
 
     gcfg = cfg["genrec"]
@@ -162,19 +169,24 @@ def train_and_evaluate_sft(
     )
 
     epochs = int(gcfg.get("epochs", 5))
+    grad_accum_steps = max(1, int(gcfg.get("grad_accum_steps", 1)))
     last_loss = 0.0
     for _ in range(epochs):
         model.train()
         tot_loss = 0.0
         n_b = 0
-        for inp, tgt in loader:
-            inp = inp.to(device)
-            tgt = tgt.to(device)
-            _, loss = model(inp, tgt)
-            optimizer.zero_grad()
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            optimizer.step()
+        optimizer.zero_grad()
+        for step_idx, (inp, tgt) in enumerate(loader, start=1):
+            inp = inp.to(device, non_blocking=use_cuda)
+            tgt = tgt.to(device, non_blocking=use_cuda)
+            with amp_autocast_context(device):
+                _, loss = model(inp, tgt)
+                scaled_loss = loss / grad_accum_steps
+            scaled_loss.backward()
+            if step_idx % grad_accum_steps == 0 or step_idx == len(loader):
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                optimizer.step()
+                optimizer.zero_grad()
             tot_loss += float(loss.item())
             n_b += 1
         last_loss = tot_loss / max(1, n_b)

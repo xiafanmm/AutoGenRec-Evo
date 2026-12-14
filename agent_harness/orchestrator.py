@@ -162,6 +162,7 @@ class AutoResearchOrchestrator:
                         timeout_seconds=self.timeout_seconds,
                         baseline_hate_rate=baseline_hate,
                         gpu_id=item["gpu_id"],
+                        baseline_cfg=self.cfg,
                     )
             else:
                 with ThreadPoolExecutor(max_workers=batch_count) as pool:
@@ -178,6 +179,7 @@ class AutoResearchOrchestrator:
                             self.timeout_seconds,
                             baseline_hate,
                             item["gpu_id"],
+                            self.cfg,
                         )
                         fut_map[fut] = item["round_idx"]
                     for fut in as_completed(fut_map):

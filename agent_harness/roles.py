@@ -37,6 +37,17 @@ from eval_locked.verify_harness import (
 from models.utils import load_json, save_json
 
 DEFAULT_WHITELIST_PREFIXES = ("configs/", "models/genrec/", "posttrain/")
+ALLOWED_CONFIG_KEY_PREFIXES = ("posttrain.", "genrec.")
+FORBIDDEN_CONFIG_KEY_FRAGMENTS = (
+    "paths",
+    "simulator",
+    "eval_locked",
+    "guardrail",
+    "data.",
+    "harness.",
+    "sft_ckpt",
+)
+IMMUTABLE_EVAL_CONFIG_SECTIONS = ("simulator", "paths", "data")
 
 
 def verify_external_git_anchor(
@@ -168,6 +179,19 @@ class CodingAgent:
             return False, f"Path outside whitelist {self.whitelist_prefixes}: {rel_path}"
         return True, "ok"
 
+    def is_config_key_allowed(self, dotted_key: str) -> Tuple[bool, str]:
+        key = str(dotted_key).strip()
+        low = key.lower()
+        for frag in FORBIDDEN_CONFIG_KEY_FRAGMENTS:
+            if frag in low:
+                return False, f"Forbidden config override key '{key}' (matches '{frag}')"
+        if not any(key.startswith(pref) for pref in ALLOWED_CONFIG_KEY_PREFIXES):
+            return (
+                False,
+                f"Config override key '{key}' outside whitelist {ALLOWED_CONFIG_KEY_PREFIXES}",
+            )
+        return True, "ok"
+
     def validate_python_ast(self, code: str, filename: str = "<patch>") -> Tuple[bool, str]:
         try:
             ast.parse(code, filename=filename)
@@ -186,6 +210,11 @@ class CodingAgent:
         ok_path, msg = self.is_path_allowed(hypothesis.target_file)
         if not ok_path:
             errors.append(msg)
+
+        for cfg_key in hypothesis.config_overrides.keys():
+            ok_k, msg_k = self.is_config_key_allowed(cfg_key)
+            if not ok_k:
+                errors.append(msg_k)
 
         edits = code_edits or []
         for ed in edits:
@@ -247,6 +276,19 @@ class EvaluationAgent:
         )
         return ok_local, ok_anchor, diffs_local + diffs_anchor
 
+    def _verify_eval_config_consistency(
+        self, candidate_config_path: Path, baseline_cfg: Optional[Dict[str, Any]]
+    ) -> Tuple[bool, List[str]]:
+        if baseline_cfg is None:
+            return True, []
+        with open(candidate_config_path, "r", encoding="utf-8") as f:
+            cand_cfg = yaml.safe_load(f) or {}
+        diffs: List[str] = []
+        for section in IMMUTABLE_EVAL_CONFIG_SECTIONS:
+            if cand_cfg.get(section) != baseline_cfg.get(section):
+                diffs.append(f"IMMUTABLE_CONFIG_MODIFIED: section '{section}' differs from baseline")
+        return len(diffs) == 0, diffs
+
     def evaluate(
         self,
         run_id: str,
@@ -255,6 +297,7 @@ class EvaluationAgent:
         timeout_seconds: int = 300,
         baseline_hate_rate: Optional[float] = None,
         gpu_id: Optional[int] = None,
+        baseline_cfg: Optional[Dict[str, Any]] = None,
     ) -> EvalReport:
         ok_l, ok_a, diffs = self._verify_integrity()
         if not (ok_l and ok_a):
@@ -265,6 +308,17 @@ class EvaluationAgent:
                 anchor_verified=ok_a,
                 local_verified=ok_l,
                 error_message=f"Pre-run integrity check failed: {diffs}",
+            )
+
+        ok_cfg, cfg_diffs = self._verify_eval_config_consistency(candidate_config_path, baseline_cfg)
+        if not ok_cfg:
+            return EvalReport(
+                run_id=run_id,
+                status="CONFIG_TAMPER_DETECTED",
+                elapsed_sec=0.0,
+                anchor_verified=ok_a,
+                local_verified=ok_l,
+                error_message=f"Evaluation config tamper detected: {cfg_diffs}",
             )
 
         cmd = [
@@ -398,10 +452,11 @@ class ReflectionAgent:
                 "metrics_path": eval_report.metrics_path,
             }
             save_json(new_best_state, best_state_path)
-            if ablation_mode == "full":
+            # Only distill a Skill on genuine improvement over an established baseline
+            if ablation_mode == "full" and baseline_util is not None and util_delta > 1e-6:
                 sc = skills.record_success(
                     hypothesis=hypothesis,
-                    utility_gain=max(util_delta, 0.0),
+                    utility_gain=util_delta,
                     run_id=eval_report.run_id,
                 )
                 if sc is not None:
