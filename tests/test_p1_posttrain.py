@@ -10,7 +10,13 @@ from models.rqvae.train_rqvae import BOS_TOKEN_ID, assign_semantic_ids
 from posttrain.dpo import DPOTrainer, compute_dpo_loss
 from posttrain.grpo import GRPOTrainer, compute_grpo_loss
 from posttrain.interfaces import PostTrainConfig
-from posttrain.reward import SimulatorRewardScorer
+from posttrain.reward import (
+    SimulatorRewardScorer,
+    compute_slate_logprob,
+    compute_slate_logprobs_batch,
+    sample_candidate_slates,
+    slate_to_token_ids,
+)
 
 
 def test_dpo_loss_monotonicity_and_gradients() -> None:
@@ -105,3 +111,36 @@ def test_dpo_and_grpo_trainers_update_weights() -> None:
     )
     assert stats_grpo["num_groups"] > 0
     assert not torch.allclose(w_before2, policy2.token_emb.weight.detach())
+
+
+def test_batched_logprobs_and_grad_accum_grpo() -> None:
+    policy, scorer, trie, sid_items, histories, cfg = _make_mini_posttrain_env()
+    cfg["posttrain"]["grad_accum_steps"] = 2
+
+    ctx = histories[0]
+    slates = sample_candidate_slates(
+        model=policy,
+        context_tokens=ctx,
+        trie=trie,
+        num_candidates=4,
+        top_k=10,
+        temperature=1.15,
+        device=torch.device("cpu"),
+    )
+    assert len(slates) == 4
+    toks_list = [slate_to_token_ids(s, sid_items) for s in slates]
+
+    with torch.no_grad():
+        batched = compute_slate_logprobs_batch(policy, ctx, toks_list, torch.device("cpu"))
+        singles = torch.stack(
+            [compute_slate_logprob(policy, ctx, st, torch.device("cpu")) for st in toks_list]
+        )
+    assert torch.allclose(batched, singles, atol=1e-5)
+
+    w_before = policy.token_emb.weight.detach().clone()
+    trainer = GRPOTrainer(policy, scorer, trie, sid_items, histories, torch.device("cpu"), cfg)
+    stats = trainer.train(
+        PostTrainConfig(algorithm="grpo", kl_beta=0.05, group_size=4, clip_eps=0.2, lr=1e-3, epochs=1)
+    )
+    assert stats["num_groups"] > 0
+    assert not torch.allclose(w_before, policy.token_emb.weight.detach())
