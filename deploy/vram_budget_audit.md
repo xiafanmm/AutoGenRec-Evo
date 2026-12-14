@@ -101,4 +101,43 @@ bash deploy/run_single_4090_full.sh --stage all
 
 **P2 最终签核状态**：**READY（单卡 24G 显存峰值 ≤ 7.0 GB，全量 3-seed 预算 84–122 元 < 200 元上限，`eval_locked/` 零改动，准予上传服务器执行）**。
 
+---
+
+## 7. RTX 5060 Ti 8GB（Blackwell `sm_120`）单卡适配指南
+
+> 适用场景：自有 **RTX 5060 Ti 8GB** 本机 0 算力成本跑通真实 KuaiRand-Pure 联调与 P0/P1 验证，再按需在 8G 挂机跑完或切 4090 跑最终 3-seed。
+
+### 7.1 8GB 专用配置（`configs/p{0,1,2}_kuairand_8g.yaml`）峰值显存核算
+
+| 阶段 | 8G 关键调整（相对 4090 配置） | 等效超参 | 预计峰值显存 | 8G 安全结论 |
+| :--- | :--- | :--- | ---: | :--- |
+| **RQ-VAE / Simulator / B0 PLE** | 保持 `bs=512 / 1024`（`bf16`） | 不变 | **0.7–1.5 GB** | 安全（余量 >5 GB） |
+| **GenRec-SFT** | `batch_size: 64`, `grad_accum_steps: 4`, `eval_batch_size: 32`, `bf16` | 等效 `bs=256` | **3.3–4.1 GB** | 安全（≤ 4.5 GB） |
+| **DPO 后训练** | `batch_size: 16`, `grad_accum_steps: 4`, `bf16`, `num_workers: 1` | 等效 `bs=64` | **2.4–3.0 GB** | 安全（≤ 4.5 GB） |
+| **GRPO 后训练 / Auto Research** | `grpo_group_size: 8`, `grad_accum_steps: 4`, `timeout_seconds: 2400` | 等效 `G=8` | **2.2–2.8 GB** | 安全（≤ 4.5 GB） |
+
+### 7.2 Blackwell `sm_120` PyTorch `cu128` 安装（Windows / Linux `uv`）
+
+RTX 50 系列（compute capability `12.0` / `sm_120`）须使用 **CUDA 12.8+ 编译版 PyTorch**，否则触发 `no kernel image is available`（`deploy/check_gpu_env.py` 已内置 `sm_120` + CUDA matmul 自检）：
+
+```bash
+# Linux / WSL2 / Windows PowerShell（项目根目录，先 uv sync 再覆盖 cu128 PyTorch）
+uv sync
+uv pip install --upgrade torch --index-url https://download.pytorch.org/whl/cu128
+uv run python deploy/check_gpu_env.py --config configs/p2_kuairand_8g.yaml --min-vram-gb 7.0
+```
+
+### 7.3 「5060 Ti 联调 + 4090 跑终版」混合流程
+
+1. **阶段 A（本机 5060 Ti 8GB，0 元）**：放入 `data/raw/KuaiRand-Pure/` 后运行 P0 + P1 小轮联调，确认真实数据预处理、RQ-VAE 碰撞率、Simulator 标定与 GRPO 收敛无误：
+   ```bash
+   bash deploy/run_single_8g_5060ti.sh --stage p0
+   export OPENAI_API_KEY="<your_key>" # 联调也可传 --mock-llm
+   bash deploy/run_single_8g_5060ti.sh --stage p1 --p1-rounds 10
+   ```
+2. **阶段 B（可选 8G 挂机或切 4090 冲刺终版）**：
+   - 若时间充裕，可继续本机 0 元跑 `bash deploy/run_single_8g_5060ti.sh --stage p2`（`.done` 自动续跑）；
+   - 若需快速出 3-seed 全量消融（~1–2 天），用 `bash deploy/pack_for_server.sh --rsync <user@host>:/root/AutoGenRec-Evo <PORT>` 上传代码并切 1×RTX 4090 执行 `bash deploy/run_single_4090_full.sh --stage all`（总费用预计 84–122 元 < 200 元上限）。
+
+
 

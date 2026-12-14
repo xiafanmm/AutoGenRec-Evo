@@ -51,14 +51,36 @@ def _check_gpu(min_vram_gb: float, allow_cpu: bool) -> Tuple[str, str]:
     dev_count = torch.cuda.device_count()
     props = torch.cuda.get_device_properties(0)
     total_gb = props.total_memory / (1024**3)
+    major, minor = torch.cuda.get_device_capability(0)
+    cc_str = f"sm_{major}{minor}"
     bf16_ok = torch.cuda.is_bf16_supported()
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "<unset>")
+    arch_list = torch.cuda.get_arch_list() if hasattr(torch.cuda, "get_arch_list") else []
 
     detail = (
-        f"GPU[0]={props.name} | VRAM={total_gb:.2f} GB (要求 >= {min_vram_gb:.1f} GB) | "
+        f"GPU[0]={props.name} ({cc_str}) | VRAM={total_gb:.2f} GB (要求 >= {min_vram_gb:.1f} GB) | "
         f"visible_gpus={dev_count} (CUDA_VISIBLE_DEVICES={cvd}) | "
-        f"CUDA={torch.version.cuda} | bf16={bf16_ok}"
+        f"torch={torch.__version__} CUDA={torch.version.cuda} | bf16={bf16_ok}"
     )
+
+    # Blackwell (RTX 50 系列, compute capability >= 12.0) 需 PyTorch cu128+ (sm_120)
+    cu128_hint = (
+        "请升级至支持 Blackwell sm_120 的 PyTorch cu128："
+        "`uv pip install --upgrade torch --index-url https://download.pytorch.org/whl/cu128`"
+    )
+    if major >= 12 and not any(a in arch_list for a in ("sm_120", "compute_120", cc_str)):
+        return "FAIL", f"检测到 Blackwell GPU ({cc_str})，当前 PyTorch arch_list={arch_list} 不含 sm_120；{cu128_hint} | {detail}"
+
+    # 极小 CUDA tensor matmul 自检，拦截 kernel image 不兼容或驱动异常
+    try:
+        dtype = torch.bfloat16 if bf16_ok else torch.float32
+        t = torch.randn((16, 16), device="cuda:0", dtype=dtype)
+        _ = float((t @ t).sum().item())
+        torch.cuda.synchronize()
+    except Exception as exc:
+        extra = f" {cu128_hint}" if major >= 12 else ""
+        return "FAIL", f"CUDA matmul 自检失败（{exc}）。{extra} | {detail}"
+
     if total_gb < min_vram_gb:
         return "FAIL", f"显存不足：{detail}"
     if dev_count > 1:
