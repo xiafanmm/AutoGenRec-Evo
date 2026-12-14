@@ -26,8 +26,14 @@ uv sync
 
 ## Quickstart: Local Synthetic Smoke (1–2 min on Mac CPU/MPS)
 
+P0 foundation smoke:
 ```bash
 bash scripts/run_p0_smoke.sh
+```
+
+P1 DPO/GRPO + 3-round Multi-Agent Auto Research smoke (`--mock-llm`):
+```bash
+bash scripts/run_p1_smoke.sh
 ```
 
 Run unit tests:
@@ -38,16 +44,19 @@ uv run pytest -v
 
 ## Running on Real KuaiRand-Pure (1~4×RTX 4090 GPU)
 
-1. Place KuaiRand-Pure CSV files (`log_standard*.csv`, `log_random*.csv`, `video_features_basic*.csv`, optional `video_features_statistic*.csv` and `user_features*.csv`) under `data/raw/KuaiRand-Pure/`.
+1. Place KuaiRand-Pure CSV files (`log_standard*.csv`, `log_random*.csv`, `video_features_basic*.csv`, optional `user_features*.csv`) under `data/raw/KuaiRand-Pure/`.
 2. Sync environment on the GPU machine (device auto-detects `cuda`):
    ```bash
    uv sync
    ```
-3. Run the full P0 pipeline:
+3. Run P0 baseline + P1 DPO/GRPO + Multi-Agent Auto Research:
    ```bash
    uv run python -m eval_locked.verify_harness --verify
-   uv run python -m data.preprocess --config configs/p0_kuairand_4090.yaml
-   uv run python -m models.rqvae.train_rqvae --config configs/p0_kuairand_4090.yaml
-   uv run python -m eval_locked.train_simulator --config configs/p0_kuairand_4090.yaml
-   uv run python -m agent_harness.run_experiment --config configs/p0_kuairand_4090.yaml --hypothesis "KuaiRand-Pure P0 SFT baseline"
+   uv run python -m data.preprocess --config configs/p1_kuairand_4090.yaml
+   uv run python -m models.rqvae.train_rqvae --config configs/p1_kuairand_4090.yaml
+   uv run python -m eval_locked.train_simulator --config configs/p1_kuairand_4090.yaml
+   uv run python -m models.genrec.train_sft --config configs/p1_kuairand_4090.yaml
+   uv run python -m posttrain.train_posttrain --config configs/p1_kuairand_4090.yaml --method grpo
+   uv run python -m agent_harness.orchestrator --config configs/p1_kuairand_4090.yaml --rounds 20 --num-workers 4 --ablation full
+   uv run python -m agent_harness.replay --trajectory artifacts/kuairand_4090/p1_runs/trajectory.jsonl
    ```

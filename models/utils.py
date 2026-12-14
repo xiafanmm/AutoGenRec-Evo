@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import random
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, ContextManager, Dict
 
 import numpy as np
 import torch
 import yaml
+
+
+def amp_autocast_context(device: torch.device) -> ContextManager[Any]:
+    """Enable bfloat16 autocast on CUDA; safely fall back to FP32 on CPU/MPS."""
+    if device.type == "cuda":
+        return torch.amp.autocast("cuda", dtype=torch.bfloat16)
+    return contextlib.nullcontext()
 
 
 def resolve_device(device_pref: str = "auto") -> torch.device:
