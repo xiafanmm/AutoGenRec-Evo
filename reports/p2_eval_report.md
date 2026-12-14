@@ -49,3 +49,11 @@
 
 ## 4. 放行建议
 - **正式签核 PASS**：P2 工程底座、B0 基线、4 消融框架与简历级导出工具链均已通过独立复现与公平性审计，可直接合入主干并启动 RTX 4090 真实 KuaiRand-Pure 实验；W1/W2 可在 4090 长程多 seed 跑批前顺手加固。
+
+---
+
+## 5. P3 上卡前加固复验结论（commit `3d3c233`）：**PASS**
+- **完整性核查**：已合并 `xiafan/算法实现`（commit `3d3c233`），确认 `git diff v0.1-p0 -- eval_locked/` 为空（零漂移）。
+- **单测复验**：`uv run pytest -v` **31 / 31 PASSED（3.21s）**，覆盖 P3-1 变长曲线 forward-fill 与绘图、P3-2 `--stages` 断点续跑及元数据保护、P3-3 `data/validate_kuairand.py` 原始数据校验与异常用例（此前 W1/W2 均已闭环）。
+- **最终签核**：**PASS**，正式放行上 RTX 4090 跑真实 KuaiRand-Pure。
+
