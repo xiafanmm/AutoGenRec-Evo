@@ -52,3 +52,23 @@
 
 1. **修复 B1（合入前必做）**：在 `CodingAgent` 增加 `allowed_config_prefixes = ("posttrain.", "genrec.")` 强制校验 `config_overrides` 键名（严禁覆盖 `simulator.`、`paths.`、`harness.`、`data.`、`rqvae.`），并在 `EvaluationAgent.evaluate` 校验 `candidate_config` 的 `simulator`/`paths` 段与基线配置完全一致，补 1 条对抗回归单测。
 2. **顺手优化 W1（建议）**：`ReflectionAgent.reflect` 仅在 `baseline_util is not None and util_delta > 0` 时调用 `skills.record_success`。完成上述修复后复验通过即可立即签核 **PASS** 合入 `master`（`v0.2-p1`）。
+
+---
+
+## 5. P1 修复复验结论（commit `35631d6`）
+
+- **复验对象**：`xiafan/算法实现` commit `35631d6`（已合并至 `xiafan/算法测评`，`git diff v0.1-p0 -- eval_locked/` 为空）
+- **最终放行签核**：**PASS（正式放行合入 `master` 并签发 `v0.2-p1`）**
+
+### 5.1 独立复验实测结果
+- **`uv run pytest -v`**：**26 / 26 PASSED（3.81s）**，新增 B1 双层防注入、Skill 沉淀门槛与 batched logprob/grad-accum 单测全过。
+- **`bash scripts/run_p1_smoke.sh`**（总耗时 **`31.00s`**，较修复前提速 ~3x）：
+  - **SFT → DPO → GRPO 全指标单调跃升**：
+    - `NDCG@10`：`0.0643 → 0.0737 → 0.0966`；`HR@10`：`0.2540 → 0.2698 → 0.3016`；`IPS-NDCG@10`：`0.0224 → 0.0251 → 0.0278`
+    - `Composite Utility`：`12.4894 → 14.1451 → 17.5273`；`eCPM`：`1.935 → 3.368 → 4.051`；`Hate Rate`：`0.0559 → 0.0355 → 0.0279`；`Ad Ratio` 恒定 `0.200`（`Guardrails=True`）
+  - **3 轮 Auto Research & 轨迹回放**：`rounds_completed=3`, `keep_count=1`, `skills_count=0`（第 1 轮 `util_delta=0` 基线不再误沉淀），轨迹回放 `verified_metrics_files=3, mismatch_count=0, passed=True`。
+
+### 5.2 安全与优化闭环核查
+- **B1 双层纵深防御已闭环**：实测注入 `simulator.utility_weights.hate_penalty=0.0` 与 `paths.simulator_dir=/tmp/fake`——第一层 `CodingAgent` 返回 `validated=False`（白名单仅放行 `posttrain.*`/`genrec.*`）；第二层手动构造篡改 YAML 传入 `EvaluationAgent.evaluate(..., baseline_cfg=...)` 返回 `status=CONFIG_TAMPER_DETECTED`（拦截 `simulator`/`paths`/`data` 不可变段漂移）。
+- **W1/W2 及单卡 24GB O1-O3 已落位**：Skill 沉淀仅在 `baseline_util is not None and util_delta > 1e-6` 触发；SFT/PostTrain 历史长度对齐；CUDA bf16 AMP、`batch_size=128` + `grad_accum_steps=2`、`num_workers=1` 与 `timeout_seconds=1200` 均已就绪。
+
