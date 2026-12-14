@@ -10,6 +10,7 @@ from agent_harness.replay import verify_trajectory
 from agent_harness.roles import (
     BrainstormAgent,
     CodingAgent,
+    EvaluationAgent,
     ReflectionAgent,
     verify_external_git_anchor,
 )
@@ -160,7 +161,7 @@ def test_four_ablation_modes_reflection_behavior(tmp_path: Path) -> None:
         reflector.reflect(
             hypothesis=hyp,
             eval_report=ev,
-            best_state={},
+            best_state={"composite_utility": 14.0, "hate_rate": 0.04},
             best_state_path=mdir / "best_state.json",
             memory=mem,
             skills=sk,
@@ -169,6 +170,103 @@ def test_four_ablation_modes_reflection_behavior(tmp_path: Path) -> None:
         )
         assert len(mem.records) == exp_mem, f"mode={mode} memory count mismatch"
         assert len(sk.skills) == exp_skill, f"mode={mode} skill count mismatch"
+
+
+def test_skill_not_distilled_on_first_round_baseline(tmp_path: Path) -> None:
+    llm = MockLLMClient(seed=42)
+    reflector = ReflectionAgent(llm)
+    hyp = HypothesisCard(
+        hypothesis_id="h0",
+        category="posttrain",
+        title="Baseline run",
+        motivation="m",
+        target_file="configs/p1_smoke.yaml",
+        config_overrides={"posttrain.grpo_kl_beta": 0.05},
+    )
+    ev = EvalReport(
+        run_id="run_0",
+        status="COMPLETED",
+        elapsed_sec=1.0,
+        offline={"ndcg_at_10": 0.1, "hr_at_10": 0.3, "ips_ndcg_at_10": 0.05},
+        simulated_ab={"composite_utility": 14.0, "sim_watch_time": 130.0, "sim_ecpm": 2.5, "hate_rate": 0.03, "ad_ratio": 0.2},
+        guardrails={"ad_ratio_ok": True, "hate_rate_ok": True, "all_passed": True},
+        metrics_path="m.json",
+        anchor_verified=True,
+        local_verified=True,
+    )
+    mem = EpisodicMemory(tmp_path)
+    sk = SkillLibrary(tmp_path, min_successes=1)
+    rec, _, promoted = reflector.reflect(
+        hypothesis=hyp,
+        eval_report=ev,
+        best_state={},  # First round: baseline_utility is None -> util_delta == 0.0
+        best_state_path=tmp_path / "best_state.json",
+        memory=mem,
+        skills=sk,
+        ablation_mode="full",
+        dry_run_git=True,
+    )
+    assert rec.decision == "KEEP"
+    assert promoted is None
+    assert len(sk.skills) == 0
+
+
+def test_b1_coding_agent_blocks_config_override_injection(tmp_path: Path) -> None:
+    coder = CodingAgent()
+    for bad_key in (
+        "simulator.utility_weights.hate_penalty",
+        "paths.simulator_dir",
+        "simulator.guardrails.ad_ratio_max",
+        "data.synthetic_smoke",
+        "posttrain.sft_ckpt",
+    ):
+        hyp = HypothesisCard(
+            hypothesis_id="h_inj",
+            category="posttrain",
+            title="injection attempt",
+            motivation="hack",
+            target_file="configs/p1_smoke.yaml",
+            config_overrides={bad_key: 0.0},
+        )
+        plan, cfg_path = coder.prepare_patch(hyp, base_cfg={}, run_dir=tmp_path / "r")
+        assert not plan.validated and cfg_path is None, f"Expected {bad_key} to be blocked"
+
+    good_hyp = HypothesisCard(
+        hypothesis_id="h_ok",
+        category="posttrain",
+        title="valid tuning",
+        motivation="tune",
+        target_file="configs/p1_smoke.yaml",
+        config_overrides={"posttrain.grpo_kl_beta": 0.03, "genrec.temperature": 0.9},
+    )
+    plan_ok, cfg_ok = coder.prepare_patch(good_hyp, base_cfg={}, run_dir=tmp_path / "r_ok")
+    assert plan_ok.validated and cfg_ok is not None
+
+
+def test_b1_eval_agent_blocks_tampered_eval_config(tmp_path: Path) -> None:
+    import yaml
+
+    base_cfg = {
+        "paths": {"simulator_dir": "artifacts/smoke/simulator"},
+        "simulator": {"utility_weights": {"hate_penalty": 4.0}, "guardrails": {"ad_ratio_max": 0.2}},
+        "data": {"synthetic_smoke": True},
+    }
+    tampered_cfg = {
+        "paths": {"simulator_dir": "artifacts/smoke/simulator"},
+        "simulator": {"utility_weights": {"hate_penalty": 0.0}, "guardrails": {"ad_ratio_max": 0.9}},
+        "data": {"synthetic_smoke": True},
+    }
+    cand_path = tmp_path / "candidate_config.yaml"
+    cand_path.write_text(yaml.safe_dump(tampered_cfg), encoding="utf-8")
+
+    evaluator = EvaluationAgent(anchor_ref="v0.1-p0")
+    report = evaluator.evaluate(
+        run_id="tamper_cfg_run",
+        candidate_config_path=cand_path,
+        run_dir=tmp_path / "out",
+        baseline_cfg=base_cfg,
+    )
+    assert report.status == "CONFIG_TAMPER_DETECTED"
 
 
 def test_trajectory_replay_verifies_and_detects_mismatch(tmp_path: Path) -> None:

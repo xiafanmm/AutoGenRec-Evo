@@ -8,10 +8,11 @@ from typing import Any, Dict, List, Tuple
 import torch
 
 from models.genrec.trie import SemanticIDTrie
+from models.utils import amp_autocast_context
 from posttrain.interfaces import PostTrainConfig, PostTrainerInterface
 from posttrain.reward import (
     SimulatorRewardScorer,
-    compute_slate_logprob,
+    compute_slate_logprobs_batch,
     sample_candidate_slates,
     slate_to_token_ids,
 )
@@ -84,13 +85,14 @@ class GRPOTrainer(PostTrainerInterface):
         ad_max = int(gcfg.get("ad_slot_max", 2))
 
         train_users = sorted(self.user_histories.keys())[:max_users]
+        grad_accum_steps = max(1, int(pcfg.get("grad_accum_steps", 1)))
         optimizer = torch.optim.AdamW(
             self.policy.parameters(),
             lr=float(config.lr),
             weight_decay=float(pcfg.get("weight_decay", 0.01)),
         )
 
-        # Rollout groups once per epoch and optimize with PPO-clip + KL
+        # Rollout G candidates per user via batched KV-cached sampling, then optimize with PPO-clip + KL
         last_loss = 0.0
         last_kl = 0.0
         last_reward = 0.0
@@ -116,12 +118,12 @@ class GRPOTrainer(PostTrainerInterface):
                     continue
                 rewards = self.reward_scorer.score_slates([uid] * len(slates), slates)
                 slate_toks_list = [slate_to_token_ids(s, self.sid_items) for s in slates]
-                with torch.no_grad():
-                    old_lps = torch.stack(
-                        [compute_slate_logprob(self.policy, ctx, st, self.device) for st in slate_toks_list]
+                with torch.no_grad(), amp_autocast_context(self.device):
+                    old_lps = compute_slate_logprobs_batch(
+                        self.policy, ctx, slate_toks_list, self.device
                     )
-                    ref_lps = torch.stack(
-                        [compute_slate_logprob(self.ref_policy, ctx, st, self.device) for st in slate_toks_list]
+                    ref_lps = compute_slate_logprobs_batch(
+                        self.ref_policy, ctx, slate_toks_list, self.device
                     )
                 rew_t = torch.tensor(rewards, dtype=torch.float32, device=self.device)
                 rollouts.append((uid, slate_toks_list, old_lps, ref_lps, rew_t))
@@ -131,23 +133,27 @@ class GRPOTrainer(PostTrainerInterface):
 
             self.policy.train()
             tot_loss, tot_kl, tot_rew = 0.0, 0.0, 0.0
-            for uid, slate_toks_list, old_lps, ref_lps, rew_t in rollouts:
+            optimizer.zero_grad()
+            for r_idx, (uid, slate_toks_list, old_lps, ref_lps, rew_t) in enumerate(rollouts, start=1):
                 ctx = self.user_histories[uid]
-                new_lps = torch.stack(
-                    [compute_slate_logprob(self.policy, ctx, st, self.device) for st in slate_toks_list]
-                )
-                loss, diag = compute_grpo_loss(
-                    new_logps=new_lps,
-                    old_logps=old_lps,
-                    ref_logps=ref_lps,
-                    rewards=rew_t,
-                    clip_eps=float(config.clip_eps),
-                    kl_beta=float(config.kl_beta),
-                )
-                optimizer.zero_grad()
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(self.policy.parameters(), 1.0)
-                optimizer.step()
+                with amp_autocast_context(self.device):
+                    new_lps = compute_slate_logprobs_batch(
+                        self.policy, ctx, slate_toks_list, self.device
+                    )
+                    loss, diag = compute_grpo_loss(
+                        new_logps=new_lps,
+                        old_logps=old_lps,
+                        ref_logps=ref_lps,
+                        rewards=rew_t,
+                        clip_eps=float(config.clip_eps),
+                        kl_beta=float(config.kl_beta),
+                    )
+                    scaled_loss = loss / grad_accum_steps
+                scaled_loss.backward()
+                if r_idx % grad_accum_steps == 0 or r_idx == len(rollouts):
+                    torch.nn.utils.clip_grad_norm_(self.policy.parameters(), 1.0)
+                    optimizer.step()
+                    optimizer.zero_grad()
 
                 tot_loss += float(loss.item())
                 tot_kl += diag["kl"]
