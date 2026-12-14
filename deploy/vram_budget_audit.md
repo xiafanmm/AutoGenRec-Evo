@@ -64,3 +64,41 @@
 
 **最终放行状态**：**READY（准予单卡 24G RTX 4090 上线执行）**。
 
+---
+
+## 6. P2（commit `d8f3ec9`）单卡 24G 显存与 200 元总预算终审
+
+### 6.1 P2 新增模块显存与全量（P0 + P1 + P2 3-seed）总预算核算
+
+| 阶段 | 配置与执行规模（单卡 4090, `bf16`, `num_workers=1`） | 峰值显存 | 预计卡时（常规 / 保守） | 预计费用（常规 / 保守） |
+| :--- | :--- | ---: | ---: | ---: |
+| **P0 基础流水线** | Preprocess + RQ-VAE + Simulator + GenRec-SFT (`bs=128×2`) | **5.5–7.0 GB** | 4.5 h / 6.0 h | 4.86 / 6.48 元 |
+| **P1 主探索** | DPO/GRPO 基线 + `full` 主探索 60–80 轮（批量 rollout） | **2.5–4.0 GB** | 8.0 h / 14.0 h | 8.64 / 15.12 元 |
+| **P2 模型基线（3-seed）** | `b0` PLE (`0.67M, bs=1024`) + `b1` SFT + `b2_dpo` + `b2_grpo` × 3 seeds | **1.0–7.0 GB** | 5.3 h / 6.5 h | 5.72 / 7.02 元 |
+| **P2 四消融（3-seed×25r）** | `a0/a1/a2/a3` × 3 seeds × 25 轮 = **300 轮**（常规 6m/轮，保守 10m/轮） | **2.5–4.0 GB** | 30.0 h / 51.0 h | 32.40 / 55.08 元 |
+| **P2 简历图表导出** | `scripts/export_resume_report.py`（3 张 PNG + Case Studies，纯 CPU） | **0 GB** | < 0.05 h | ~0.05 元 |
+| **调试与容错缓冲** | 联调、重试、Replay 终验 | — | 30.0 h / 35.0 h | 32.40 / 37.80 元 |
+| **全量总计** | **P0 + P1 + P2 全量 3-seed + 缓冲（硬上限 185.18 h / 200 元）** | **≤ 7.0 GB** | **77.8 h / 112.5 h** | **84.02 / 121.50 元** |
+
+*预算守门提示*：
+- 按 O3 优化后常规/保守耗时（6–10 分钟/轮），**默认 3-seed × 25 轮全量跑批严格落在 200 元以内（占 42%–61%，余量 78–116 元）**，无需削减默认配置。
+- 若实测单轮超过 **15 分钟**，建议改用 `b0~b2` 3-seed + `a0~a2` 单 seed（`42`）+ `a3` 3-seed（降至 150 轮，省 50% 卡时），同时注意 `run_p2_ablations.py` 每个 seed 会重置单实例 `gpu_hours_used`，须以 `deploy/run_single_4090_full.sh` 的全局累计时长为准。
+
+### 6.2 服务器一键打包上传与启动 3 步速查
+
+```bash
+# 1) 本地免指纹上传（使用 git bundle 兼容 worktree，自动保留 .git 与 v0.1-p0 标签，排除 .venv/artifacts/__pycache__）
+bash deploy/pack_for_server.sh --rsync <user@host>:/root/AutoGenRec-Evo <PORT>
+# （或离线打包: bash deploy/pack_for_server.sh --bundle）
+
+# 2) 服务器端同步依赖并放置 KuaiRand-Pure 原始 CSV 至 data/raw/KuaiRand-Pure/
+cd /root/AutoGenRec-Evo && uv sync && uv run python deploy/check_gpu_env.py
+
+# 3) 启动单卡 24G 全流程（支持 .done 断点续跑；真实 LLM 需 export OPENAI_API_KEY=...，否则加 --mock-llm）
+export OPENAI_API_KEY="<your_key>"
+bash deploy/run_single_4090_full.sh --stage all
+```
+
+**P2 最终签核状态**：**READY（单卡 24G 显存峰值 ≤ 7.0 GB，全量 3-seed 预算 84–122 元 < 200 元上限，`eval_locked/` 零改动，准予上传服务器执行）**。
+
+

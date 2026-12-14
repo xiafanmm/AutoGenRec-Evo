@@ -70,33 +70,25 @@ def _check_raw_data(raw_dir: Path) -> Tuple[str, str]:
     if not raw_dir.exists():
         return "FAIL", f"原始数据目录不存在：{raw_dir}（请放入 KuaiRand-Pure CSV 文件）。"
 
-    std_files = sorted(raw_dir.glob("log_standard*.csv"))
-    rand_files = sorted(raw_dir.glob("log_random*.csv"))
-    video_files = sorted(raw_dir.glob("video_features_basic*.csv"))
-    user_files = sorted(raw_dir.glob("user_features*.csv"))
+    from data.validate_kuairand import validate_kuairand_raw_dir
 
-    missing: List[str] = []
-    if not std_files:
-        missing.append("log_standard*.csv")
-    if not video_files:
-        missing.append("video_features_basic*.csv")
-
-    empty_files = [
-        f.name for f in (std_files + rand_files + video_files + user_files) if f.stat().st_size == 0
-    ]
-    if missing:
-        return "FAIL", f"{raw_dir} 缺少必需文件：{', '.join(missing)}"
-    if empty_files:
-        return "FAIL", f"{raw_dir} 存在空文件：{', '.join(empty_files)}"
-
-    total_mb = sum(f.stat().st_size for f in (std_files + rand_files + video_files + user_files)) / (1024**2)
+    ok, report = validate_kuairand_raw_dir(raw_dir)
+    all_csvs = sorted(raw_dir.glob("*.csv"))
+    total_mb = sum(f.stat().st_size for f in all_csvs if f.is_file()) / (1024**2)
+    files = report.get("files", {})
     summary = (
-        f"{raw_dir} | std={len(std_files)}, rand={len(rand_files)}, "
-        f"video_basic={len(video_files)}, user={len(user_files)} | total={total_mb:.1f} MB"
+        f"{raw_dir} | std={len(files.get('log_standard', []))}, "
+        f"rand={len(files.get('log_random', []))}, "
+        f"video_basic={len(files.get('video_features_basic', []))}, "
+        f"user={len(files.get('user_features', []))} | total={total_mb:.1f} MB"
     )
-    if not rand_files:
-        return "WARN", f"未找到独立 log_random*.csv（若标准日志含 is_rand=1 列可继续）| {summary}"
-    return "PASS", summary
+    if not ok:
+        err_msg = "; ".join(report.get("errors", []))
+        return "FAIL", f"表头/防泄漏校验失败：{err_msg} | {summary}"
+    warnings = report.get("warnings", [])
+    if warnings:
+        return "PASS", f"表头与防泄漏列校验通过 ({summary}) | 注意: {'; '.join(warnings)}"
+    return "PASS", f"表头与防泄漏列校验通过 ({summary})"
 
 
 def _check_eval_locked(anchor_ref: str) -> Tuple[str, str]:
