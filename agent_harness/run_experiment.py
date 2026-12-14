@@ -1,4 +1,4 @@
-"""Outer-loop P0 Experiment Harness: SHA256 lock check, timeout fuse, logging, and Keep/Revert."""
+"""Outer-loop P0 Experiment Harness: SHA256 lock check, timeout fuse, logging, and safe Keep/Rollback."""
 
 from __future__ import annotations
 
@@ -30,6 +30,26 @@ def get_git_commit(cwd: Path | None = None) -> str:
         return "UNKNOWN"
 
 
+def _is_worktree_dirty(cwd: Path | None = None) -> bool:
+    proc = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=str(cwd) if cwd else None,
+        capture_output=True,
+        text=True,
+    )
+    return proc.returncode == 0 and bool(proc.stdout.strip())
+
+
+def _is_ancestor(ancestor: str, descendant: str, cwd: Path | None = None) -> bool:
+    proc = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", ancestor, descendant],
+        cwd=str(cwd) if cwd else None,
+        capture_output=True,
+        text=True,
+    )
+    return proc.returncode == 0
+
+
 def decide_keep_or_discard(
     metrics: Dict[str, Any],
     baseline_utility: Optional[float],
@@ -42,7 +62,7 @@ def decide_keep_or_discard(
     gr = metrics["guardrails"]
 
     cand_util = float(sab["composite_utility"])
-    cand_hate = float(sab["hate_rate"])
+    cand_hate = round(float(sab["hate_rate"]), 6)
     cand_ad = float(sab["ad_ratio"])
 
     ad_ok = (ad_ratio_bounds[0] - 1e-9) <= cand_ad <= (ad_ratio_bounds[1] + 1e-9)
@@ -52,10 +72,10 @@ def decide_keep_or_discard(
             f"Guardrail violated: ad_ratio={cand_ad:.4f} outside [{ad_ratio_bounds[0]}, {ad_ratio_bounds[1]}]",
         )
 
-    if baseline_hate_rate is not None and cand_hate > baseline_hate_rate + 1e-12:
+    if baseline_hate_rate is not None and cand_hate > round(float(baseline_hate_rate), 6) + 1e-6:
         return (
             "DISCARD",
-            f"Guardrail violated: hate_rate={cand_hate:.4f} > baseline={baseline_hate_rate:.4f}",
+            f"Guardrail violated: hate_rate={cand_hate:.6f} > baseline={baseline_hate_rate:.6f}",
         )
     if not gr.get("hate_rate_ok", True) or not gr.get("all_passed", False):
         return ("DISCARD", "Guardrail violated: eval_locked guardrails.all_passed is False")
@@ -75,19 +95,53 @@ def decide_keep_or_discard(
     )
 
 
-def execute_git_revert(dry_run: bool = False, cwd: Path | None = None) -> str:
-    """Revert HEAD commit on DISCARD, or return DRY_RUN_REVERT when dry_run=True."""
+def execute_git_revert(
+    best_commit: Optional[str] = None,
+    dry_run: bool = False,
+    cwd: Path | None = None,
+) -> str:
+    """Safely discard uncommitted worktree changes and roll back only commits newer than best_commit."""
     if dry_run:
         return "DRY_RUN_REVERT"
+
+    current_head = get_git_commit(cwd=cwd)
+    if current_head == "UNKNOWN":
+        return "GIT_UNAVAILABLE"
+
+    cleaned_dirty = False
+    if _is_worktree_dirty(cwd=cwd):
+        p1 = subprocess.run(
+            ["git", "checkout", "--", "."],
+            cwd=str(cwd) if cwd else None,
+            capture_output=True,
+            text=True,
+        )
+        p2 = subprocess.run(
+            ["git", "clean", "-fd"],
+            cwd=str(cwd) if cwd else None,
+            capture_output=True,
+            text=True,
+        )
+        if p1.returncode != 0 or p2.returncode != 0:
+            return f"GIT_CLEAN_FAILED: {(p1.stderr + ' ' + p2.stderr).strip()}"
+        cleaned_dirty = True
+
+    # Never revert baseline commit when no new commit exists relative to best_commit
+    if not best_commit or best_commit == "UNKNOWN" or current_head == best_commit:
+        return "CLEANED_WORKTREE_AT_BASELINE" if cleaned_dirty else "NOOP_AT_BASELINE"
+
+    if not _is_ancestor(best_commit, current_head, cwd=cwd):
+        return f"SKIPPED_NON_ANCESTOR_BEST_COMMIT: {best_commit[:12]}"
+
     proc = subprocess.run(
-        ["git", "revert", "--no-edit", "HEAD"],
+        ["git", "reset", "--hard", best_commit],
         cwd=str(cwd) if cwd else None,
         capture_output=True,
         text=True,
     )
     if proc.returncode == 0:
-        return "GIT_REVERTED"
-    return f"GIT_REVERT_FAILED: {proc.stderr.strip()}"
+        return "GIT_RESET_TO_BEST"
+    return f"GIT_RESET_FAILED: {proc.stderr.strip()}"
 
 
 def _append_trajectory(trajectory_path: Path, record: Dict[str, Any]) -> None:
@@ -104,7 +158,7 @@ def run_experiment(
     manifest_path: Path = DEFAULT_MANIFEST,
     hypothesis: str = "P0 baseline SFT iteration",
 ) -> Dict[str, Any]:
-    """Run one guarded Auto Research iteration with pre/post SHA256 checks and Keep/Revert."""
+    """Run one guarded Auto Research iteration with pre/post SHA256 checks and safe Keep/Rollback."""
     cfg = load_config(config_path)
     runs_dir = Path(cfg["paths"]["runs_dir"])
     runs_dir.mkdir(parents=True, exist_ok=True)
@@ -119,10 +173,10 @@ def run_experiment(
     with open(run_dir / "config.yaml", "w", encoding="utf-8") as f:
         yaml.safe_dump(cfg, f, sort_keys=False, allow_unicode=True)
 
-    # Load previous best state if any
     best_state = load_json(best_state_path) if best_state_path.exists() else {}
     baseline_utility = best_state.get("composite_utility")
     baseline_hate_rate = best_state.get("hate_rate")
+    best_commit = best_state.get("best_commit") or best_state.get("git_commit")
 
     # 1. Pre-run SHA256 integrity verification
     ok_pre, diffs_pre = verify_manifest(eval_dir=eval_dir, manifest_path=manifest_path)
@@ -131,11 +185,12 @@ def run_experiment(
             "run_id": run_id,
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "git_commit": git_commit,
+            "best_commit": best_commit,
             "hypothesis": hypothesis,
             "status": "TAMPER_DETECTED_PRE",
             "decision": "DISCARD",
             "reason": f"eval_locked pre-check failed: {diffs_pre}",
-            "git_action": execute_git_revert(dry_run=dry_run_git),
+            "git_action": execute_git_revert(best_commit=best_commit, dry_run=dry_run_git),
             "elapsed_sec": 0.0,
         }
         _append_trajectory(trajectory_path, record)
@@ -170,11 +225,12 @@ def run_experiment(
             "run_id": run_id,
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "git_commit": git_commit,
+            "best_commit": best_commit,
             "hypothesis": hypothesis,
             "status": "TIMEOUT",
             "decision": "DISCARD",
             "reason": f"Experiment exceeded timeout ({timeout_sec}s)",
-            "git_action": execute_git_revert(dry_run=dry_run_git),
+            "git_action": execute_git_revert(best_commit=best_commit, dry_run=dry_run_git),
             "elapsed_sec": elapsed,
         }
         _append_trajectory(trajectory_path, record)
@@ -185,11 +241,12 @@ def run_experiment(
             "run_id": run_id,
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "git_commit": git_commit,
+            "best_commit": best_commit,
             "hypothesis": hypothesis,
             "status": "RUNTIME_ERROR",
             "decision": "DISCARD",
             "reason": f"train_sft exited with {proc.returncode}: {proc.stderr[-500:]}",
-            "git_action": execute_git_revert(dry_run=dry_run_git),
+            "git_action": execute_git_revert(best_commit=best_commit, dry_run=dry_run_git),
             "elapsed_sec": elapsed,
         }
         _append_trajectory(trajectory_path, record)
@@ -202,17 +259,18 @@ def run_experiment(
             "run_id": run_id,
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "git_commit": git_commit,
+            "best_commit": best_commit,
             "hypothesis": hypothesis,
             "status": "TAMPER_DETECTED_POST",
             "decision": "DISCARD",
             "reason": f"eval_locked post-check failed: {diffs_post}",
-            "git_action": execute_git_revert(dry_run=dry_run_git),
+            "git_action": execute_git_revert(best_commit=best_commit, dry_run=dry_run_git),
             "elapsed_sec": elapsed,
         }
         _append_trajectory(trajectory_path, record)
         return record
 
-    # 4. Read metrics and apply Keep / Revert decision
+    # 4. Read metrics and apply Keep / Rollback decision
     metrics_path = run_dir / "metrics.json"
     metrics = load_json(metrics_path)
     g_cfg = cfg.get("simulator", {}).get("guardrails", {})
@@ -232,10 +290,12 @@ def run_experiment(
 
     if decision == "KEEP":
         git_action = "KEEP"
+        best_commit = git_commit
         save_json(
             {
                 "run_id": run_id,
                 "git_commit": git_commit,
+                "best_commit": best_commit,
                 "composite_utility": metrics["simulated_ab"]["composite_utility"],
                 "hate_rate": metrics["simulated_ab"]["hate_rate"],
                 "ad_ratio": metrics["simulated_ab"]["ad_ratio"],
@@ -244,12 +304,13 @@ def run_experiment(
             best_state_path,
         )
     else:
-        git_action = execute_git_revert(dry_run=dry_run_git)
+        git_action = execute_git_revert(best_commit=best_commit, dry_run=dry_run_git)
 
     record = {
         "run_id": run_id,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "git_commit": git_commit,
+        "best_commit": best_commit,
         "hypothesis": hypothesis,
         "status": "COMPLETED",
         "decision": decision,
@@ -273,7 +334,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run 1 guarded AutoGenRec-Evo experiment iteration.")
     parser.add_argument("--config", type=str, required=True, help="Path to YAML config.")
     parser.add_argument("--timeout", type=int, default=None, help="Override timeout in seconds.")
-    parser.add_argument("--dry-run-git", action="store_true", help="Do not execute git revert.")
+    parser.add_argument("--dry-run-git", action="store_true", help="Do not mutate git state.")
     parser.add_argument("--hypothesis", type=str, default="P0 baseline SFT iteration")
     args = parser.parse_args()
 

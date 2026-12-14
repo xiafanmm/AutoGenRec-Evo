@@ -21,7 +21,6 @@ rqvae:
   num_layers: 3
   codebook_size: 256
   commitment_cost: 0.25
-  ema_decay: 0.99
   batch_size: 512
   epochs: 80
   lr: 1.0e-3
@@ -47,7 +46,7 @@ simulator:
   bootstrap_samples: 1000
 
 genrec:
-  # ~25M parameters: 8 layers, d_model=384, n_heads=6, d_ff=1536 (SwiGLU)
+  # ~19.3M parameters: 8 layers, d_model=384, n_heads=6, d_ff=1536 (SwiGLU)
   d_model: 384
   n_heads: 6
   n_layers: 8
@@ -61,7 +60,8 @@ genrec:
   top_k: 10
   beam_size: 24
   temperature: 1.0
-  length_penalty: 1.0
+  window_stride_items: 2
+  eval_batch_size: 64
   target_ad_slots: 2
   ad_slot_min: 1
   ad_slot_max: 2

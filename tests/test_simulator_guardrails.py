@@ -54,3 +54,19 @@ def test_simulator_ad_fatigue_and_guardrails() -> None:
     assert res_spam["simulated_ab"]["sim_watch_time"] < res_ok["simulated_ab"]["sim_watch_time"]
     assert res_spam["simulated_ab"]["hate_rate"] > res_ok["simulated_ab"]["hate_rate"]
     assert res_spam["guardrails"]["hate_rate_ok"] is False
+
+
+def test_b2_identical_repro_hate_rate_does_not_false_trigger() -> None:
+    sim, u_feat, i_feat, is_ad, cfg = _make_fixture()
+    dev = torch.device("cpu")
+    recs = {u: [0, 1, 2, 20, 3, 4, 5, 21, 6, 7] for u in range(10)}
+
+    run1 = run_simulated_ab(sim, recs, u_feat, i_feat, is_ad, cfg, dev)
+    saved_rounded_hate = run1["simulated_ab"]["hate_rate"]
+
+    # Run 2 with exact same slates and 6-decimal rounded baseline_hate_rate from best_state.json
+    run2 = run_simulated_ab(
+        sim, recs, u_feat, i_feat, is_ad, cfg, dev, baseline_hate_rate=saved_rounded_hate
+    )
+    assert run2["guardrails"]["hate_rate_ok"] is True
+    assert run2["guardrails"]["all_passed"] is True

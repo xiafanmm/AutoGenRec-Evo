@@ -1,10 +1,16 @@
 """Tests for outer-loop Keep/Revert decision logic and tamper-detection abort."""
 
 from pathlib import Path
+import subprocess
 
 import yaml
 
-from agent_harness.run_experiment import decide_keep_or_discard, run_experiment
+from agent_harness.run_experiment import (
+    decide_keep_or_discard,
+    execute_git_revert,
+    get_git_commit,
+    run_experiment,
+)
 from eval_locked.verify_harness import write_manifest
 
 
@@ -72,3 +78,43 @@ def test_run_experiment_aborts_on_tampered_eval_locked(tmp_path: Path) -> None:
     assert rec["status"] == "TAMPER_DETECTED_PRE"
     assert rec["decision"] == "DISCARD"
     assert rec["git_action"] == "DRY_RUN_REVERT"
+
+
+def test_b3_git_rollback_dirty_worktree_and_baseline_protection(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+
+    f = repo / "model.py"
+    f.write_text("v = 0\n", encoding="utf-8")
+    subprocess.run(["git", "add", "model.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "baseline"], cwd=repo, check=True, capture_output=True)
+    c0 = get_git_commit(cwd=repo)
+
+    # 1. Clean worktree at baseline -> must NOT revert baseline commit
+    action1 = execute_git_revert(best_commit=c0, dry_run=False, cwd=repo)
+    assert action1 == "NOOP_AT_BASELINE"
+    assert get_git_commit(cwd=repo) == c0
+
+    # 2. Dirty worktree (modified tracked + untracked file) at baseline -> cleans worktree, keeps C0
+    f.write_text("v = 999\n", encoding="utf-8")
+    untracked = repo / "tmp_experiment.py"
+    untracked.write_text("junk\n", encoding="utf-8")
+    action2 = execute_git_revert(best_commit=c0, dry_run=False, cwd=repo)
+    assert action2 == "CLEANED_WORKTREE_AT_BASELINE"
+    assert get_git_commit(cwd=repo) == c0
+    assert f.read_text(encoding="utf-8") == "v = 0\n"
+    assert not untracked.exists()
+
+    # 3. New experimental commit C1 -> safely rolls back to C0
+    f.write_text("v = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "model.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "exp1"], cwd=repo, check=True, capture_output=True)
+    assert get_git_commit(cwd=repo) != c0
+
+    action3 = execute_git_revert(best_commit=c0, dry_run=False, cwd=repo)
+    assert action3 == "GIT_RESET_TO_BEST"
+    assert get_git_commit(cwd=repo) == c0
+    assert f.read_text(encoding="utf-8") == "v = 0\n"

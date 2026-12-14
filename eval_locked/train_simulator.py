@@ -65,12 +65,11 @@ def train_and_freeze_simulator(cfg: Dict) -> Dict:
     user_features = np.load(data_dir / "user_features.npy")
     item_features = np.load(data_dir / "item_features.npy")
     train_df = pd.read_csv(data_dir / "train_interactions.csv")
-    rand_df = pd.read_csv(data_dir / "rand_eval_interactions.csv")
+    rand_cal_df = pd.read_csv(data_dir / "rand_cal_interactions.csv")
     val_df = pd.read_csv(data_dir / "val_interactions.csv")
 
-    # Calibrate on standard train + unbiased is_rand=1 logs (50% of rand for calibration, keep full rand for OPE)
-    rand_cal = rand_df.iloc[: max(1, len(rand_df) // 2)]
-    cal_df = pd.concat([train_df, rand_cal], ignore_index=True)
+    # Calibrate strictly on standard train + disjoint rand_cal (never touch rand_ope)
+    cal_df = pd.concat([train_df, rand_cal_df], ignore_index=True)
 
     train_ds = _build_simulator_tensors(cal_df, user_features, item_features)
     val_ds = _build_simulator_tensors(val_df, user_features, item_features)
@@ -80,8 +79,22 @@ def train_and_freeze_simulator(cfg: Dict) -> Dict:
     epochs = int(scfg.get("epochs", 8))
     lr = float(scfg.get("lr", 2e-3))
 
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
-    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False)
+    use_cuda = device.type == "cuda"
+    num_workers = int(scfg.get("num_workers", 4 if use_cuda else 0))
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=use_cuda,
+    )
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=use_cuda,
+    )
 
     model = MultiTaskPLEUserSimulator(
         user_dim=user_features.shape[1],

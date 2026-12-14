@@ -13,6 +13,7 @@ EVAL_DIR = Path(__file__).resolve().parent
 DEFAULT_MANIFEST = EVAL_DIR / "manifest.sha256.json"
 
 LOCKED_FILES = [
+    "__init__.py",
     "metrics.py",
     "metrics_schema.json",
     "user_simulator.py",
@@ -70,6 +71,21 @@ def verify_manifest(
         actual_hash = sha256_file(fp)
         if actual_hash != exp_hash:
             diffs.append(f"MODIFIED: {rel} (expected {exp_hash[:12]}, got {actual_hash[:12]})")
+
+    # Guard against unregistered/injected files inside eval_locked/
+    manifest_resolved = manifest_path.resolve()
+    expected_set = set(expected.keys())
+    for fp in sorted(eval_dir.rglob("*")):
+        if fp.is_dir():
+            continue
+        if "__pycache__" in fp.parts or fp.suffix in (".pyc", ".pyo"):
+            continue
+        if fp.resolve() == manifest_resolved:
+            continue
+        rel = fp.relative_to(eval_dir).as_posix()
+        if rel not in expected_set:
+            diffs.append(f"UNEXPECTED: {rel}")
+
     return len(diffs) == 0, diffs
 
 
