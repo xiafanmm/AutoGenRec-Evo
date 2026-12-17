@@ -70,6 +70,7 @@ class DPOTrainer(PostTrainerInterface):
         target_ads = int(gcfg.get("target_ad_slots", 2))
         ad_min = int(gcfg.get("ad_slot_min", 1))
         ad_max = int(gcfg.get("ad_slot_max", 2))
+        ad_slot_strategy = str(gcfg.get("ad_slot_strategy", "fixed_interleave"))
 
         pairs: List[Tuple[int, List[int], List[int], float]] = []
         for uid in user_ids:
@@ -85,6 +86,7 @@ class DPOTrainer(PostTrainerInterface):
                 ad_slot_min=ad_min,
                 ad_slot_max=ad_max,
                 device=self.device,
+                ad_slot_strategy=ad_slot_strategy,
             )
             if len(slates) < 2:
                 continue

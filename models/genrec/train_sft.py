@@ -221,6 +221,7 @@ def train_and_evaluate_sft(
         ad_slot_max=ad_slot_max,
         device=device,
         prefill_batch_size=int(gcfg.get("eval_batch_size", 64)),
+        ad_slot_strategy=str(gcfg.get("ad_slot_strategy", "fixed_interleave")),
     )
 
     save_json({str(k): v for k, v in recommendations.items()}, out_dir / "recommendations.json")

@@ -13,7 +13,7 @@ import yaml
 
 from agent_harness.llm_client import MockLLMClient
 from agent_harness.orchestrator import AutoResearchOrchestrator
-from eval_judge_b.blind_judge import run_blind_judge_audit
+from eval_judge_b.blind_judge import run_blind_judge_audit, train_blind_judge
 from models.baselines.ple_rerank import train_and_evaluate_ple_baseline
 from models.genrec.train_sft import train_and_evaluate_sft
 from models.utils import load_config, load_json, save_json
@@ -28,30 +28,39 @@ AGENT_STAGE_MAP = {
 }
 
 
-def _agg_mean_std(vals: Sequence[float]) -> Dict[str, float]:
-    arr = np.asarray(vals, dtype=np.float64)
-    if len(arr) == 0:
+def _agg_mean_std(vals: Sequence[Optional[float]]) -> Dict[str, float]:
+    clean = [float(v) for v in vals if v is not None and np.isfinite(float(v))]
+    if not clean:
         return {"mean": 0.0, "std": 0.0}
+    arr = np.asarray(clean, dtype=np.float64)
+    ddof = 1 if len(arr) >= 2 else 0
     return {
         "mean": round(float(arr.mean()), 6),
-        "std": round(float(arr.std(ddof=0)), 6),
+        "std": round(float(arr.std(ddof=ddof)), 6),
     }
 
 
 def aggregate_ragged_curves(
-    curves: Sequence[Sequence[float]],
-) -> tuple[List[float], List[float]]:
-    """Forward-fill ragged per-seed utility curves to max length and return (mean_curve, std_curve)."""
+    curves: Sequence[Sequence[Optional[float]]],
+) -> tuple[List[Optional[float]], List[Optional[float]]]:
+    """Forward-fill ragged per-seed curves and aggregate with masked unbiased std (ddof=1 for n>=2)."""
     non_empty = [list(c) for c in curves if len(c) > 0]
     if not non_empty:
         return [], []
     max_len = max(len(c) for c in non_empty)
-    padded = np.asarray(
-        [c + [c[-1]] * (max_len - len(c)) for c in non_empty],
-        dtype=np.float64,
-    )
-    mean_c = [round(float(x), 6) for x in padded.mean(axis=0)]
-    std_c = [round(float(x), 6) for x in padded.std(axis=0, ddof=0)]
+    padded = [c + [c[-1]] * (max_len - len(c)) for c in non_empty]
+    mean_c: List[Optional[float]] = []
+    std_c: List[Optional[float]] = []
+    for col in range(max_len):
+        valid = [float(row[col]) for row in padded if row[col] is not None and np.isfinite(float(row[col]))]
+        if not valid:
+            mean_c.append(None)
+            std_c.append(None)
+        else:
+            arr = np.asarray(valid, dtype=np.float64)
+            ddof = 1 if len(arr) >= 2 else 0
+            mean_c.append(round(float(arr.mean()), 6))
+            std_c.append(round(float(arr.std(ddof=ddof)), 6))
     return mean_c, std_c
 
 
@@ -110,9 +119,11 @@ def analyze_agent_trajectory(
     late_kr = sum(1 for r in late if r.get("decision") == "KEEP") / max(1, len(late))
     overall_kr = sum(1 for r in records if r.get("decision") == "KEEP") / max(1, n)
 
-    best_curve: List[float] = []
+    best_curve: List[Optional[float]] = []
+    round_best_recs_paths: List[Optional[str]] = []
     running_best = -1e9
     best_record: Optional[Dict[str, Any]] = None
+    running_best_recs: Optional[str] = None
     ttt_round: Optional[int] = None
     ttt_gpu_hours: Optional[float] = None
 
@@ -125,10 +136,16 @@ def analyze_agent_trajectory(
             if u_val > running_best:
                 running_best = u_val
                 best_record = rec
+                m_path = ev.get("metrics_path")
+                if m_path:
+                    cand_recs = Path(m_path).parent / "recommendations.json"
+                    if cand_recs.exists():
+                        running_best_recs = str(cand_recs)
             if target_utility is not None and ttt_round is None and u_val >= target_utility:
                 ttt_round = idx
                 ttt_gpu_hours = float(rec.get("gpu_hours_cumulative", 0.0))
-        best_curve.append(round(running_best, 6) if running_best > -1e8 else 0.0)
+        best_curve.append(round(running_best, 6) if running_best > -1e8 else None)
+        round_best_recs_paths.append(running_best_recs)
 
     best_metrics = None
     best_recs_path: Optional[str] = None
@@ -157,6 +174,7 @@ def analyze_agent_trajectory(
         "best_utility_curve": best_curve,
         "best_metrics": best_metrics,
         "best_recommendations_path": best_recs_path,
+        "round_best_recommendations_paths": round_best_recs_paths,
         "gpu_hours_total": float(records[-1].get("gpu_hours_cumulative", 0.0)) if records else 0.0,
     }
 
@@ -202,12 +220,16 @@ def compute_fair_round_and_paired_stats(
                 if not curve:
                     continue
                 idx = min(eff_fair, len(curve)) - 1
-                fv = float(curve[idx])
-                lv = float(curve[-1])
-                fair_vals.append(fv)
-                final_vals.append(lv)
-                per_seed_fair[str(s_key)] = round(fv, 6)
-                per_seed_final[str(s_key)] = round(lv, 6)
+                fv_raw = curve[idx]
+                lv_raw = curve[-1]
+                if fv_raw is not None:
+                    fv = float(fv_raw)
+                    fair_vals.append(fv)
+                    per_seed_fair[str(s_key)] = round(fv, 6)
+                if lv_raw is not None:
+                    lv = float(lv_raw)
+                    final_vals.append(lv)
+                    per_seed_final[str(s_key)] = round(lv, 6)
             ab["best_utility_at_fair_round"] = _agg_mean_std(fair_vals)
             ab["final_best_utility"] = _agg_mean_std(final_vals)
             ab["per_seed_fair_round_utility"] = per_seed_fair
@@ -216,12 +238,30 @@ def compute_fair_round_and_paired_stats(
             curve = ab.get("best_utility_curve") or []
             if curve:
                 idx = min(eff_fair, len(curve)) - 1
-                ab["best_utility_at_fair_round"] = _agg_mean_std([float(curve[idx])])
-                ab["final_best_utility"] = _agg_mean_std([float(curve[-1])])
+                ab["best_utility_at_fair_round"] = _agg_mean_std([curve[idx]])
+                ab["final_best_utility"] = _agg_mean_std([curve[-1]])
             elif ab.get("best_metrics_agg"):
                 u = ab["best_metrics_agg"]["composite_utility"]
                 ab["best_utility_at_fair_round"] = dict(u)
                 ab["final_best_utility"] = dict(u)
+
+        # W3: extract fair-round-best recommendation paths per ablation group
+        per_seed_round_recs = ab.get("per_seed_round_rec_paths") or {}
+        if per_seed_round_recs:
+            fr_paths: List[str] = []
+            for _s_key, r_paths in sorted(per_seed_round_recs.items(), key=lambda kv: int(kv[0])):
+                if not r_paths:
+                    continue
+                idx = min(eff_fair, len(r_paths)) - 1
+                if r_paths[idx]:
+                    fr_paths.append(str(r_paths[idx]))
+            ab["fair_round_rec_paths"] = fr_paths
+            summary.setdefault("fair_round_rec_paths", {})[k] = fr_paths
+
+    # Mirror static model rec_paths into fair_round_rec_paths so Blind Judge B can rank all systems
+    for m_key, m_paths in summary.get("rec_paths", {}).items():
+        if m_key not in ablations:
+            summary.setdefault("fair_round_rec_paths", {})[m_key] = list(m_paths)
 
     # Multi-seed paired comparisons: A3 vs A0, A3 vs A2 (and A3 vs A1 if present)
     paired: Dict[str, Any] = {}
@@ -475,8 +515,9 @@ def run_p2_ablations(
             early_krs, late_krs, overall_krs = [], [], []
             skill_cnts, gpu_hrs, ttt_rounds = [], [], []
             best_metrics_list: List[Dict[str, Any]] = []
-            curves: List[List[float]] = []
-            per_seed_curves: Dict[str, List[float]] = {}
+            curves: List[List[Optional[float]]] = []
+            per_seed_curves: Dict[str, List[Optional[float]]] = {}
+            per_seed_round_rec_paths: Dict[str, List[Optional[str]]] = {}
             traj_paths: List[str] = []
             ab_rec_paths: List[str] = []
 
@@ -531,6 +572,8 @@ def run_p2_ablations(
                 if diag["best_utility_curve"]:
                     curves.append(diag["best_utility_curve"])
                     per_seed_curves[str(s)] = diag["best_utility_curve"]
+                if diag.get("round_best_recommendations_paths"):
+                    per_seed_round_rec_paths[str(s)] = diag["round_best_recommendations_paths"]
                 if diag.get("best_recommendations_path"):
                     ab_rec_paths.append(str(diag["best_recommendations_path"]))
 
@@ -553,6 +596,7 @@ def run_p2_ablations(
                 "best_utility_curve": mean_curve,
                 "best_utility_curve_std": std_curve,
                 "per_seed_curves": per_seed_curves,
+                "per_seed_round_rec_paths": per_seed_round_rec_paths,
                 "best_metrics_agg": _aggregate_model_runs(best_metrics_list) if best_metrics_list else None,
                 "trajectory_paths": traj_paths,
             }
@@ -563,20 +607,51 @@ def run_p2_ablations(
         compute_fair_round_and_paired_stats(summary, fair_round=fair_round)
 
         if with_blind_judge:
-            primary_utils: Dict[str, float] = {}
+            fair_primary_utils: Dict[str, float] = {}
+            final_primary_utils: Dict[str, float] = {}
             for m_key, m_val in summary.get("models", {}).items():
                 if m_val and "composite_utility" in m_val:
-                    primary_utils[m_key] = float(m_val["composite_utility"]["mean"])
+                    u = float(m_val["composite_utility"]["mean"])
+                    fair_primary_utils[m_key] = u
+                    final_primary_utils[m_key] = u
             for a_key, a_val in summary.get("ablations", {}).items():
-                bm = a_val.get("best_metrics_agg") if a_val else None
-                if bm and "composite_utility" in bm:
-                    primary_utils[a_key] = float(bm["composite_utility"]["mean"])
-            summary["blind_judge_b"] = run_blind_judge_audit(
+                if not a_val:
+                    continue
+                if a_val.get("best_utility_at_fair_round"):
+                    fair_primary_utils[a_key] = float(a_val["best_utility_at_fair_round"]["mean"])
+                if a_val.get("final_best_utility"):
+                    final_primary_utils[a_key] = float(a_val["final_best_utility"]["mean"])
+                elif a_val.get("best_metrics_agg"):
+                    final_primary_utils[a_key] = float(a_val["best_metrics_agg"]["composite_utility"]["mean"])
+
+            judge_dir = out_dir / "blind_judge_b"
+            judge, judge_meta = train_blind_judge(base_cfg, output_dir=judge_dir)
+            fair_rec_map = summary.get("fair_round_rec_paths") or summary.get("rec_paths", {})
+            final_rec_map = summary.get("rec_paths", {})
+
+            fair_report = run_blind_judge_audit(
                 cfg=base_cfg,
-                system_rec_paths=summary.get("rec_paths", {}),
-                primary_utilities=primary_utils,
-                output_dir=out_dir / "blind_judge_b",
+                system_rec_paths=fair_rec_map,
+                primary_utilities=fair_primary_utils,
+                output_dir=judge_dir,
+                judge=judge,
+                judge_meta=judge_meta,
             )
+            fair_report["eval_scope"] = "fair_round_best"
+            fair_report["fair_round"] = summary.get("fair_round")
+
+            final_report = run_blind_judge_audit(
+                cfg=base_cfg,
+                system_rec_paths=final_rec_map,
+                primary_utilities=final_primary_utils,
+                output_dir=None,
+                judge=judge,
+                judge_meta=judge_meta,
+            )
+            final_report["eval_scope"] = "final_best"
+            fair_report["final_best_spearman_rho"] = final_report["spearman_rho"]
+            summary["blind_judge_b"] = fair_report
+            summary["blind_judge_b_final_best"] = final_report
 
         save_json(summary, summary_path)
     finally:

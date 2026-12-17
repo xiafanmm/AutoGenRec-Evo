@@ -104,6 +104,7 @@ def run_posttrain(
         clip_eps=float(pcfg.get("grpo_clip_eps", 0.2)),
         lr=float(pcfg.get("lr", 3e-4)),
         epochs=int(pcfg.get("epochs", 2)),
+        credit_mode=str(pcfg.get("grpo_credit_mode", "slate_level")),
     )
 
     if algo == "dpo":
@@ -111,7 +112,7 @@ def run_posttrain(
     else:
         trainer = GRPOTrainer(model, scorer, trie, sid_payload["items"], histories, device, cfg)
 
-    train_stats = trainer.train(pt_cfg)
+    train_stats = trainer.train(pt_cfg, baseline_hate_rate=baseline_hate_rate)
     ckpt_path = out_dir / f"genrec_{algo}.pt"
     torch.save(model.state_dict(), ckpt_path)
 
@@ -135,6 +136,7 @@ def run_posttrain(
         ad_slot_max=int(gcfg.get("ad_slot_max", 2)),
         device=device,
         prefill_batch_size=int(gcfg.get("eval_batch_size", 64)),
+        ad_slot_strategy=str(gcfg.get("ad_slot_strategy", "fixed_interleave")),
     )
     save_json({str(k): v for k, v in recommendations.items()}, out_dir / "recommendations.json")
 

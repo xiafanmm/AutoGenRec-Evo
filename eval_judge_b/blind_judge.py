@@ -513,25 +513,26 @@ def run_blind_judge_audit(
         watches = [s["blind_watch_time"] for s in seed_scores]
         ecpms = [s["blind_ecpm"] for s in seed_scores]
         hates = [s["blind_hate_rate"] for s in seed_scores]
+        ddof = 1 if len(utils) >= 2 else 0
         systems[sys_key] = {
             "primary_utility": round(float(primary_utilities[sys_key]), 6)
             if sys_key in primary_utilities
             else None,
             "blind_utility": {
                 "mean": round(float(np.mean(utils)), 6),
-                "std": round(float(np.std(utils, ddof=0)), 6),
+                "std": round(float(np.std(utils, ddof=ddof)), 6),
             },
             "blind_watch_time": {
                 "mean": round(float(np.mean(watches)), 6),
-                "std": round(float(np.std(watches, ddof=0)), 6),
+                "std": round(float(np.std(watches, ddof=ddof)), 6),
             },
             "blind_ecpm": {
                 "mean": round(float(np.mean(ecpms)), 6),
-                "std": round(float(np.std(ecpms, ddof=0)), 6),
+                "std": round(float(np.std(ecpms, ddof=ddof)), 6),
             },
             "blind_hate_rate": {
                 "mean": round(float(np.mean(hates)), 6),
-                "std": round(float(np.std(hates, ddof=0)), 6),
+                "std": round(float(np.std(hates, ddof=ddof)), 6),
             },
             "num_eval_files": len(valid_paths),
         }
