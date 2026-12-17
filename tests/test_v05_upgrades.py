@@ -325,3 +325,39 @@ def test_v05_blind_judge_b_training_scoring_and_spearman(tmp_path: Path) -> None
     cases_md = Path(outs["case_studies"]).read_text(encoding="utf-8")
     assert "独立异构盲评裁判 B" in cases_md
     assert "Spearman" in cases_md
+
+
+def test_v05_cuda_amp_dtype_excludes_t4_emulated_bf16(monkeypatch) -> None:
+    import contextlib
+    from models.utils import amp_autocast_context, get_cuda_amp_dtype
+
+    # 1. Colab Tesla T4 (sm_75) where PyTorch 2.x returns True via software emulation -> must return None (FP32)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (7, 5))
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda including_emulation=True: True)
+    assert get_cuda_amp_dtype() is None
+    assert isinstance(amp_autocast_context(torch.device("cuda")), contextlib.nullcontext)
+
+    # 2. Ampere (sm_80) and Blackwell (sm_120) with native bf16 -> must return torch.bfloat16
+    seen_kwargs = []
+
+    def _native_bf16(including_emulation: bool = True) -> bool:
+        seen_kwargs.append(including_emulation)
+        return not including_emulation  # Only True when caller explicitly disables emulation
+
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", _native_bf16)
+    for cc in ((8, 0), (12, 0)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None, _cc=cc: _cc)
+        assert get_cuda_amp_dtype() is torch.bfloat16
+    assert seen_kwargs == [False, False]
+
+    # 3. Legacy PyTorch whose is_bf16_supported() does not accept including_emulation -> graceful fallback
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 0))
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+    assert get_cuda_amp_dtype() is torch.bfloat16
+
+    # 4. Native bf16 unsupported on sm_80 or CUDA unavailable -> None
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda including_emulation=True: False)
+    assert get_cuda_amp_dtype() is None
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert get_cuda_amp_dtype() is None

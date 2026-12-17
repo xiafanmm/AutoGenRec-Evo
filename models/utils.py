@@ -14,23 +14,40 @@ import torch
 import yaml
 
 
-def get_cuda_amp_dtype() -> torch.dtype | None:
-    """Return torch.bfloat16 on bf16-capable CUDA GPUs; otherwise None (FP32 fallback).
+def get_cuda_amp_dtype(device: torch.device | int | None = None) -> torch.dtype | None:
+    """Return torch.bfloat16 on native bf16-capable CUDA GPUs (sm_80+); otherwise None (FP32 fallback).
 
-    Older GPUs such as Colab T4 (sm_75) do not support native bfloat16; returning None
-    disables AMP autocast so training safely runs in FP32 with zero NaN risk.
+    Older GPUs such as Colab Tesla T4 (sm_75) lack native hardware bfloat16 tensor cores,
+    yet PyTorch 2.x may report ``torch.cuda.is_bf16_supported() == True`` via slow software
+    emulation. Requiring compute capability major >= 8 and ``including_emulation=False``
+    explicitly excludes T4/Turing so training safely falls back to FP32 with zero NaN risk.
     """
-    if torch.cuda.is_available():
-        is_bf16_ok = getattr(torch.cuda, "is_bf16_supported", None)
-        if callable(is_bf16_ok) and is_bf16_ok():
-            return torch.bfloat16
+    if not torch.cuda.is_available():
+        return None
+
+    get_cap = getattr(torch.cuda, "get_device_capability", None)
+    if not callable(get_cap):
+        return None
+    major, _ = get_cap(device)
+    if major < 8:
+        return None
+
+    is_bf16_ok = getattr(torch.cuda, "is_bf16_supported", None)
+    if not callable(is_bf16_ok):
+        return None
+    try:
+        supported = bool(is_bf16_ok(including_emulation=False))
+    except TypeError:
+        supported = bool(is_bf16_ok())
+    if supported:
+        return torch.bfloat16
     return None
 
 
 def amp_autocast_context(device: torch.device) -> ContextManager[Any]:
-    """Enable bfloat16 autocast on bf16-capable CUDA GPUs; safely fall back to FP32 on T4/CPU/MPS."""
+    """Enable bfloat16 autocast on native bf16-capable CUDA GPUs (sm_80+); safely fall back to FP32 on T4/CPU/MPS."""
     if device.type == "cuda":
-        amp_dtype = get_cuda_amp_dtype()
+        amp_dtype = get_cuda_amp_dtype(device)
         if amp_dtype is not None:
             return torch.amp.autocast("cuda", dtype=amp_dtype)
     return contextlib.nullcontext()
