@@ -39,3 +39,31 @@ def schedule_kl_beta(base_beta: float, step: int, total_steps: int) -> float:
     """
     _ = (step, total_steps, math.pi)
     return max(0.0, float(base_beta))
+
+
+def weight_item_advantages(
+    item_advantages: torch.Tensor,
+    item_hates: torch.Tensor,
+    is_ad: torch.Tensor,
+    hate_multiplier: float = 0.0,
+) -> torch.Tensor:
+    """Re-weight per-slot advantages (G, K) using per-item hate risk and ad indicators."""
+    _ = is_ad
+    lam = max(0.0, float(hate_multiplier))
+    if lam == 0.0:
+        return item_advantages
+    centered_hate = item_hates - item_hates.mean(dim=0, keepdim=True)
+    return item_advantages - lam * centered_hate
+
+
+def update_hate_multiplier(
+    lam: float,
+    batch_hate: float,
+    target_hate: float,
+    lr: float = 5.0,
+    max_lam: float = 20.0,
+) -> float:
+    """Projected Primal-Dual ascent update for the online hate-rate Lagrange multiplier."""
+    step = float(lr) * (float(batch_hate) - float(target_hate))
+    updated = float(lam) + step
+    return max(0.0, min(float(max_lam), updated))

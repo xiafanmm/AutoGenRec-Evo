@@ -73,6 +73,8 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
         "  - posttrain.grpo_kl_beta: float in [0.01, 0.15]\n"
         "  - posttrain.grpo_clip_eps: float in [0.10, 0.30]\n"
         "  - posttrain.grpo_credit_mode: 'slate_level' | 'item_level' (item_level aligns per-item logP and slot advantages)\n"
+        "  - posttrain.primal_dual_enabled: bool (enable online Lagrangian dual hate-rate control)\n"
+        "  - posttrain.dual_lr: float in [1.0, 15.0]\n"
         "  - posttrain.dpo_beta: float in [0.05, 0.30]\n"
         "  - posttrain.sampling_temperature: float in [0.80, 1.40]\n"
         "  - posttrain.reward_weights.watch_time: float in [0.5, 2.0]\n"
@@ -88,8 +90,10 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
         "  - Must export pure PyTorch functions:\n"
         "      transform_advantages(advantages: torch.Tensor, rewards: torch.Tensor) -> torch.Tensor\n"
         "      schedule_kl_beta(base_beta: float, step: int, total_steps: int) -> float\n"
-        "  - ONLY 'math' and 'torch' imports are allowed; NEVER import os/sys/subprocess/socket/urllib/pathlib/shutil/importlib "
-        "or call open/eval/exec/__import__/getattr or reference eval_locked."
+        "  - Optional v0.6 hooks:\n"
+        "      weight_item_advantages(item_advantages, item_hates, is_ad, hate_multiplier=0.0) -> torch.Tensor\n"
+        "      update_hate_multiplier(lam, batch_hate, target_hate, lr=5.0, max_lam=20.0) -> float\n"
+        "  - ONLY '__future__', 'math', 'torch', 'typing' imports are allowed; all other imports are blocked."
     )
 
     def __init__(

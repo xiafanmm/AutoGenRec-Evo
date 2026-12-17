@@ -22,9 +22,9 @@ def test_p3_1_ragged_curves_forward_fill_and_plotting(tmp_path: Path) -> None:
         [[10.0, 12.0, 15.0, 16.0], [11.0, 14.0]]
     )
     assert len(mean_c) == 4 and len(std_c) == 4
-    # Forward-filled seed 2 is [11.0, 14.0, 14.0, 14.0]
+    # Forward-filled seed 2 is [11.0, 14.0, 14.0, 14.0]; W2 unbiased sample std (ddof=1 for n>=2)
     assert mean_c == [10.5, 13.0, 14.5, 15.0]
-    assert std_c == [0.5, 1.0, 0.5, 1.0]
+    assert std_c == [0.707107, 1.414214, 0.707107, 1.414214]
 
     def _ms(v: float):
         return {"mean": v, "std": 0.1}
