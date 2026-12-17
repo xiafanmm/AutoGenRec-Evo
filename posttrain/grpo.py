@@ -13,10 +13,13 @@ from posttrain.evolvable_strategy import schedule_kl_beta, transform_advantages
 from posttrain.interfaces import PostTrainConfig, PostTrainerInterface
 from posttrain.reward import (
     SimulatorRewardScorer,
+    compute_item_logprobs_batch,
     compute_slate_logprobs_batch,
     sample_candidate_slates,
     slate_to_token_ids,
 )
+
+VALID_GRPO_CREDIT_MODES = ("slate_level", "item_level")
 
 
 def compute_grpo_loss(
@@ -28,9 +31,26 @@ def compute_grpo_loss(
     kl_beta: float = 0.05,
     step: int = 0,
     total_steps: int = 1,
+    credit_mode: str = "slate_level",
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
-    """Compute critic-free GRPO loss (group-relative normalized advantage + PPO-clip + k3 KL)."""
-    raw_adv = (rewards - rewards.mean()) / (rewards.std(unbiased=False) + 1e-8)
+    """Compute critic-free GRPO loss (slate-level (G,) or item-level (G, K) + PPO-clip + k3 KL)."""
+    if credit_mode not in VALID_GRPO_CREDIT_MODES:
+        raise ValueError(
+            f"Unsupported credit_mode={credit_mode!r}; expected one of {VALID_GRPO_CREDIT_MODES}"
+        )
+    if credit_mode == "item_level":
+        if rewards.ndim != 2 or new_logps.shape != rewards.shape:
+            raise ValueError(
+                f"item_level credit_mode expects 2D (G, K) tensors, got rewards={tuple(rewards.shape)}, "
+                f"new_logps={tuple(new_logps.shape)}"
+            )
+        # Per-slot group-relative normalization across the G rollouts
+        slot_mean = rewards.mean(dim=0, keepdim=True)
+        slot_std = rewards.std(dim=0, unbiased=False, keepdim=True)
+        raw_adv = (rewards - slot_mean) / (slot_std + 1e-8)
+    else:
+        raw_adv = (rewards - rewards.mean()) / (rewards.std(unbiased=False) + 1e-8)
+
     adv = transform_advantages(raw_adv, rewards)
     if adv.shape != raw_adv.shape or not torch.isfinite(adv).all():
         raise ValueError("evolvable_strategy.transform_advantages returned invalid tensor")
@@ -48,10 +68,15 @@ def compute_grpo_loss(
     eff_kl_beta = max(0.0, float(schedule_kl_beta(float(kl_beta), step=step, total_steps=max(1, total_steps))))
     total_loss = pg_loss + eff_kl_beta * kl
     with torch.no_grad():
+        mean_rew = (
+            float(rewards.sum(dim=-1).mean().item())
+            if credit_mode == "item_level"
+            else float(rewards.mean().item())
+        )
         diag = {
             "pg_loss": float(pg_loss.item()),
             "kl": float(kl.item()),
-            "mean_reward": float(rewards.mean().item()),
+            "mean_reward": mean_rew,
             "effective_kl_beta": eff_kl_beta,
         }
     return total_loss, diag
@@ -91,6 +116,13 @@ class GRPOTrainer(PostTrainerInterface):
         target_ads = int(gcfg.get("target_ad_slots", 2))
         ad_min = int(gcfg.get("ad_slot_min", 1))
         ad_max = int(gcfg.get("ad_slot_max", 2))
+        ad_slot_strategy = str(gcfg.get("ad_slot_strategy", "fixed_interleave"))
+        credit_mode = str(pcfg.get("grpo_credit_mode", config.credit_mode)).lower()
+        if credit_mode not in VALID_GRPO_CREDIT_MODES:
+            raise ValueError(
+                f"Unsupported grpo_credit_mode={credit_mode!r}; expected one of {VALID_GRPO_CREDIT_MODES}"
+            )
+        tokens_per_item = len(next(iter(self.sid_items.values()))["token_ids"]) if self.sid_items else 5
 
         train_users = sorted(self.user_histories.keys())[:max_users]
         grad_accum_steps = max(1, int(pcfg.get("grad_accum_steps", 1)))
@@ -120,24 +152,39 @@ class GRPOTrainer(PostTrainerInterface):
                     trie=self.trie,
                     num_candidates=group_size,
                     top_k=top_k,
+                    tokens_per_item=tokens_per_item,
                     temperature=temp,
                     target_ad_slots=target_ads,
                     ad_slot_min=ad_min,
                     ad_slot_max=ad_max,
                     device=self.device,
+                    ad_slot_strategy=ad_slot_strategy,
                 )
                 if len(slates) < 2:
                     continue
-                rewards = self.reward_scorer.score_slates([uid] * len(slates), slates)
                 slate_toks_list = [slate_to_token_ids(s, self.sid_items) for s in slates]
-                with torch.no_grad(), amp_autocast_context(self.device):
-                    old_lps = compute_slate_logprobs_batch(
-                        self.policy, ctx, slate_toks_list, self.device
+                if credit_mode == "item_level":
+                    item_utils, _item_hates, _item_is_ads = self.reward_scorer.score_slates_per_item(
+                        [uid] * len(slates), slates
                     )
-                    ref_lps = compute_slate_logprobs_batch(
-                        self.ref_policy, ctx, slate_toks_list, self.device
-                    )
-                rew_t = torch.tensor(rewards, dtype=torch.float32, device=self.device)
+                    with torch.no_grad(), amp_autocast_context(self.device):
+                        old_lps = compute_item_logprobs_batch(
+                            self.policy, ctx, slate_toks_list, self.device, tokens_per_item=tokens_per_item
+                        )
+                        ref_lps = compute_item_logprobs_batch(
+                            self.ref_policy, ctx, slate_toks_list, self.device, tokens_per_item=tokens_per_item
+                        )
+                    rew_t = torch.tensor(item_utils, dtype=torch.float32, device=self.device)
+                else:
+                    rewards = self.reward_scorer.score_slates([uid] * len(slates), slates)
+                    with torch.no_grad(), amp_autocast_context(self.device):
+                        old_lps = compute_slate_logprobs_batch(
+                            self.policy, ctx, slate_toks_list, self.device
+                        )
+                        ref_lps = compute_slate_logprobs_batch(
+                            self.ref_policy, ctx, slate_toks_list, self.device
+                        )
+                    rew_t = torch.tensor(rewards, dtype=torch.float32, device=self.device)
                 rollouts.append((uid, slate_toks_list, old_lps, ref_lps, rew_t))
 
             if not rollouts:
@@ -149,9 +196,14 @@ class GRPOTrainer(PostTrainerInterface):
             for r_idx, (uid, slate_toks_list, old_lps, ref_lps, rew_t) in enumerate(rollouts, start=1):
                 ctx = self.user_histories[uid]
                 with amp_autocast_context(self.device):
-                    new_lps = compute_slate_logprobs_batch(
-                        self.policy, ctx, slate_toks_list, self.device
-                    )
+                    if credit_mode == "item_level":
+                        new_lps = compute_item_logprobs_batch(
+                            self.policy, ctx, slate_toks_list, self.device, tokens_per_item=tokens_per_item
+                        )
+                    else:
+                        new_lps = compute_slate_logprobs_batch(
+                            self.policy, ctx, slate_toks_list, self.device
+                        )
                     loss, diag = compute_grpo_loss(
                         new_logps=new_lps,
                         old_logps=old_lps,
@@ -161,6 +213,7 @@ class GRPOTrainer(PostTrainerInterface):
                         kl_beta=float(config.kl_beta),
                         step=global_step,
                         total_steps=estimated_total_steps,
+                        credit_mode=credit_mode,
                     )
                     global_step += 1
                     last_eff_kl_beta = diag["effective_kl_beta"]
@@ -183,6 +236,8 @@ class GRPOTrainer(PostTrainerInterface):
 
         return {
             "method": "grpo",
+            "credit_mode": credit_mode,
+            "ad_slot_strategy": ad_slot_strategy,
             "group_size": group_size,
             "num_groups": total_groups,
             "grpo_loss": round(last_loss, 6),

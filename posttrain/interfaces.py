@@ -17,6 +17,7 @@ class PostTrainConfig:
     clip_eps: float = 0.2
     lr: float = 1e-4
     epochs: int = 3
+    credit_mode: str = "slate_level"  # "slate_level" | "item_level"
 
 
 class RewardScorer(ABC):

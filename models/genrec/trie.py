@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from itertools import combinations
+import math
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -123,6 +125,99 @@ def _decode_branch_cached(
     return results
 
 
+VALID_AD_SLOT_STRATEGIES = ("fixed_interleave", "late_nonconsec", "fatigue_aware")
+
+
+def _select_ad_positions(
+    top_k: int,
+    n_ads: int,
+    ad_slot_strategy: str = "fixed_interleave",
+    org_scores: Optional[Sequence[float]] = None,
+    ad_scores: Optional[Sequence[float]] = None,
+    fatigue_alpha: float = 0.15,
+) -> set[int]:
+    """Select non-consecutive ad slot indices under the configured slot orchestration strategy."""
+    if ad_slot_strategy not in VALID_AD_SLOT_STRATEGIES:
+        raise ValueError(
+            f"Unsupported ad_slot_strategy={ad_slot_strategy!r}; expected one of {VALID_AD_SLOT_STRATEGIES}"
+        )
+    if n_ads <= 0 or top_k <= 0:
+        return set()
+
+    if ad_slot_strategy == "fixed_interleave":
+        ad_positions: set[int] = set()
+        if n_ads == 1:
+            ad_positions.add(min(3, top_k - 1))
+        else:
+            step = max(2, top_k // (n_ads + 1))
+            pos = step
+            for _ in range(n_ads):
+                while pos in ad_positions or (pos - 1) in ad_positions:
+                    pos += 1
+                if pos < top_k:
+                    ad_positions.add(pos)
+                pos += step
+        return ad_positions
+
+    if ad_slot_strategy == "late_nonconsec":
+        # Place ads as late as possible while remaining strictly non-consecutive (e.g. {7, 9} for K=10, n=2)
+        ad_positions = set()
+        pos = top_k - 1
+        while len(ad_positions) < n_ads and pos >= 0:
+            ad_positions.add(pos)
+            pos -= 2
+        return ad_positions
+
+    # fatigue_aware: evaluate valid non-consecutive layouts using analytical fatigue + ad-density proxy
+    min_start = 1 if top_k > n_ads else 0
+    candidate_positions = list(range(min_start, top_k))
+    valid_layouts: List[Tuple[int, ...]] = []
+    for comb in combinations(candidate_positions, n_ads):
+        if all(comb[i + 1] - comb[i] >= 2 for i in range(len(comb) - 1)):
+            valid_layouts.append(comb)
+    if not valid_layouts:
+        return _select_ad_positions(top_k, n_ads, ad_slot_strategy="late_nonconsec")
+
+    n_org = max(0, top_k - n_ads)
+    if org_scores and len(org_scores) >= n_org and n_org > 0:
+        s_o = list(org_scores[:n_org])
+        m_o = max(s_o)
+        w_org = [math.exp(max(-10.0, min(0.0, v - m_o))) for v in s_o]
+    else:
+        w_org = [1.0 - 0.05 * i for i in range(n_org)]
+
+    if ad_scores and len(ad_scores) >= n_ads:
+        s_a = list(ad_scores[:n_ads])
+        m_a = max(s_a)
+        w_ad = [math.exp(max(-10.0, min(0.0, v - m_a))) for v in s_a]
+    else:
+        w_ad = [1.0 - 0.05 * i for i in range(n_ads)]
+
+    best_layout = valid_layouts[-1]
+    best_score = -1e18
+    for layout in valid_layouts:
+        ad_set = set(layout)
+        ads_so_far = 0
+        org_idx = 0
+        ad_idx = 0
+        score = 0.0
+        for pos in range(top_k):
+            fat = math.exp(-fatigue_alpha * ads_so_far)
+            if pos in ad_set:
+                dens = ads_so_far / max(1, pos)
+                score += w_ad[ad_idx] * fat - 0.32 * dens
+                ad_idx += 1
+                ads_so_far += 1
+            else:
+                if org_idx < len(w_org):
+                    score += w_org[org_idx] * fat
+                org_idx += 1
+        if score > best_score:
+            best_score = score
+            best_layout = layout
+    return set(best_layout)
+
+
 def _interleave_mix_slate(
     org_cands: List[Tuple[int, float]],
     ad_cands: List[Tuple[int, float]],
@@ -130,6 +225,8 @@ def _interleave_mix_slate(
     target_ad_slots: int,
     ad_slot_min: int,
     ad_slot_max: int,
+    ad_slot_strategy: str = "fixed_interleave",
+    fatigue_alpha: float = 0.15,
 ) -> List[int]:
     n_ads = min(len(ad_cands), max(ad_slot_min, min(ad_slot_max, target_ad_slots)))
     n_org = max(0, top_k - n_ads)
@@ -139,18 +236,14 @@ def _interleave_mix_slate(
     if not selected_ads:
         return selected_org[:top_k]
 
-    ad_positions = set()
-    if n_ads == 1:
-        ad_positions.add(min(3, top_k - 1))
-    else:
-        step = max(2, top_k // (n_ads + 1))
-        pos = step
-        for _ in range(n_ads):
-            while pos in ad_positions or (pos - 1) in ad_positions:
-                pos += 1
-            if pos < top_k:
-                ad_positions.add(pos)
-            pos += step
+    ad_positions = _select_ad_positions(
+        top_k=top_k,
+        n_ads=len(selected_ads),
+        ad_slot_strategy=ad_slot_strategy,
+        org_scores=[sc for _, sc in org_cands[:n_org]],
+        ad_scores=[sc for _, sc in ad_cands[:n_ads]],
+        fatigue_alpha=fatigue_alpha,
+    )
 
     slate: List[int] = []
     org_idx = 0
@@ -182,6 +275,7 @@ def trie_constrained_mix_decode(
     ad_slot_min: int = 1,
     ad_slot_max: int = 2,
     device: torch.device | None = None,
+    ad_slot_strategy: str = "fixed_interleave",
 ) -> List[int]:
     """Decode Top-K mix-ranked slate (organic + ad) using shared KV-cache prefill."""
     model.eval()
@@ -220,6 +314,7 @@ def trie_constrained_mix_decode(
         target_ad_slots=target_ad_slots,
         ad_slot_min=ad_slot_min,
         ad_slot_max=ad_slot_max,
+        ad_slot_strategy=ad_slot_strategy,
     )
 
 
@@ -237,6 +332,7 @@ def trie_constrained_mix_decode_batch(
     ad_slot_max: int = 2,
     device: torch.device | None = None,
     prefill_batch_size: int = 64,
+    ad_slot_strategy: str = "fixed_interleave",
 ) -> Dict[int, List[int]]:
     """Batch-prefill users grouped by exact context length, then run KV-cached Trie beam search."""
     model.eval()
@@ -286,5 +382,6 @@ def trie_constrained_mix_decode_batch(
                     target_ad_slots=target_ad_slots,
                     ad_slot_min=ad_slot_min,
                     ad_slot_max=ad_slot_max,
+                    ad_slot_strategy=ad_slot_strategy,
                 )
     return results

@@ -118,6 +118,89 @@ class SimulatorRewardScorer(RewardScorer):
             rewards.append(float(reward))
         return rewards
 
+    @torch.no_grad()
+    def score_slates_per_item(
+        self, user_ids: Sequence[int], slates: Sequence[Sequence[int]]
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return per-slot (item_util, item_hate, is_ad) arrays of shape (G, K)."""
+        g_size = len(slates)
+        if g_size == 0:
+            empty = np.zeros((0, 0), dtype=np.float32)
+            return empty, empty, empty
+        k_len = len(slates[0])
+        if k_len == 0:
+            empty = np.zeros((g_size, 0), dtype=np.float32)
+            return empty, empty, empty
+
+        rows_x: List[np.ndarray] = []
+        rows_ad: List[int] = []
+        ads_so_far_list: List[int] = []
+        consec_list: List[int] = []
+        dens_list: List[float] = []
+        ad_violations: List[float] = []
+
+        for uid, slate in zip(user_ids, slates):
+            if len(slate) != k_len:
+                raise ValueError(f"All slates must share length K={k_len}, got {len(slate)}")
+            u_feat = self.user_features[int(uid)]
+            ads_so_far = 0
+            prev_ad = 0
+            slate_ads = 0
+            for pos, iid in enumerate(slate):
+                is_ad = int(self.item_is_ad[int(iid)])
+                dens = ads_so_far / max(1, pos)
+                ctx = np.array(
+                    [float(is_ad), float(pos) / max(1, k_len - 1), dens, float(prev_ad)],
+                    dtype=np.float32,
+                )
+                rows_x.append(np.concatenate([u_feat, self.item_features[int(iid)], ctx], axis=0))
+                rows_ad.append(is_ad)
+                ads_so_far_list.append(ads_so_far)
+                consec_list.append(1 if (is_ad == 1 and prev_ad == 1) else 0)
+                dens_list.append(dens)
+                ads_so_far += is_ad
+                prev_ad = is_ad
+                slate_ads += is_ad
+            u_ad_ratio = float(slate_ads) / float(k_len)
+            ad_violations.append(
+                max(0.0, self.ad_min - u_ad_ratio) + max(0.0, u_ad_ratio - self.ad_max)
+            )
+
+        x_t = torch.tensor(np.asarray(rows_x, dtype=np.float32), device=self.device)
+        ad_t = torch.tensor(np.asarray(rows_ad, dtype=np.float32), device=self.device)
+        preds = self.simulator(x_t, ad_t)
+
+        base_click = preds["click_prob"].float().cpu().numpy()
+        base_play = preds["play_time"].float().cpu().numpy()
+        base_hate = preds["hate_prob"].float().cpu().numpy()
+        base_ecpm = preds["ecpm_proxy"].float().cpu().numpy()
+
+        ads_arr = np.asarray(ads_so_far_list, dtype=np.float32)
+        consec_arr = np.asarray(consec_list, dtype=np.float32)
+        dens_arr = np.asarray(dens_list, dtype=np.float32)
+        is_ad_arr = np.asarray(rows_ad, dtype=np.float32)
+
+        fatigue = np.exp(-self.fatigue_alpha * ads_arr - self.consec_penalty * consec_arr)
+        eff_click = np.clip(base_click * fatigue, 0.0, 1.0)
+        eff_play = base_play * fatigue
+        eff_hate = np.clip(
+            base_hate + 0.08 * dens_arr * is_ad_arr + 0.12 * consec_arr, 0.0, 1.0
+        )
+        eff_ecpm = base_ecpm * eff_click * is_ad_arr
+
+        ad_viol_arr = np.repeat(np.asarray(ad_violations, dtype=np.float32), k_len)
+        item_util = (
+            self.w_watch * (eff_play / 10.0)
+            + self.w_ecpm * eff_ecpm
+            - self.w_hate * (eff_hate * (10.0 / float(k_len)))
+            - self.w_ad_pen * ad_viol_arr * (10.0 / float(k_len))
+        )
+        return (
+            item_util.reshape(g_size, k_len).astype(np.float32),
+            eff_hate.reshape(g_size, k_len).astype(np.float32),
+            is_ad_arr.reshape(g_size, k_len).astype(np.float32),
+        )
+
 
 def slate_to_token_ids(
     slate: Sequence[int], sid_items: Dict[str, Dict[str, Any]]
@@ -166,6 +249,72 @@ def compute_slate_logprobs_batch(
     slate_tgt = tgt_t[:, slate_start : slate_start + n_slate]
     gathered = slate_lp.gather(dim=-1, index=slate_tgt.unsqueeze(-1)).squeeze(-1)
     return gathered.mean(dim=-1)
+
+
+def compute_item_logprobs_batch(
+    model: torch.nn.Module,
+    context_tokens: Sequence[int],
+    slate_tokens_list: Sequence[Sequence[int]],
+    device: torch.device,
+    tokens_per_item: int = 5,
+    max_batch_size: int = 64,
+) -> torch.Tensor:
+    """Compute per-item average log-probs (G, K) conditioned independently on `context_tokens`.
+
+    Aligns training distribution log P(i_{g,k} | u) directly with Trie-constrained inference.
+    """
+    g_size = len(slate_tokens_list)
+    if g_size == 0:
+        return torch.zeros((0, 0), device=device)
+    n_slate = len(slate_tokens_list[0])
+    if n_slate == 0:
+        return torch.zeros((g_size, 0), device=device)
+    if n_slate % tokens_per_item != 0:
+        raise ValueError(
+            f"Slate token length {n_slate} is not divisible by tokens_per_item={tokens_per_item}"
+        )
+    k_items = n_slate // tokens_per_item
+
+    # Deduplicate identical items across the (G, K) grid for fast batched forward with exact gradients
+    unique_items: List[Tuple[int, ...]] = []
+    item_to_uidx: Dict[Tuple[int, ...], int] = {}
+    inv_indices: List[List[int]] = []
+    for st in slate_tokens_list:
+        if len(st) != n_slate:
+            raise ValueError(f"Expected equal slate token length {n_slate}, got {len(st)}")
+        row_idx: List[int] = []
+        for k in range(k_items):
+            toks = tuple(int(t) for t in st[k * tokens_per_item : (k + 1) * tokens_per_item])
+            u_i = item_to_uidx.get(toks)
+            if u_i is None:
+                u_i = len(unique_items)
+                item_to_uidx[toks] = u_i
+                unique_items.append(toks)
+            row_idx.append(u_i)
+        inv_indices.append(row_idx)
+
+    max_ctx = max(1, model.max_seq_len - tokens_per_item)
+    ctx = list(context_tokens)[-max_ctx:]
+    ctx_len = len(ctx)
+
+    inps = [ctx + list(toks)[:-1] for toks in unique_items]
+    tgts = [list(toks) for toks in unique_items]
+
+    chunk_lps: List[torch.Tensor] = []
+    step_bs = max(1, int(max_batch_size))
+    for start in range(0, len(unique_items), step_bs):
+        end = min(start + step_bs, len(unique_items))
+        inp_t = torch.tensor(inps[start:end], dtype=torch.long, device=device)
+        tgt_t = torch.tensor(tgts[start:end], dtype=torch.long, device=device)
+        logits, _ = model(inp_t)
+        log_probs = F.log_softmax(logits.float(), dim=-1)
+        item_lp = log_probs[:, ctx_len - 1 : ctx_len - 1 + tokens_per_item, :]
+        gathered = item_lp.gather(dim=-1, index=tgt_t.unsqueeze(-1)).squeeze(-1)
+        chunk_lps.append(gathered.mean(dim=-1))
+
+    unique_lps = torch.cat(chunk_lps, dim=0)
+    inv_t = torch.tensor(inv_indices, dtype=torch.long, device=device)
+    return unique_lps[inv_t]
 
 
 @torch.no_grad()
@@ -243,6 +392,7 @@ def sample_candidate_slates(
     ad_slot_min: int = 1,
     ad_slot_max: int = 2,
     device: torch.device | None = None,
+    ad_slot_strategy: str = "fixed_interleave",
 ) -> List[List[int]]:
     """Sample `num_candidates` diverse valid mix-ranked slates via batched KV-cached rollout."""
     model.eval()
@@ -284,6 +434,7 @@ def sample_candidate_slates(
             target_ad_slots=target_ad_slots,
             ad_slot_min=ad_slot_min,
             ad_slot_max=ad_slot_max,
+            ad_slot_strategy=ad_slot_strategy,
         )
         if len(slate) == top_k:
             slates.append(slate)
