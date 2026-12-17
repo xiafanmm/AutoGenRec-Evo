@@ -117,7 +117,7 @@ class DPOTrainer(PostTrainerInterface):
 
         # Precompute frozen reference log-probs once
         ref_cache: List[Tuple[torch.Tensor, torch.Tensor]] = []
-        with torch.no_grad():
+        with torch.no_grad(), amp_autocast_context(self.device):
             for uid, chosen_toks, rej_toks, _ in pairs:
                 ctx = self.user_histories[uid]
                 rc = compute_slate_logprob(self.ref_policy, ctx, chosen_toks, self.device)
