@@ -228,7 +228,9 @@ def _plot_ablation_comparison(summary: Dict[str, Any], out_path: Path) -> None:
 
 
 def generate_case_studies_md(
-    trajectory_paths: List[Path], out_path: Path
+    trajectory_paths: List[Path],
+    out_path: Path,
+    blind_judge_b: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Extract structured self-correction & skill evolution Case Studies from trajectory.jsonl."""
     records: List[Dict[str, Any]] = []
@@ -300,11 +302,37 @@ def generate_case_studies_md(
             )
             if sk:
                 lines.append(f"- **沉淀 Skill**：`{sk.get('skill_id')}` (`{sk.get('name')}`)")
+            if rec.get("code_patch_applied"):
+                lines.append("- **Code-Level Patch**：已安全应用并通过 AST + `py_compile` + 接口 Smoke 验证（`posttrain/evolvable_strategy.py`）")
             lines.append("")
             case_idx += 1
 
     if case_idx == 1:
         lines.append("_暂无可提取的轨迹记录。_\n")
+
+    if blind_judge_b and blind_judge_b.get("systems"):
+        lines.extend(
+            [
+                "## 独立异构盲评裁判 B 交叉检验汇总",
+                "",
+                f"- **架构**：`{blind_judge_b.get('arch', 'DCNv2-CrossNet+ResGLU')}`（与主 PLE 模拟器异构，严格不参与 RL 训练）",
+                f"- **Spearman 排序相关系数 $\\rho$**：**`{blind_judge_b.get('spearman_rho', 0.0):.4f}`**",
+                "",
+                "| 系统 | Primary Utility | Primary Rank | Blind Judge B Utility | Blind Rank |",
+                "| :--- | :---: | :---: | :---: | :---: |",
+            ]
+        )
+        for sys_key, sdata in blind_judge_b["systems"].items():
+            pu = sdata.get("primary_utility")
+            pu_s = f"{pu:.4f}" if pu is not None else "N/A"
+            bu = sdata.get("blind_utility", {})
+            bu_s = f"{bu.get('mean', 0.0):.4f}"
+            if bu.get("std", 0.0) > 0:
+                bu_s += f" ± {bu['std']:.4f}"
+            lines.append(
+                f"| `{sys_key}` | {pu_s} | {sdata.get('primary_rank', 'N/A')} | **{bu_s}** | {sdata.get('blind_rank', 'N/A')} |"
+            )
+        lines.append("")
 
     md = "\n".join(lines) + "\n"
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -340,7 +368,7 @@ def export_resume_artifacts(
                 traj_paths = [Path(p) for p in paths]
                 break
 
-    generate_case_studies_md(traj_paths, p_cases)
+    generate_case_studies_md(traj_paths, p_cases, blind_judge_b=summary.get("blind_judge_b"))
     return {
         "pareto_frontier": str(p_pareto),
         "keep_rate_evolution": str(p_keep),

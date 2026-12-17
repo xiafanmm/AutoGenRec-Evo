@@ -14,6 +14,7 @@ class HypothesisCard:
     motivation: str
     target_file: str
     config_overrides: Dict[str, Any] = field(default_factory=dict)
+    code_edits: List[Dict[str, str]] = field(default_factory=list)
     expected_effect: str = ""
     risk: str = ""
     skill_used: Optional[str] = None
@@ -34,6 +35,8 @@ class PatchPlan:
     code_edits: List[Dict[str, str]] = field(default_factory=list)
     validated: bool = False
     validation_errors: List[str] = field(default_factory=list)
+    code_patch_applied: bool = False
+    code_diff_summary: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

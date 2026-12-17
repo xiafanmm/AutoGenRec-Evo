@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ast
 import copy
+import difflib
 import json
 import os
+import py_compile
 import subprocess
 import sys
 import time
@@ -37,6 +39,64 @@ from eval_locked.verify_harness import (
 from models.utils import load_json, save_json
 
 DEFAULT_WHITELIST_PREFIXES = ("configs/", "models/genrec/", "posttrain/")
+CODE_EDIT_WHITELIST = ("posttrain/evolvable_strategy.py",)
+FORBIDDEN_IMPORT_ROOTS = frozenset(
+    {
+        "os",
+        "sys",
+        "subprocess",
+        "socket",
+        "urllib",
+        "pathlib",
+        "shutil",
+        "importlib",
+        "ctypes",
+        "pickle",
+        "multiprocessing",
+        "threading",
+        "signal",
+        "builtins",
+        "http",
+        "ftplib",
+        "requests",
+        "tempfile",
+        "glob",
+        "io",
+        "eval_locked",
+    }
+)
+FORBIDDEN_CALL_NAMES = frozenset(
+    {
+        "open",
+        "eval",
+        "exec",
+        "__import__",
+        "getattr",
+        "setattr",
+        "delattr",
+        "compile",
+        "globals",
+        "locals",
+        "vars",
+        "breakpoint",
+        "input",
+        "memoryview",
+    }
+)
+FORBIDDEN_DUNDER_ATTRS = frozenset(
+    {
+        "__class__",
+        "__bases__",
+        "__subclasses__",
+        "__builtins__",
+        "__globals__",
+        "__import__",
+        "__code__",
+        "__dict__",
+        "__loader__",
+        "__spec__",
+    }
+)
 ALLOWED_CONFIG_KEY_PREFIXES = ("posttrain.", "genrec.")
 FORBIDDEN_CONFIG_KEY_FRAGMENTS = (
     "paths",
@@ -161,13 +221,19 @@ class BrainstormAgent:
 
 
 class CodingAgent:
-    """Validates whitelist paths & Python AST syntax, and materializes candidate config."""
+    """Validates whitelist paths, static AST security, and materializes candidate config & code patches."""
 
     def __init__(
         self,
         whitelist_prefixes: Sequence[str] = DEFAULT_WHITELIST_PREFIXES,
+        code_edit_whitelist: Sequence[str] = CODE_EDIT_WHITELIST,
+        repo_root: Optional[Path] = None,
     ) -> None:
         self.whitelist_prefixes = tuple(whitelist_prefixes)
+        self.code_edit_whitelist = tuple(
+            Path(p).as_posix().lstrip("./") for p in code_edit_whitelist
+        )
+        self.repo_root = Path(repo_root) if repo_root is not None else Path.cwd()
 
     def is_path_allowed(self, rel_path: str) -> Tuple[bool, str]:
         norm = Path(rel_path).as_posix().lstrip("./")
@@ -177,6 +243,19 @@ class CodingAgent:
             return False, f"Read-only eval_locked/ path forbidden: {rel_path}"
         if not any(norm.startswith(pref) for pref in self.whitelist_prefixes):
             return False, f"Path outside whitelist {self.whitelist_prefixes}: {rel_path}"
+        return True, "ok"
+
+    def is_code_edit_path_allowed(self, rel_path: str) -> Tuple[bool, str]:
+        norm = Path(rel_path).as_posix().lstrip("./")
+        if ".." in Path(norm).parts or Path(rel_path).is_absolute():
+            return False, f"Path traversal or absolute path forbidden: {rel_path}"
+        if norm.startswith("eval_locked/") or norm == "eval_locked":
+            return False, f"Read-only eval_locked/ path forbidden: {rel_path}"
+        if norm not in self.code_edit_whitelist:
+            return (
+                False,
+                f"Code edit path '{rel_path}' outside strict whitelist {self.code_edit_whitelist}",
+            )
         return True, "ok"
 
     def is_config_key_allowed(self, dotted_key: str) -> Tuple[bool, str]:
@@ -199,6 +278,52 @@ class CodingAgent:
         except SyntaxError as exc:
             return False, f"AST SyntaxError in {filename} line {exc.lineno}: {exc.msg}"
 
+    def scan_python_ast_security(self, code: str, filename: str = "<patch>") -> Tuple[bool, List[str]]:
+        """Static AST security scanner blocking dangerous imports, builtins, dunder escapes, and eval_locked refs."""
+        try:
+            tree = ast.parse(code, filename=filename)
+        except SyntaxError as exc:
+            return False, [f"AST SyntaxError in {filename} line {exc.lineno}: {exc.msg}"]
+
+        errors: List[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".")[0]
+                    if root in FORBIDDEN_IMPORT_ROOTS or "eval_locked" in alias.name:
+                        errors.append(f"Forbidden import '{alias.name}' in {filename}")
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                root = mod.split(".")[0] if mod else ""
+                if root in FORBIDDEN_IMPORT_ROOTS or "eval_locked" in mod:
+                    errors.append(f"Forbidden import-from '{mod}' in {filename}")
+                for alias in node.names:
+                    if alias.name in FORBIDDEN_IMPORT_ROOTS or "eval_locked" in alias.name:
+                        errors.append(f"Forbidden imported symbol '{alias.name}' in {filename}")
+            elif isinstance(node, ast.Call):
+                fn = node.func
+                if isinstance(fn, ast.Name) and fn.id in FORBIDDEN_CALL_NAMES:
+                    errors.append(f"Forbidden builtin call '{fn.id}()' in {filename}")
+                elif isinstance(fn, ast.Attribute) and fn.attr in FORBIDDEN_CALL_NAMES:
+                    errors.append(f"Forbidden attribute call '.{fn.attr}()' in {filename}")
+            elif isinstance(node, ast.Name):
+                if node.id in FORBIDDEN_CALL_NAMES:
+                    errors.append(f"Forbidden identifier '{node.id}' in {filename}")
+                if "eval_locked" in node.id:
+                    errors.append(f"Forbidden eval_locked reference '{node.id}' in {filename}")
+            elif isinstance(node, ast.Attribute):
+                if node.attr in FORBIDDEN_DUNDER_ATTRS or node.attr in FORBIDDEN_CALL_NAMES:
+                    errors.append(f"Forbidden attribute access '.{node.attr}' in {filename}")
+                if "eval_locked" in node.attr:
+                    errors.append(f"Forbidden eval_locked attribute '.{node.attr}' in {filename}")
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if "eval_locked" in node.value.lower():
+                    errors.append(f"Forbidden string reference to 'eval_locked' in {filename}")
+
+        # Deduplicate while preserving order
+        deduped = list(dict.fromkeys(errors))
+        return len(deduped) == 0, deduped
+
     def prepare_patch(
         self,
         hypothesis: HypothesisCard,
@@ -216,16 +341,20 @@ class CodingAgent:
             if not ok_k:
                 errors.append(msg_k)
 
-        edits = code_edits or []
+        edits = list(code_edits) if code_edits is not None else list(hypothesis.code_edits or [])
         for ed in edits:
-            f_path = ed.get("file", "")
-            ok_f, msg_f = self.is_path_allowed(f_path)
+            if not isinstance(ed, dict):
+                errors.append("Invalid code_edit entry: expected dict with 'file' and 'content'")
+                continue
+            f_path = str(ed.get("file", ""))
+            content = str(ed.get("content", ""))
+            ok_f, msg_f = self.is_code_edit_path_allowed(f_path)
             if not ok_f:
                 errors.append(msg_f)
-            elif f_path.endswith(".py"):
-                ok_ast, msg_ast = self.validate_python_ast(ed.get("content", ""), filename=f_path)
-                if not ok_ast:
-                    errors.append(msg_ast)
+            if f_path.endswith(".py"):
+                ok_sec, sec_errs = self.scan_python_ast_security(content, filename=f_path)
+                if not ok_sec:
+                    errors.extend(sec_errs)
 
         plan = PatchPlan(
             hypothesis_id=hypothesis.hypothesis_id,
@@ -247,6 +376,111 @@ class CodingAgent:
         with open(cand_cfg_path, "w", encoding="utf-8") as f:
             yaml.safe_dump(cand_cfg, f, sort_keys=False, allow_unicode=True)
         return plan, cand_cfg_path
+
+    def apply_and_verify_code_edits(
+        self,
+        plan: PatchPlan,
+        repo_root: Optional[Path] = None,
+        smoke_timeout: int = 30,
+    ) -> Tuple[bool, Dict[str, str], str]:
+        """Write validated code_edits, run py_compile + interface smoke test, rollback on any failure."""
+        if not plan.code_edits:
+            return True, {}, ""
+        if not plan.validated:
+            return False, {}, "; ".join(plan.validation_errors)
+
+        root = Path(repo_root) if repo_root is not None else self.repo_root
+        backups: Dict[str, str] = {}
+        diff_chunks: List[str] = []
+
+        try:
+            for ed in plan.code_edits:
+                rel_path = Path(str(ed["file"])).as_posix().lstrip("./")
+                ok_f, msg_f = self.is_code_edit_path_allowed(rel_path)
+                if not ok_f:
+                    raise ValueError(msg_f)
+                new_content = str(ed["content"])
+                ok_sec, sec_errs = self.scan_python_ast_security(new_content, filename=rel_path)
+                if not ok_sec:
+                    raise ValueError("; ".join(sec_errs))
+
+                target = root / rel_path
+                old_content = target.read_text(encoding="utf-8") if target.exists() else ""
+                if rel_path not in backups:
+                    backups[rel_path] = old_content
+
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(new_content, encoding="utf-8")
+
+                # 1. Bytecode compile check
+                py_compile.compile(str(target), doraise=True)
+
+                # 2. Isolated subprocess interface smoke test
+                smoke_script = (
+                    "import importlib.util, math, sys, torch\n"
+                    "p = sys.argv[1]\n"
+                    "spec = importlib.util.spec_from_file_location('_evo_smoke', p)\n"
+                    "mod = importlib.util.module_from_spec(spec)\n"
+                    "spec.loader.exec_module(mod)\n"
+                    "assert hasattr(mod, 'transform_advantages'), 'Missing transform_advantages'\n"
+                    "assert hasattr(mod, 'schedule_kl_beta'), 'Missing schedule_kl_beta'\n"
+                    "adv = torch.tensor([-1.5, -0.2, 0.3, 1.4], dtype=torch.float32)\n"
+                    "rew = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32)\n"
+                    "out = mod.transform_advantages(adv, rew)\n"
+                    "assert isinstance(out, torch.Tensor), f'Expected Tensor, got {type(out)}'\n"
+                    "assert out.shape == adv.shape, f'Shape mismatch {out.shape} != {adv.shape}'\n"
+                    "assert torch.isfinite(out).all(), 'Non-finite advantage output'\n"
+                    "for s in (0, 5, 10):\n"
+                    "    b = mod.schedule_kl_beta(0.05, s, 10)\n"
+                    "    assert isinstance(b, (int, float)) and math.isfinite(b) and b >= 0.0, f'Invalid kl_beta {b}'\n"
+                )
+                proc = subprocess.run(
+                    [sys.executable, "-c", smoke_script, str(target)],
+                    capture_output=True,
+                    text=True,
+                    timeout=smoke_timeout,
+                )
+                if proc.returncode != 0:
+                    err_tail = (proc.stderr or proc.stdout or "smoke check failed").strip()[-300:]
+                    raise RuntimeError(f"Interface smoke check failed for {rel_path}: {err_tail}")
+
+                diff_lines = list(
+                    difflib.unified_diff(
+                        old_content.splitlines(),
+                        new_content.splitlines(),
+                        fromfile=f"a/{rel_path}",
+                        tofile=f"b/{rel_path}",
+                        lineterm="",
+                        n=2,
+                    )
+                )
+                if diff_lines:
+                    diff_chunks.append("\n".join(diff_lines[:40]))
+
+            diff_summary = "\n".join(diff_chunks)[:1500]
+            plan.code_patch_applied = True
+            plan.code_diff_summary = diff_summary
+            return True, backups, diff_summary
+        except Exception as exc:
+            self.rollback_code_edits(backups, repo_root=root)
+            err_msg = f"CODE_PATCH_REJECTED: {exc}"
+            plan.validated = False
+            plan.code_patch_applied = False
+            plan.code_diff_summary = ""
+            plan.validation_errors.append(err_msg)
+            return False, {}, err_msg
+
+    def rollback_code_edits(
+        self,
+        backups: Dict[str, str],
+        repo_root: Optional[Path] = None,
+    ) -> None:
+        """Restore files backed up before a candidate code patch."""
+        root = Path(repo_root) if repo_root is not None else self.repo_root
+        for rel_path, old_content in backups.items():
+            target = root / rel_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(old_content, encoding="utf-8")
 
 
 class EvaluationAgent:

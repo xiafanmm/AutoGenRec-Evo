@@ -147,15 +147,29 @@ class AutoResearchOrchestrator:
                     }
                 )
 
-            # Stage 3: Evaluation (sequential if 1 worker, parallel ThreadPoolExecutor if >1)
+            # Stage 3: Evaluation (sequential if 1 worker or any candidate mutates code, parallel otherwise)
             eval_results: Dict[int, Any] = {}
+            code_backups_by_round: Dict[int, Dict[str, str]] = {}
+            code_reject_by_round: Dict[int, str] = {}
             baseline_hate = best_state.get("hate_rate")
-            if batch_count == 1:
-                item = prepared[0]
-                if not item["patch_plan"].validated or item["cand_cfg_path"] is None:
-                    eval_results[item["round_idx"]] = None
-                else:
-                    eval_results[item["round_idx"]] = self.evaluator.evaluate(
+            has_code_edits = any(bool(item["patch_plan"].code_edits) for item in prepared)
+
+            if batch_count == 1 or has_code_edits:
+                for item in prepared:
+                    r_idx = item["round_idx"]
+                    plan = item["patch_plan"]
+                    if not plan.validated or item["cand_cfg_path"] is None:
+                        eval_results[r_idx] = None
+                        continue
+                    backups: Dict[str, str] = {}
+                    if plan.code_edits:
+                        ok_code, backups, err_or_diff = self.coding.apply_and_verify_code_edits(plan)
+                        if not ok_code:
+                            code_reject_by_round[r_idx] = err_or_diff
+                            eval_results[r_idx] = None
+                            continue
+                        code_backups_by_round[r_idx] = backups
+                    eval_results[r_idx] = self.evaluator.evaluate(
                         run_id=item["run_id"],
                         candidate_config_path=item["cand_cfg_path"],
                         run_dir=item["run_dir"],
@@ -164,6 +178,9 @@ class AutoResearchOrchestrator:
                         gpu_id=item["gpu_id"],
                         baseline_cfg=self.cfg,
                     )
+                    # For multi-item sequential batches with code edits, restore before next candidate
+                    if len(prepared) > 1 and backups:
+                        self.coding.rollback_code_edits(backups)
             else:
                 with ThreadPoolExecutor(max_workers=batch_count) as pool:
                     fut_map = {}
@@ -198,9 +215,16 @@ class AutoResearchOrchestrator:
                 if ev is None:
                     from agent_harness.schemas import EvalReport
 
+                    if r_num in code_reject_by_round or any(
+                        "CODE_PATCH_REJECTED" in e or "Code edit" in e or "Forbidden" in e or "AST" in e
+                        for e in plan.validation_errors
+                    ):
+                        reject_status = "CODE_PATCH_REJECTED" if (plan.code_edits or r_num in code_reject_by_round) else "PATCH_REJECTED"
+                    else:
+                        reject_status = "PATCH_REJECTED"
                     ev = EvalReport(
                         run_id=item["run_id"],
-                        status="PATCH_REJECTED",
+                        status=reject_status,
                         elapsed_sec=0.0,
                         error_message="; ".join(plan.validation_errors),
                     )
@@ -219,6 +243,14 @@ class AutoResearchOrchestrator:
                     dry_run_git=self.dry_run_git,
                 )
 
+                # Roll back mutated evolvable_strategy.py when candidate is discarded
+                if r_num in code_backups_by_round:
+                    if refl.decision != "KEEP":
+                        self.coding.rollback_code_edits(code_backups_by_round[r_num])
+                    elif len(prepared) > 1 and plan.code_edits:
+                        # Re-apply kept code edit if it was temporarily restored in a multi-item batch
+                        self.coding.apply_and_verify_code_edits(plan)
+
                 traj_entry = {
                     "round_idx": r_num,
                     "run_id": item["run_id"],
@@ -230,6 +262,8 @@ class AutoResearchOrchestrator:
                     "loop_detected_category": stuck_cat,
                     "hypothesis": hyp.to_dict(),
                     "patch_plan": plan.to_dict(),
+                    "code_patch_applied": bool(plan.code_patch_applied),
+                    "code_diff_summary": plan.code_diff_summary,
                     "baseline_utility": baseline_util_before,
                     "baseline_hate_rate": baseline_hate_before,
                     "eval_report": ev.to_dict(),

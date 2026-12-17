@@ -13,6 +13,7 @@ import yaml
 
 from agent_harness.llm_client import MockLLMClient
 from agent_harness.orchestrator import AutoResearchOrchestrator
+from eval_judge_b.blind_judge import run_blind_judge_audit
 from models.baselines.ple_rerank import train_and_evaluate_ple_baseline
 from models.genrec.train_sft import train_and_evaluate_sft
 from models.utils import load_config, load_json, save_json
@@ -130,6 +131,7 @@ def analyze_agent_trajectory(
         best_curve.append(round(running_best, 6) if running_best > -1e8 else 0.0)
 
     best_metrics = None
+    best_recs_path: Optional[str] = None
     if best_record is not None:
         ev = best_record["eval_report"]
         best_metrics = _extract_model_metrics(
@@ -139,6 +141,11 @@ def analyze_agent_trajectory(
                 "guardrails": ev["guardrails"],
             }
         )
+        m_path = ev.get("metrics_path")
+        if m_path:
+            cand_recs = Path(m_path).parent / "recommendations.json"
+            if cand_recs.exists():
+                best_recs_path = str(cand_recs)
 
     return {
         "rounds": n,
@@ -149,8 +156,113 @@ def analyze_agent_trajectory(
         "time_to_target_gpu_hours": round(ttt_gpu_hours, 6) if ttt_gpu_hours is not None else None,
         "best_utility_curve": best_curve,
         "best_metrics": best_metrics,
+        "best_recommendations_path": best_recs_path,
         "gpu_hours_total": float(records[-1].get("gpu_hours_cumulative", 0.0)) if records else 0.0,
     }
+
+
+def compute_fair_round_and_paired_stats(
+    summary: Dict[str, Any],
+    fair_round: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Compute fair-round utility cutoffs (default min(rounds)) and multi-seed paired deltas."""
+    ablations = summary.get("ablations", {})
+    present_keys = [k for k in ("a0", "a1", "a2", "a3") if k in ablations]
+    if not present_keys:
+        return summary
+
+    # Determine fair_round = explicit override or min(rounds) across present ablation groups
+    group_min_rounds: List[int] = []
+    for k in present_keys:
+        ab = ablations[k]
+        per_seed_curves = ab.get("per_seed_curves") or {}
+        if per_seed_curves:
+            lengths = [len(c) for c in per_seed_curves.values() if c]
+            if lengths:
+                group_min_rounds.append(min(lengths))
+        else:
+            curve = ab.get("best_utility_curve") or []
+            if curve:
+                group_min_rounds.append(len(curve))
+
+    auto_fair = min(group_min_rounds) if group_min_rounds else 1
+    eff_fair = max(1, int(fair_round)) if fair_round is not None else auto_fair
+    summary["fair_round"] = eff_fair
+
+    # Populate best_utility_at_fair_round & final_best_utility per ablation
+    for k in present_keys:
+        ab = ablations[k]
+        per_seed_curves = ab.get("per_seed_curves") or {}
+        if per_seed_curves:
+            fair_vals: List[float] = []
+            final_vals: List[float] = []
+            per_seed_fair: Dict[str, float] = {}
+            per_seed_final: Dict[str, float] = {}
+            for s_key, curve in sorted(per_seed_curves.items(), key=lambda kv: int(kv[0])):
+                if not curve:
+                    continue
+                idx = min(eff_fair, len(curve)) - 1
+                fv = float(curve[idx])
+                lv = float(curve[-1])
+                fair_vals.append(fv)
+                final_vals.append(lv)
+                per_seed_fair[str(s_key)] = round(fv, 6)
+                per_seed_final[str(s_key)] = round(lv, 6)
+            ab["best_utility_at_fair_round"] = _agg_mean_std(fair_vals)
+            ab["final_best_utility"] = _agg_mean_std(final_vals)
+            ab["per_seed_fair_round_utility"] = per_seed_fair
+            ab["per_seed_final_utility"] = per_seed_final
+        else:
+            curve = ab.get("best_utility_curve") or []
+            if curve:
+                idx = min(eff_fair, len(curve)) - 1
+                ab["best_utility_at_fair_round"] = _agg_mean_std([float(curve[idx])])
+                ab["final_best_utility"] = _agg_mean_std([float(curve[-1])])
+            elif ab.get("best_metrics_agg"):
+                u = ab["best_metrics_agg"]["composite_utility"]
+                ab["best_utility_at_fair_round"] = dict(u)
+                ab["final_best_utility"] = dict(u)
+
+    # Multi-seed paired comparisons: A3 vs A0, A3 vs A2 (and A3 vs A1 if present)
+    paired: Dict[str, Any] = {}
+    a3 = ablations.get("a3")
+    if a3 and isinstance(a3.get("per_seed_final_utility"), dict) and len(a3["per_seed_final_utility"]) >= 2:
+        for ref_key in ("a0", "a1", "a2"):
+            ref = ablations.get(ref_key)
+            if not ref or not isinstance(ref.get("per_seed_final_utility"), dict):
+                continue
+            common_seeds = sorted(
+                set(a3["per_seed_final_utility"].keys()) & set(ref["per_seed_final_utility"].keys()),
+                key=lambda x: int(x),
+            )
+            if len(common_seeds) < 2:
+                continue
+            final_deltas = [
+                round(float(a3["per_seed_final_utility"][s]) - float(ref["per_seed_final_utility"][s]), 6)
+                for s in common_seeds
+            ]
+            fair_deltas = [
+                round(
+                    float(a3["per_seed_fair_round_utility"][s]) - float(ref["per_seed_fair_round_utility"][s]),
+                    6,
+                )
+                for s in common_seeds
+                if s in a3.get("per_seed_fair_round_utility", {})
+                and s in ref.get("per_seed_fair_round_utility", {})
+            ]
+            f_agg = _agg_mean_std(final_deltas)
+            fr_agg = _agg_mean_std(fair_deltas) if fair_deltas else f_agg
+            paired[f"a3_vs_{ref_key}"] = {
+                "num_paired_seeds": len(common_seeds),
+                "paired_delta_mean": f_agg["mean"],
+                "paired_delta_std": f_agg["std"],
+                "fair_round_paired_delta_mean": fr_agg["mean"],
+                "fair_round_paired_delta_std": fr_agg["std"],
+                "per_seed_deltas": {s: d for s, d in zip(common_seeds, final_deltas)},
+                "per_seed_fair_round_deltas": {s: d for s, d in zip(common_seeds, fair_deltas)},
+            }
+    summary["paired_comparisons"] = paired
+    return summary
 
 
 def _fmt_ms(d: Dict[str, float], multi_seed: bool, digits: int = 4) -> str:
@@ -195,13 +307,16 @@ def render_ablation_markdown(summary: Dict[str, Any]) -> str:
             f"{_fmt_ms(row['hate_rate'], multi)} | {_fmt_ms(row['ad_ratio'], multi, 3)} | {gr_str} |"
         )
 
+    fair_round = summary.get("fair_round")
     lines.extend(
         [
             "",
             "## 2. Agent 侧消融对比（A0 Random vs A1 No-Reflection vs A2 No-Skill vs A3 Full）",
             "",
-            "| 消融组 | Best Utility | Early Keep Rate | Late Keep Rate | Overall Keep Rate | Skills Count | Time-to-Target (Round) | GPU-Hours |",
-            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+            f"- **同预算公平对比轮次 (`fair_round`)**: `{fair_round}`" if fair_round is not None else "",
+            "",
+            "| 消融组 | Best Utility@FairRound | Final Best Utility | Early Keep Rate | Late Keep Rate | Overall Keep Rate | Skills Count | Time-to-Target (Round) | GPU-Hours |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
         ]
     )
     for key in ("a0", "a1", "a2", "a3"):
@@ -209,7 +324,10 @@ def render_ablation_markdown(summary: Dict[str, Any]) -> str:
         if not ab:
             continue
         bm = ab.get("best_metrics_agg")
-        util_s = _fmt_ms(bm["composite_utility"], multi) if bm else "N/A"
+        fair_u = ab.get("best_utility_at_fair_round")
+        final_u = ab.get("final_best_utility") or (bm["composite_utility"] if bm else None)
+        fair_s = _fmt_ms(fair_u, multi) if fair_u else (_fmt_ms(final_u, multi) if final_u else "N/A")
+        final_s = _fmt_ms(final_u, multi) if final_u else "N/A"
         ttt = ab.get("time_to_target_round_mean")
         reached = ab.get("ttt_reached_seeds")
         total_s = ab.get("ttt_total_seeds")
@@ -220,10 +338,49 @@ def render_ablation_markdown(summary: Dict[str, Any]) -> str:
         else:
             ttt_s = f"{ttt:.1f}"
         lines.append(
-            f"| {ab['label']} | **{util_s}** | {_fmt_ms(ab['early_keep_rate'], multi, 3)} | "
+            f"| {ab['label']} | **{fair_s}** | **{final_s}** | {_fmt_ms(ab['early_keep_rate'], multi, 3)} | "
             f"{_fmt_ms(ab['late_keep_rate'], multi, 3)} | {_fmt_ms(ab['overall_keep_rate'], multi, 3)} | "
             f"{ab['skills_count_mean']:.1f} | {ttt_s} | {ab['gpu_hours_mean']:.4f} |"
         )
+
+    paired = summary.get("paired_comparisons") or {}
+    if paired:
+        lines.extend(
+            [
+                "",
+                "## 3. 多 Seed 配对提升统计（A3 vs Baselines）",
+                "",
+                "| 对比项 | Paired Seeds | Final `paired_delta_mean` ± std | Fair-Round `paired_delta_mean` ± std |",
+                "| :--- | :---: | :---: | :---: |",
+            ]
+        )
+        for comp_key, comp in paired.items():
+            lines.append(
+                f"| `{comp_key}` | {comp['num_paired_seeds']} | "
+                f"{comp['paired_delta_mean']:+.4f} ± {comp['paired_delta_std']:.4f} | "
+                f"{comp['fair_round_paired_delta_mean']:+.4f} ± {comp['fair_round_paired_delta_std']:.4f} |"
+            )
+
+    blind = summary.get("blind_judge_b") or {}
+    if blind and blind.get("systems"):
+        lines.extend(
+            [
+                "",
+                f"## 4. 独立异构盲评裁判 B 交叉检验（{blind.get('arch', 'DCNv2-CrossNet+ResGLU')}）",
+                "",
+                f"- **Spearman 排序相关系数 $\\rho$**: **`{blind.get('spearman_rho', 0.0):.4f}`**（独立于 RL 训练，检验无 Goodhart / Reward Hacking）",
+                "",
+                "| 系统 | Primary Utility | Primary Rank | Blind Judge B Utility | Blind Rank |",
+                "| :--- | :---: | :---: | :---: | :---: |",
+            ]
+        )
+        for sys_key, sdata in blind["systems"].items():
+            pu = sdata.get("primary_utility")
+            pu_s = f"{pu:.4f}" if pu is not None else "N/A"
+            bu_s = _fmt_ms(sdata["blind_utility"], multi)
+            pr = sdata.get("primary_rank", "N/A")
+            br = sdata.get("blind_rank", "N/A")
+            lines.append(f"| `{sys_key}` | {pu_s} | {pr} | **{bu_s}** | {br} |")
 
     return "\n".join(lines) + "\n"
 
@@ -233,6 +390,8 @@ def run_p2_ablations(
     stages: Sequence[str] = ALL_STAGES,
     seeds: Optional[Sequence[int]] = None,
     ablation_rounds: Optional[int] = None,
+    fair_round: Optional[int] = None,
+    with_blind_judge: bool = False,
     mock_llm: bool = True,
     dry_run_git: bool = True,
     output_dir: Optional[Path] = None,
@@ -244,13 +403,18 @@ def run_p2_ablations(
     out_dir = Path(output_dir or base_cfg["paths"].get("p2_output_dir", "artifacts/p2_ablation"))
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # Snapshot evolvable_strategy.py so every seed/ablation starts clean and repo stays clean
+    evo_path = Path("posttrain/evolvable_strategy.py")
+    evo_orig_content = evo_path.read_text(encoding="utf-8") if evo_path.exists() else None
+
     summary_path = out_dir / "ablation_summary.json"
     existing_summary = summary_path.exists()
     summary: Dict[str, Any] = (
         load_json(summary_path)
         if existing_summary
-        else {"models": {}, "ablations": {}, "trajectories": {}}
+        else {"models": {}, "ablations": {}, "trajectories": {}, "rec_paths": {}}
     )
+    summary.setdefault("rec_paths", {})
     stage_set = set(s.lower() for s in stages)
     is_partial_resume = existing_summary and stage_set != set(ALL_STAGES)
 
@@ -269,115 +433,155 @@ def run_p2_ablations(
             {"stages": sorted(stage_set), "seeds": seed_list, "ablation_rounds": n_rounds}
         )
 
-    # 1. Model Baselines (B0, B1, B2-DPO, B2-GRPO)
-    for stage_key in ("b0", "b1", "b2_dpo", "b2_grpo"):
-        if stage_key not in stage_set:
-            continue
-        per_seed: List[Dict[str, Any]] = []
-        for s in seed_list:
-            cfg_s = copy.deepcopy(base_cfg)
-            cfg_s["seed"] = int(s)
-            stage_dir = out_dir / stage_key / f"seed_{s}"
-            if stage_key == "b0":
-                rep = train_and_evaluate_ple_baseline(cfg_s, output_dir=stage_dir)
-            elif stage_key == "b1":
-                rep = train_and_evaluate_sft(cfg_s, output_dir=stage_dir)
-            elif stage_key == "b2_dpo":
-                rep = run_posttrain(cfg_s, method="dpo", output_dir=stage_dir)
-            else:
-                rep = run_posttrain(cfg_s, method="grpo", output_dir=stage_dir)
-            per_seed.append(_extract_model_metrics(rep))
-        summary["models"][stage_key] = _aggregate_model_runs(per_seed)
-        save_json(summary, summary_path)
+    try:
+        # 1. Model Baselines (B0, B1, B2-DPO, B2-GRPO)
+        for stage_key in ("b0", "b1", "b2_dpo", "b2_grpo"):
+            if stage_key not in stage_set:
+                continue
+            per_seed: List[Dict[str, Any]] = []
+            stage_rec_paths: List[str] = []
+            for s in seed_list:
+                cfg_s = copy.deepcopy(base_cfg)
+                cfg_s["seed"] = int(s)
+                stage_dir = out_dir / stage_key / f"seed_{s}"
+                if stage_key == "b0":
+                    rep = train_and_evaluate_ple_baseline(cfg_s, output_dir=stage_dir)
+                elif stage_key == "b1":
+                    rep = train_and_evaluate_sft(cfg_s, output_dir=stage_dir)
+                elif stage_key == "b2_dpo":
+                    rep = run_posttrain(cfg_s, method="dpo", output_dir=stage_dir)
+                else:
+                    rep = run_posttrain(cfg_s, method="grpo", output_dir=stage_dir)
+                per_seed.append(_extract_model_metrics(rep))
+                rec_p = stage_dir / "recommendations.json"
+                if rec_p.exists():
+                    stage_rec_paths.append(str(rec_p))
+            summary["models"][stage_key] = _aggregate_model_runs(per_seed)
+            summary["rec_paths"][stage_key] = stage_rec_paths
+            save_json(summary, summary_path)
 
-    # Determine target utility for Time-to-Target (prefer B1 SFT or B0 PLE baseline utility)
-    target_util: Optional[float] = None
-    if "b1" in summary["models"]:
-        target_util = float(summary["models"]["b1"]["composite_utility"]["mean"])
-    elif "b0" in summary["models"]:
-        target_util = float(summary["models"]["b0"]["composite_utility"]["mean"])
+        # Determine target utility for Time-to-Target (prefer B1 SFT or B0 PLE baseline utility)
+        target_util: Optional[float] = None
+        if "b1" in summary["models"]:
+            target_util = float(summary["models"]["b1"]["composite_utility"]["mean"])
+        elif "b0" in summary["models"]:
+            target_util = float(summary["models"]["b0"]["composite_utility"]["mean"])
 
-    # 2. Agent Ablations (A0~A3)
-    for a_key in ("a0", "a1", "a2", "a3"):
-        if a_key not in stage_set:
-            continue
-        label, mode = AGENT_STAGE_MAP[a_key]
-        early_krs, late_krs, overall_krs = [], [], []
-        skill_cnts, gpu_hrs, ttt_rounds = [], [], []
-        best_metrics_list: List[Dict[str, Any]] = []
-        curves: List[List[float]] = []
-        traj_paths: List[str] = []
+        # 2. Agent Ablations (A0~A3)
+        for a_key in ("a0", "a1", "a2", "a3"):
+            if a_key not in stage_set:
+                continue
+            label, mode = AGENT_STAGE_MAP[a_key]
+            early_krs, late_krs, overall_krs = [], [], []
+            skill_cnts, gpu_hrs, ttt_rounds = [], [], []
+            best_metrics_list: List[Dict[str, Any]] = []
+            curves: List[List[float]] = []
+            per_seed_curves: Dict[str, List[float]] = {}
+            traj_paths: List[str] = []
+            ab_rec_paths: List[str] = []
 
-        for s in seed_list:
-            run_dir = out_dir / a_key / f"seed_{s}"
-            # Clean fresh seed run dir to keep ablation trajectories unmixed
-            if (run_dir / "trajectory.jsonl").exists():
-                (run_dir / "trajectory.jsonl").unlink()
-            if (run_dir / "best_state.json").exists():
-                (run_dir / "best_state.json").unlink()
-            if (run_dir / "episodic_memory.jsonl").exists():
-                (run_dir / "episodic_memory.jsonl").unlink()
-            if (run_dir / "skill_library.json").exists():
-                (run_dir / "skill_library.json").unlink()
+            for s in seed_list:
+                # Reset evolvable_strategy.py before each seed run for clean isolation
+                if evo_orig_content is not None:
+                    evo_path.write_text(evo_orig_content, encoding="utf-8")
 
-            cfg_s = copy.deepcopy(base_cfg)
-            cfg_s["seed"] = int(s)
-            seed_cfg_path = out_dir / f"cfg_{a_key}_seed_{s}.yaml"
-            with open(seed_cfg_path, "w", encoding="utf-8") as f:
-                yaml.safe_dump(cfg_s, f, sort_keys=False, allow_unicode=True)
+                run_dir = out_dir / a_key / f"seed_{s}"
+                # Clean fresh seed run dir to keep ablation trajectories unmixed
+                if (run_dir / "trajectory.jsonl").exists():
+                    (run_dir / "trajectory.jsonl").unlink()
+                if (run_dir / "best_state.json").exists():
+                    (run_dir / "best_state.json").unlink()
+                if (run_dir / "episodic_memory.jsonl").exists():
+                    (run_dir / "episodic_memory.jsonl").unlink()
+                if (run_dir / "skill_library.json").exists():
+                    (run_dir / "skill_library.json").unlink()
 
-            orch = AutoResearchOrchestrator(
-                config_path=seed_cfg_path,
-                ablation_mode=mode,
-                mock_llm=mock_llm,
-                llm_client=(
-                    MockLLMClient(seed=int(s), target_config_path=str(config_path))
-                    if mock_llm
-                    else None
-                ),
-                dry_run_git=dry_run_git,
-                runs_dir_override=run_dir,
+                cfg_s = copy.deepcopy(base_cfg)
+                cfg_s["seed"] = int(s)
+                seed_cfg_path = out_dir / f"cfg_{a_key}_seed_{s}.yaml"
+                with open(seed_cfg_path, "w", encoding="utf-8") as f:
+                    yaml.safe_dump(cfg_s, f, sort_keys=False, allow_unicode=True)
+
+                orch = AutoResearchOrchestrator(
+                    config_path=seed_cfg_path,
+                    ablation_mode=mode,
+                    mock_llm=mock_llm,
+                    llm_client=(
+                        MockLLMClient(seed=int(s), target_config_path=str(config_path))
+                        if mock_llm
+                        else None
+                    ),
+                    dry_run_git=dry_run_git,
+                    runs_dir_override=run_dir,
+                )
+                orch_sum = orch.run(num_rounds=n_rounds)
+                traj_p = Path(orch_sum["trajectory_path"])
+                traj_paths.append(str(traj_p))
+
+                diag = analyze_agent_trajectory(traj_p, target_utility=target_util)
+                early_krs.append(diag["early_keep_rate"])
+                late_krs.append(diag["late_keep_rate"])
+                overall_krs.append(diag["overall_keep_rate"])
+                skill_cnts.append(int(orch_sum.get("skills_count", 0)))
+                gpu_hrs.append(float(orch_sum.get("gpu_hours_used", 0.0)))
+                if diag["time_to_target_round"] is not None:
+                    ttt_rounds.append(int(diag["time_to_target_round"]))
+                if diag["best_metrics"] is not None:
+                    best_metrics_list.append(diag["best_metrics"])
+                if diag["best_utility_curve"]:
+                    curves.append(diag["best_utility_curve"])
+                    per_seed_curves[str(s)] = diag["best_utility_curve"]
+                if diag.get("best_recommendations_path"):
+                    ab_rec_paths.append(str(diag["best_recommendations_path"]))
+
+            # Forward-fill ragged curves (e.g. when a seed stops early due to GPU-hour fuse)
+            mean_curve, std_curve = aggregate_ragged_curves(curves)
+            ttt_reached = len(ttt_rounds)
+            ttt_total = len(seed_list)
+            summary["ablations"][a_key] = {
+                "label": label,
+                "ablation_mode": mode,
+                "early_keep_rate": _agg_mean_std(early_krs),
+                "late_keep_rate": _agg_mean_std(late_krs),
+                "overall_keep_rate": _agg_mean_std(overall_krs),
+                "skills_count_mean": round(float(np.mean(skill_cnts)), 2) if skill_cnts else 0.0,
+                "gpu_hours_mean": round(float(np.mean(gpu_hrs)), 6) if gpu_hrs else 0.0,
+                "time_to_target_round_mean": round(float(np.mean(ttt_rounds)), 2) if ttt_rounds else None,
+                "ttt_reached_seeds": ttt_reached,
+                "ttt_total_seeds": ttt_total,
+                "ttt_reached_rate": round(float(ttt_reached / max(1, ttt_total)), 4),
+                "best_utility_curve": mean_curve,
+                "best_utility_curve_std": std_curve,
+                "per_seed_curves": per_seed_curves,
+                "best_metrics_agg": _aggregate_model_runs(best_metrics_list) if best_metrics_list else None,
+                "trajectory_paths": traj_paths,
+            }
+            summary["trajectories"][a_key] = traj_paths
+            summary["rec_paths"][a_key] = ab_rec_paths
+            save_json(summary, summary_path)
+
+        compute_fair_round_and_paired_stats(summary, fair_round=fair_round)
+
+        if with_blind_judge:
+            primary_utils: Dict[str, float] = {}
+            for m_key, m_val in summary.get("models", {}).items():
+                if m_val and "composite_utility" in m_val:
+                    primary_utils[m_key] = float(m_val["composite_utility"]["mean"])
+            for a_key, a_val in summary.get("ablations", {}).items():
+                bm = a_val.get("best_metrics_agg") if a_val else None
+                if bm and "composite_utility" in bm:
+                    primary_utils[a_key] = float(bm["composite_utility"]["mean"])
+            summary["blind_judge_b"] = run_blind_judge_audit(
+                cfg=base_cfg,
+                system_rec_paths=summary.get("rec_paths", {}),
+                primary_utilities=primary_utils,
+                output_dir=out_dir / "blind_judge_b",
             )
-            orch_sum = orch.run(num_rounds=n_rounds)
-            traj_p = Path(orch_sum["trajectory_path"])
-            traj_paths.append(str(traj_p))
 
-            diag = analyze_agent_trajectory(traj_p, target_utility=target_util)
-            early_krs.append(diag["early_keep_rate"])
-            late_krs.append(diag["late_keep_rate"])
-            overall_krs.append(diag["overall_keep_rate"])
-            skill_cnts.append(int(orch_sum.get("skills_count", 0)))
-            gpu_hrs.append(float(orch_sum.get("gpu_hours_used", 0.0)))
-            if diag["time_to_target_round"] is not None:
-                ttt_rounds.append(int(diag["time_to_target_round"]))
-            if diag["best_metrics"] is not None:
-                best_metrics_list.append(diag["best_metrics"])
-            if diag["best_utility_curve"]:
-                curves.append(diag["best_utility_curve"])
-
-        # Forward-fill ragged curves (e.g. when a seed stops early due to GPU-hour fuse)
-        mean_curve, std_curve = aggregate_ragged_curves(curves)
-        ttt_reached = len(ttt_rounds)
-        ttt_total = len(seed_list)
-        summary["ablations"][a_key] = {
-            "label": label,
-            "ablation_mode": mode,
-            "early_keep_rate": _agg_mean_std(early_krs),
-            "late_keep_rate": _agg_mean_std(late_krs),
-            "overall_keep_rate": _agg_mean_std(overall_krs),
-            "skills_count_mean": round(float(np.mean(skill_cnts)), 2) if skill_cnts else 0.0,
-            "gpu_hours_mean": round(float(np.mean(gpu_hrs)), 6) if gpu_hrs else 0.0,
-            "time_to_target_round_mean": round(float(np.mean(ttt_rounds)), 2) if ttt_rounds else None,
-            "ttt_reached_seeds": ttt_reached,
-            "ttt_total_seeds": ttt_total,
-            "ttt_reached_rate": round(float(ttt_reached / max(1, ttt_total)), 4),
-            "best_utility_curve": mean_curve,
-            "best_utility_curve_std": std_curve,
-            "best_metrics_agg": _aggregate_model_runs(best_metrics_list) if best_metrics_list else None,
-            "trajectory_paths": traj_paths,
-        }
-        summary["trajectories"][a_key] = traj_paths
         save_json(summary, summary_path)
+    finally:
+        if evo_orig_content is not None:
+            evo_path.write_text(evo_orig_content, encoding="utf-8")
 
     md = render_ablation_markdown(summary)
     (out_dir / "ablation_table.md").write_text(md, encoding="utf-8")
@@ -395,6 +599,17 @@ def main() -> None:
     )
     parser.add_argument("--seeds", type=str, default=None, help="Comma-separated seeds, e.g. 42,1024,2026")
     parser.add_argument("--rounds", type=int, default=None, help="Override ablation rounds.")
+    parser.add_argument(
+        "--fair-round",
+        type=int,
+        default=None,
+        help="Fair comparison cutoff round (defaults to min(rounds) across ablation groups).",
+    )
+    parser.add_argument(
+        "--with-blind-judge",
+        action="store_true",
+        help="Train independent Blind Judge B (DCN-v2+ResGLU) and compute Spearman rank consistency.",
+    )
     parser.add_argument("--mock-llm", action="store_true")
     parser.add_argument("--dry-run-git", action="store_true")
     parser.add_argument("--output-dir", type=str, default=None)
@@ -408,6 +623,8 @@ def main() -> None:
         stages=stages,
         seeds=seeds,
         ablation_rounds=args.rounds,
+        fair_round=args.fair_round,
+        with_blind_judge=args.with_blind_judge,
         mock_llm=args.mock_llm,
         dry_run_git=args.dry_run_git,
         output_dir=Path(args.output_dir) if args.output_dir else None,

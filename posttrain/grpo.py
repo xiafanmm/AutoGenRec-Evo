@@ -9,6 +9,7 @@ import torch
 
 from models.genrec.trie import SemanticIDTrie
 from models.utils import amp_autocast_context
+from posttrain.evolvable_strategy import schedule_kl_beta, transform_advantages
 from posttrain.interfaces import PostTrainConfig, PostTrainerInterface
 from posttrain.reward import (
     SimulatorRewardScorer,
@@ -25,9 +26,14 @@ def compute_grpo_loss(
     rewards: torch.Tensor,
     clip_eps: float = 0.2,
     kl_beta: float = 0.05,
+    step: int = 0,
+    total_steps: int = 1,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """Compute critic-free GRPO loss (group-relative normalized advantage + PPO-clip + k3 KL)."""
-    adv = (rewards - rewards.mean()) / (rewards.std(unbiased=False) + 1e-8)
+    raw_adv = (rewards - rewards.mean()) / (rewards.std(unbiased=False) + 1e-8)
+    adv = transform_advantages(raw_adv, rewards)
+    if adv.shape != raw_adv.shape or not torch.isfinite(adv).all():
+        raise ValueError("evolvable_strategy.transform_advantages returned invalid tensor")
     log_ratio = torch.clamp(new_logps - old_logps, min=-10.0, max=10.0)
     ratio = torch.exp(log_ratio)
 
@@ -39,12 +45,14 @@ def compute_grpo_loss(
     ref_diff = torch.clamp(ref_logps - new_logps, min=-10.0, max=10.0)
     kl = (torch.exp(ref_diff) - ref_diff - 1.0).mean()
 
-    total_loss = pg_loss + kl_beta * kl
+    eff_kl_beta = max(0.0, float(schedule_kl_beta(float(kl_beta), step=step, total_steps=max(1, total_steps))))
+    total_loss = pg_loss + eff_kl_beta * kl
     with torch.no_grad():
         diag = {
             "pg_loss": float(pg_loss.item()),
             "kl": float(kl.item()),
             "mean_reward": float(rewards.mean().item()),
+            "effective_kl_beta": eff_kl_beta,
         }
     return total_loss, diag
 
@@ -96,9 +104,13 @@ class GRPOTrainer(PostTrainerInterface):
         last_loss = 0.0
         last_kl = 0.0
         last_reward = 0.0
+        last_eff_kl_beta = float(config.kl_beta)
         total_groups = 0
+        num_epochs = max(1, int(config.epochs))
+        global_step = 0
+        estimated_total_steps = max(1, num_epochs * max(1, len(train_users)))
 
-        for _epoch in range(max(1, int(config.epochs))):
+        for _epoch in range(num_epochs):
             rollouts: List[Tuple[int, List[List[int]], torch.Tensor, torch.Tensor, torch.Tensor]] = []
             for uid in train_users:
                 ctx = self.user_histories[uid]
@@ -147,7 +159,11 @@ class GRPOTrainer(PostTrainerInterface):
                         rewards=rew_t,
                         clip_eps=float(config.clip_eps),
                         kl_beta=float(config.kl_beta),
+                        step=global_step,
+                        total_steps=estimated_total_steps,
                     )
+                    global_step += 1
+                    last_eff_kl_beta = diag["effective_kl_beta"]
                     scaled_loss = loss / grad_accum_steps
                 scaled_loss.backward()
                 if r_idx % grad_accum_steps == 0 or r_idx == len(rollouts):
@@ -171,5 +187,6 @@ class GRPOTrainer(PostTrainerInterface):
             "num_groups": total_groups,
             "grpo_loss": round(last_loss, 6),
             "grpo_kl": round(last_kl, 6),
+            "effective_kl_beta": round(last_eff_kl_beta, 6),
             "mean_rollout_reward": round(last_reward, 6),
         }
