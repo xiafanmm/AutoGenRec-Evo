@@ -80,7 +80,14 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
         "  - posttrain.reward_weights.ad_ratio_penalty: float in [1.0, 5.0]\n"
         "  - genrec.temperature: float in [0.60, 1.20]\n"
         "  - genrec.beam_size: int in [8, 24]\n"
-        "Choose 2 to 4 impactful keys per proposal."
+        "Choose 2 to 4 impactful keys per proposal.\n"
+        "Optional code_edits (list of {'file': 'posttrain/evolvable_strategy.py', 'content': '<full python source>'}):\n"
+        "  - ONLY 'posttrain/evolvable_strategy.py' may be edited.\n"
+        "  - Must export pure PyTorch functions:\n"
+        "      transform_advantages(advantages: torch.Tensor, rewards: torch.Tensor) -> torch.Tensor\n"
+        "      schedule_kl_beta(base_beta: float, step: int, total_steps: int) -> float\n"
+        "  - ONLY 'math' and 'torch' imports are allowed; NEVER import os/sys/subprocess/socket/urllib/pathlib/shutil/importlib "
+        "or call open/eval/exec/__import__/getattr or reference eval_locked."
     )
 
     def __init__(
@@ -208,6 +215,7 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
             "  motivation (concise scientific rationale),\n"
             "  target_file ('configs/p1_kuairand_8g.yaml'),\n"
             "  config_overrides (dict of allowed dotted keys to values),\n"
+            "  code_edits (optional list of {'file': 'posttrain/evolvable_strategy.py', 'content': '...'} or []),\n"
             "  expected_effect (string),\n"
             "  risk (string),\n"
             "  skill_used (matching skill_id string from active_skills, or null)."
@@ -230,6 +238,12 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
             cat = "posttrain"
         raw_overrides = data.get("config_overrides") or {}
         overrides = dict(raw_overrides) if isinstance(raw_overrides, dict) else {}
+        raw_edits = data.get("code_edits") or []
+        code_edits: List[Dict[str, str]] = []
+        if isinstance(raw_edits, list):
+            for ed in raw_edits:
+                if isinstance(ed, dict) and "file" in ed and "content" in ed:
+                    code_edits.append({"file": str(ed["file"]), "content": str(ed["content"])})
         return HypothesisCard(
             hypothesis_id=f"hyp_{round_idx:03d}",
             category=cat,
@@ -237,6 +251,7 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
             motivation=str(data.get("motivation", "")),
             target_file=str(data.get("target_file") or "configs/p1_kuairand_8g.yaml"),
             config_overrides=overrides,
+            code_edits=code_edits,
             expected_effect=str(data.get("expected_effect", "")),
             risk=str(data.get("risk", "")),
             skill_used=data.get("skill_used"),
@@ -274,19 +289,67 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
 class MockLLMClient(BaseLLMClient):
     """Deterministic local strategy engine for zero-cost smoke & ablation verification."""
 
+    EVOLVABLE_CODE_COSINE_ASYM = '''"""Evolved GRPO strategy: asymmetric advantage clipping + cosine KL beta annealing."""
+
+from __future__ import annotations
+
+import math
+
+import torch
+
+
+def transform_advantages(advantages: torch.Tensor, rewards: torch.Tensor) -> torch.Tensor:
+    """Clip extreme advantages and damp negative spikes for stable slate updates."""
+    _ = rewards
+    clipped = torch.clamp(advantages, min=-2.0, max=2.5)
+    return torch.where(clipped >= 0.0, clipped * 1.05, clipped * 0.85)
+
+
+def schedule_kl_beta(base_beta: float, step: int, total_steps: int) -> float:
+    """Cosine annealing from base_beta down to 0.5 * base_beta."""
+    progress = min(1.0, max(0.0, float(step) / float(max(1, total_steps))))
+    factor = 0.5 + 0.5 * math.cos(math.pi * progress)
+    return max(0.0, float(base_beta) * (0.5 + 0.5 * factor))
+'''
+
+    EVOLVABLE_CODE_RANK_LINEAR = '''"""Evolved GRPO strategy: smooth tanh advantage shaping + linear KL warmup-decay."""
+
+from __future__ import annotations
+
+import torch
+
+
+def transform_advantages(advantages: torch.Tensor, rewards: torch.Tensor) -> torch.Tensor:
+    """Apply smooth tanh-bounded shaping blended with standardized advantages."""
+    _ = rewards
+    return 0.7 * advantages + 0.3 * torch.tanh(advantages)
+
+
+def schedule_kl_beta(base_beta: float, step: int, total_steps: int) -> float:
+    """Linear decay from 1.15 * base_beta to 0.75 * base_beta."""
+    progress = min(1.0, max(0.0, float(step) / float(max(1, total_steps))))
+    return max(0.0, float(base_beta) * (1.15 - 0.40 * progress))
+'''
+
     CANDIDATE_POOL: List[Dict[str, Any]] = [
         {
             "category": "posttrain",
-            "title": "GRPO with KL annealing and stronger hate penalty",
-            "motivation": "Align mix-ranking slates toward higher WatchTime+eCPM while suppressing hate rate.",
+            "title": "GRPO with cosine KL annealing & asymmetric advantage shaping",
+            "motivation": "Align mix-ranking slates toward higher WatchTime+eCPM while suppressing hate rate via evolved advantage shaping.",
             "target_file": "configs/p1_smoke.yaml",
             "config_overrides": {
                 "posttrain.method": "grpo",
                 "posttrain.grpo_kl_beta": 0.03,
                 "posttrain.reward_weights.hate_penalty": 5.0,
             },
-            "expected_effect": "Higher composite_utility with lower hate_rate.",
-            "risk": "Policy drift if KL beta is too small.",
+            "code_edits": [
+                {
+                    "file": "posttrain/evolvable_strategy.py",
+                    "content": EVOLVABLE_CODE_COSINE_ASYM,
+                }
+            ],
+            "expected_effect": "Higher composite_utility with lower hate_rate and smoother GRPO convergence.",
+            "risk": "Policy drift if KL beta anneals too aggressively.",
         },
         {
             "category": "posttrain",
@@ -298,6 +361,7 @@ class MockLLMClient(BaseLLMClient):
                 "posttrain.dpo_beta": 0.15,
                 "posttrain.lr": 2.0e-4,
             },
+            "code_edits": [],
             "expected_effect": "Stable preference margin without rollout variance.",
             "risk": "Pairwise margin may plateau early.",
         },
@@ -311,19 +375,26 @@ class MockLLMClient(BaseLLMClient):
                 "genrec.temperature": 0.85,
                 "genrec.beam_size": 20,
             },
+            "code_edits": [],
             "expected_effect": "Improved NDCG@10 and WatchTime.",
             "risk": "Reduced diversity across users.",
         },
         {
             "category": "hyperparam",
-            "title": "Lower post-training learning rate with wider clip range",
-            "motivation": "Stabilize GRPO updates while allowing slightly larger positive advantage steps.",
+            "title": "Lower post-training LR with tanh advantage shaping & linear KL decay",
+            "motivation": "Stabilize GRPO updates with bounded tanh advantages and wider clip range.",
             "target_file": "configs/p1_smoke.yaml",
             "config_overrides": {
                 "posttrain.method": "grpo",
                 "posttrain.lr": 1.5e-4,
                 "posttrain.grpo_clip_eps": 0.25,
             },
+            "code_edits": [
+                {
+                    "file": "posttrain/evolvable_strategy.py",
+                    "content": EVOLVABLE_CODE_RANK_LINEAR,
+                }
+            ],
             "expected_effect": "Smoother policy improvement and lower variance.",
             "risk": "Slower convergence within fixed epochs.",
         },
@@ -377,6 +448,7 @@ class MockLLMClient(BaseLLMClient):
             motivation=chosen["motivation"],
             target_file=self.target_config_path,
             config_overrides=dict(chosen["config_overrides"]),
+            code_edits=[dict(ed) for ed in chosen.get("code_edits", [])],
             expected_effect=chosen["expected_effect"],
             risk=chosen["risk"],
             skill_used=None,
