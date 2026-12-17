@@ -141,7 +141,7 @@ def _solve_layout_recommendations(
     device: torch.device,
     baseline_hate_rate: Optional[float] = None,
     batch_size: int = 16384,
-) -> Dict[int, List[int]]:
+) -> Tuple[Dict[int, List[int]], bool]:
     """Exact slot-conditioned optimal assignment for a fixed layout with optional hate budget."""
     simulator.eval()
     alpha = float(sim_cfg.get("fatigue_alpha", 0.15))
@@ -239,20 +239,54 @@ def _solve_layout_recommendations(
             tot_hate += h_sum / top_k
         return recs, tot_hate / max(1, n_u)
 
+    def _assign_min_hate() -> Tuple[Dict[int, List[int]], float]:
+        recs_mh: Dict[int, List[int]] = {}
+        tot_hate = 0.0
+        for u_idx, uid in enumerate(user_ids):
+            slate = [-1] * top_k
+            h_sum = 0.0
+            if org_slots and len(org_pools[u_idx]) >= len(org_slots):
+                r_ind, c_ind = linear_sum_assignment(u_org_h[u_idx])
+                for r, c in zip(r_ind, c_ind):
+                    slate[org_slots[r]] = int(org_pools[u_idx][c])
+                    h_sum += float(u_org_h[u_idx][r, c])
+            if ad_slots and len(ad_pools[u_idx]) >= len(ad_slots):
+                r_ind, c_ind = linear_sum_assignment(u_ad_h[u_idx])
+                for r, c in zip(r_ind, c_ind):
+                    slate[ad_slots[r]] = int(ad_pools[u_idx][c])
+                    h_sum += float(u_ad_h[u_idx][r, c])
+            recs_mh[int(uid)] = slate
+            tot_hate += h_sum / top_k
+        return recs_mh, tot_hate / max(1, n_u)
+
     recs, mean_h = _assign(0.0)
+    constraint_feasible = True
     if baseline_hate_rate is not None and mean_h > baseline_hate_rate:
-        lo, hi = 0.0, 200.0
-        best_recs = recs
-        for _ in range(14):
-            mid = 0.5 * (lo + hi)
-            cand_recs, cand_h = _assign(mid)
-            if cand_h <= baseline_hate_rate:
-                best_recs = cand_recs
-                hi = mid
-            else:
-                lo = mid
-        recs = best_recs
-    return recs
+        lo, hi, max_hi = 0.0, 200.0, 1e6
+        hi_recs, hi_h = _assign(hi)
+        while hi_h > baseline_hate_rate and hi < max_hi:
+            lo = hi
+            hi = min(hi * 2.0, max_hi)
+            hi_recs, hi_h = _assign(hi)
+
+        if hi_h <= baseline_hate_rate:
+            best_recs = hi_recs
+            for _ in range(18):
+                mid = 0.5 * (lo + hi)
+                cand_recs, cand_h = _assign(mid)
+                if cand_h <= baseline_hate_rate:
+                    best_recs = cand_recs
+                    hi = mid
+                else:
+                    lo = mid
+            recs = best_recs
+            constraint_feasible = True
+        else:
+            # Never fall back to unconstrained lam=0; take minimum-hate assignment and mark infeasible
+            min_recs, min_h = _assign_min_hate()
+            recs = min_recs if min_h <= hi_h else hi_recs
+            constraint_feasible = bool(min(min_h, hi_h) <= baseline_hate_rate)
+    return recs, constraint_feasible
 
 
 @torch.no_grad()
@@ -378,11 +412,12 @@ def diagnose_oracle_upper_bound(
     layout_breakdown: Dict[str, Any] = {}
     best_layout: List[int] = [3, 6]
     best_u2 = -1e9
+    best_feasible = True
     oracle_1 = 0.0
 
     for layout in candidate_layouts:
         key = ",".join(str(p) for p in layout)
-        recs = _solve_layout_recommendations(
+        recs, feasible = _solve_layout_recommendations(
             simulator, eval_users, short_org, short_ad, layout, top_k,
             user_features, item_features, cfg["simulator"], device,
             baseline_hate_rate=baseline_hate_rate, batch_size=batch_size,
@@ -391,6 +426,7 @@ def diagnose_oracle_upper_bound(
             simulator, recs, user_features, item_features, item_is_ad,
             cfg["simulator"], device, baseline_hate_rate=baseline_hate_rate, seed=seed,
         )
+        res["constraint_feasible"] = feasible
         layout_breakdown[key] = res
         util = float(res["simulated_ab"]["composite_utility"])
         if tuple(layout) == (3, 6):
@@ -398,6 +434,7 @@ def diagnose_oracle_upper_bound(
         if util > best_u2:
             best_u2 = util
             best_layout = [int(p) for p in layout]
+            best_feasible = feasible
 
     if "3,6" not in layout_breakdown:
         oracle_1 = best_u2
@@ -431,7 +468,7 @@ def diagnose_oracle_upper_bound(
             int(sid_payload["tokens_per_item"]), float(gcfg.get("temperature", 1.0)), device,
         )
         if all(len(o) >= top_k - len(best_layout) and len(a) >= len(best_layout) for o, a in zip(b_org, b_ad)):
-            o3_recs = _solve_layout_recommendations(
+            o3_recs, _o3_feasible = _solve_layout_recommendations(
                 simulator, eval_users, b_org, b_ad, best_layout, top_k,
                 user_features, item_features, cfg["simulator"], device,
                 baseline_hate_rate=baseline_hate_rate, batch_size=batch_size,
@@ -459,6 +496,7 @@ def diagnose_oracle_upper_bound(
         "blind_judge_b_spearman_rho": blind_judge_b_spearman_rho,
         "recommended_action": action,
         "stop_loss_triggered": bool(action.startswith("STOP_LOSS")),
+        "constraint_feasible": bool(best_feasible),
         "num_users": len(eval_users),
         "elapsed_seconds": round(time.perf_counter() - t0, 3),
         "layout_breakdown": layout_breakdown,

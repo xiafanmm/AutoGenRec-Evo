@@ -215,3 +215,61 @@ def test_v06_w3_fair_round_rec_paths_and_dual_scope_alignment(tmp_path: Path) ->
     assert summary["fair_round"] == 2
     assert summary["fair_round_rec_paths"]["a3"] == [str(recs_paths[1])]  # Round 2, NOT Round 3
     assert summary["fair_round_rec_paths"]["b0"] == ["b0.json"]
+
+
+def test_v06_patch_w1_oracle_strict_hate_no_silent_lam0_fallback() -> None:
+    from eval_locked.user_simulator import run_simulated_ab
+    from scripts.diagnose_oracle_upper_bound import _solve_layout_recommendations
+
+    u_feat, i_feat, is_ad, sim, sim_cfg, _sid, _trie, _model, _hist = _build_tiny_env()
+    device = torch.device("cpu")
+    user_ids = [0, 1, 2, 3]
+    org_pools = [list(range(15)) for _ in user_ids]
+    ad_pools = [list(range(15, 20)) for _ in user_ids]
+
+    # Unconstrained (lam=0) vs impossibly strict hate ceiling (1e-9)
+    uncon_recs, uncon_feas = _solve_layout_recommendations(
+        sim, user_ids, org_pools, ad_pools, (7, 9), 10,
+        u_feat, i_feat, sim_cfg, device, baseline_hate_rate=None, batch_size=256,
+    )
+    assert uncon_feas is True
+
+    strict_recs, strict_feas = _solve_layout_recommendations(
+        sim, user_ids, org_pools, ad_pools, (7, 9), 10,
+        u_feat, i_feat, sim_cfg, device, baseline_hate_rate=1e-9, batch_size=256,
+    )
+    assert strict_feas is False
+    uncon_hate = run_simulated_ab(sim, uncon_recs, u_feat, i_feat, is_ad, sim_cfg, device)["simulated_ab"]["hate_rate"]
+    strict_hate = run_simulated_ab(sim, strict_recs, u_feat, i_feat, is_ad, sim_cfg, device)["simulated_ab"]["hate_rate"]
+    assert strict_hate <= uncon_hate + 1e-6
+    assert strict_recs != uncon_recs  # must take min-hate assignment, never silently return lam=0
+
+
+def test_v06_patch_w2_smoke_check_blocks_2d_breaking_transform_advantages(tmp_path: Path) -> None:
+    target = tmp_path / "posttrain" / "evolvable_strategy.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    orig = "# original\n"
+    target.write_text(orig, encoding="utf-8")
+
+    # Works for 1D (4,) -> (4,), but breaks 2D (4, 10) -> (40,)
+    bad_2d_code = (
+        "import torch\n"
+        "def transform_advantages(a: torch.Tensor, r: torch.Tensor) -> torch.Tensor:\n"
+        "    return a.reshape(-1)\n"
+        "def schedule_kl_beta(b: float, s: int, t: int) -> float:\n"
+        "    return max(0.0, float(b))\n"
+    )
+    coder = CodingAgent(repo_root=tmp_path)
+    hyp = HypothesisCard(
+        hypothesis_id="h_bad_2d",
+        category="posttrain",
+        title="1d-only transform_advantages",
+        motivation="test",
+        target_file="configs/p1_smoke.yaml",
+        code_edits=[{"file": "posttrain/evolvable_strategy.py", "content": bad_2d_code}],
+    )
+    plan, _ = coder.prepare_patch(hyp, base_cfg={}, run_dir=tmp_path / "r_bad_2d")
+    assert plan.validated
+    ok, backups, msg = coder.apply_and_verify_code_edits(plan, repo_root=tmp_path)
+    assert not ok and backups == {} and "2D shape mismatch" in msg
+    assert target.read_text(encoding="utf-8") == orig
