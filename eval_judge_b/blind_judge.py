@@ -19,7 +19,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
-from models.utils import load_config, load_json, resolve_device, save_json, set_seed
+from models.utils import (
+    amp_autocast_context,
+    load_config,
+    load_json,
+    resolve_device,
+    save_json,
+    set_seed,
+)
 
 
 class _CrossNetV2Layer(nn.Module):
@@ -271,13 +278,14 @@ def train_blind_judge(
             y_hate = y_hate.to(device)
             y_ecpm = y_ecpm.to(device)
 
-            out = model(x, is_ad)
-            loss = (
-                F.binary_cross_entropy_with_logits(out["click_logit"], y_click)
-                + 0.1 * F.smooth_l1_loss(out["play_time"], y_play)
-                + 2.0 * F.binary_cross_entropy_with_logits(out["hate_logit"], y_hate)
-                + 0.5 * F.smooth_l1_loss(out["ecpm_proxy"], y_ecpm)
-            )
+            with amp_autocast_context(device):
+                out = model(x, is_ad)
+                loss = (
+                    F.binary_cross_entropy_with_logits(out["click_logit"], y_click)
+                    + 0.1 * F.smooth_l1_loss(out["play_time"], y_play)
+                    + 2.0 * F.binary_cross_entropy_with_logits(out["hate_logit"], y_hate)
+                    + 0.5 * F.smooth_l1_loss(out["ecpm_proxy"], y_ecpm)
+                )
             optimizer.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
@@ -296,13 +304,14 @@ def train_blind_judge(
                 y_play = y_play.to(device)
                 y_hate = y_hate.to(device)
                 y_ecpm = y_ecpm.to(device)
-                out = model(x, is_ad)
-                l = (
-                    F.binary_cross_entropy_with_logits(out["click_logit"], y_click)
-                    + 0.1 * F.smooth_l1_loss(out["play_time"], y_play)
-                    + 2.0 * F.binary_cross_entropy_with_logits(out["hate_logit"], y_hate)
-                    + 0.5 * F.smooth_l1_loss(out["ecpm_proxy"], y_ecpm)
-                )
+                with amp_autocast_context(device):
+                    out = model(x, is_ad)
+                    l = (
+                        F.binary_cross_entropy_with_logits(out["click_logit"], y_click)
+                        + 0.1 * F.smooth_l1_loss(out["play_time"], y_play)
+                        + 2.0 * F.binary_cross_entropy_with_logits(out["hate_logit"], y_hate)
+                        + 0.5 * F.smooth_l1_loss(out["ecpm_proxy"], y_ecpm)
+                    )
                 val_loss += float(l.item())
                 v_b += 1
         last_val_loss = val_loss / max(1, v_b)
@@ -417,12 +426,13 @@ def evaluate_recommendations_blind_judge(
 
         x_t = torch.tensor(np.asarray(rows_x, dtype=np.float32), device=device)
         ad_t = torch.tensor(np.asarray(rows_ad, dtype=np.float32), device=device)
-        preds = judge(x_t, ad_t)
+        with amp_autocast_context(device):
+            preds = judge(x_t, ad_t)
 
-        base_click = preds["click_prob"].cpu().numpy()
-        base_play = preds["play_time"].cpu().numpy()
-        base_hate = preds["hate_prob"].cpu().numpy()
-        base_ecpm = preds["ecpm_proxy"].cpu().numpy()
+        base_click = preds["click_prob"].float().cpu().numpy()
+        base_play = preds["play_time"].float().cpu().numpy()
+        base_hate = preds["hate_prob"].float().cpu().numpy()
+        base_ecpm = preds["ecpm_proxy"].float().cpu().numpy()
 
         ads_arr = np.asarray(ads_so_far_list, dtype=np.float32)
         consec_arr = np.asarray(consec_list, dtype=np.float32)

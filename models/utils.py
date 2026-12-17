@@ -14,10 +14,25 @@ import torch
 import yaml
 
 
+def get_cuda_amp_dtype() -> torch.dtype | None:
+    """Return torch.bfloat16 on bf16-capable CUDA GPUs; otherwise None (FP32 fallback).
+
+    Older GPUs such as Colab T4 (sm_75) do not support native bfloat16; returning None
+    disables AMP autocast so training safely runs in FP32 with zero NaN risk.
+    """
+    if torch.cuda.is_available():
+        is_bf16_ok = getattr(torch.cuda, "is_bf16_supported", None)
+        if callable(is_bf16_ok) and is_bf16_ok():
+            return torch.bfloat16
+    return None
+
+
 def amp_autocast_context(device: torch.device) -> ContextManager[Any]:
-    """Enable bfloat16 autocast on CUDA; safely fall back to FP32 on CPU/MPS."""
+    """Enable bfloat16 autocast on bf16-capable CUDA GPUs; safely fall back to FP32 on T4/CPU/MPS."""
     if device.type == "cuda":
-        return torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        amp_dtype = get_cuda_amp_dtype()
+        if amp_dtype is not None:
+            return torch.amp.autocast("cuda", dtype=amp_dtype)
     return contextlib.nullcontext()
 
 
