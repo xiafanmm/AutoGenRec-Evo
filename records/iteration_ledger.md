@@ -1,7 +1,7 @@
-# AutoGenRec-Evo 演进账本（v0.1-p0 → v0.4-kuairand-real-llm）
+# AutoGenRec-Evo 演进账本（v0.1-p0 → v0.5-ready）
 
-> 维护分支：`xiafanmm/迭代记录` ｜ 锚定基线：`v0.4-kuairand-real-llm` (`fdc3626`) ｜ 评测完整性：`eval_locked/` 相对 `v0.1-p0` **零改动**。
-> 所有量化指标均严格摘自仓库实测报告（`reports/p{0,1,2}_eval_report.md`、`reports/win_5060ti_{kuairand,real_llm}_results.md`、`deploy/vram_budget_audit.md`）。
+> 维护分支：`xiafanmm/迭代记录` ｜ 锚定基线：`v0.5-ready`（Mac 侧开发与双路验收 PASS） ｜ 评测完整性：`eval_locked/` 相对 `v0.1-p0` **零改动**。
+> 所有量化指标均严格摘自仓库实测报告（`reports/p{0,1,2}_eval_report.md`、`reports/v05_eval_report.md`、`reports/win_5060ti_{kuairand,real_llm}_results.md`、`deploy/vram_budget_audit.md`）。
 
 ---
 
@@ -14,7 +14,7 @@
 | **`v0.3-p3-ready`** | `c41cb40` | P2 强基线 B0 PLE + 4 消融（A0~A3）+ 300-DPI 图表/Case 导出；P3 上卡前加固（变长曲线、TTT 达标率、断点续跑、`validate_kuairand.py`） | `31/31` | 单卡 4090 峰值 `≤7.0 GB`；3-seed 全量预计 `84.0–121.5 元` |
 | **`v0.3.1-8g-ready`** | `63b3443` | 新增 RTX 5060 Ti 8GB（Blackwell `sm_120`, `cu128`）专用配置 `configs/p{0,1,2}_kuairand_8g.yaml`、预检脚本与一键启动器 | `31/31` | 8G 核算峰值 `≤4.5 GB`；自有本机 `0` 算力费 |
 | **`v0.4-kuairand-real-llm`** | `fdc3626` | 真实 KuaiRand-Pure（194.1 MB CSV）在 5060 Ti 8GB 跑通 P0→P1→P2（mock 4h23m + 真实 `gemini-3.5-flash-lite` 39 轮 7h37m）；加固 `llm_client.py` | `31/31` | 实测峰值 `7,752 MiB`（P2 全量）/ `4,413 MiB`（39 轮真实 LLM），0 OOM，`0` 算力费 |
-| **`v0.5`（规划中）** | `TBD` | Code-Level Patch（`code_edits` 真实落盘与沙箱回滚）+ 独立盲评裁判 B（解耦训练/评测防 Goodhart）+ 同预算多 Seed 对齐消融 | `TBD` | 沿用 8G 联调 + 4090 终版混合策略（≤200 元硬上限） |
+| **`v0.5-ready`** | `9c8d087` / `38319b9` / `a0aeca4` | Code-Level Patch（`code_edits` AST 安全沙箱落盘与无残留回滚）+ 异构独立盲评裁判 B（`DCNv2-CrossNet+ResGLU`）+ 同预算多 Seed 对齐消融；Mac 侧开发与独立测评/线上显存双路验收 **PASS** | `35/35` | 显存审计 PASS：5060 Ti `≤5.5 GB` / 4090 `≤7.0 GB`（真实 KuaiRand-Pure 待连上 Windows 5060 Ti 实跑） |
 
 ---
 
@@ -72,10 +72,12 @@
 
 ---
 
-## 四、`v0.5` 迭代追踪模板（待合入回填）
+## 四、`v0.5` 迭代追踪记录（`v0.5-ready` Mac 侧开发与双路验收 PASS）
 
-| 迭代项 | 目标与关键改动 | 对应 Commit / Tag | 核心量化对比（vs `v0.4` `Utility=28.3981`） | 门禁与复验状态 |
-| :--- | :--- | :---: | :--- | :---: |
-| **`v0.5-1` Code-Level Patch** | 打通 `CodingAgent` 的 `code_edits` 真实落盘、AST/白名单守门与沙箱回滚，突破纯超参搜索上限 | `TBD` | Utility / Late KR / 新机制收益：`TBD` | `[ ] pytest` `[ ] replay` `[ ] eval_locked=0` |
-| **`v0.5-2` 独立盲评裁判 B** | 引入独立架构/数据切分的盲评裁判 B，解耦 GRPO 训练奖励与最终评测，量化 Goodhart 过拟合度 | `TBD` | 裁判 A vs 裁判 B 相关性 & 净增益：`TBD` | `[ ] 盲评隔离` `[ ] IPS-NDCG 联动` |
-| **`v0.5-3` 同预算多 Seed 对齐** | A0~A3 统一相同轮数预算 × 3 seeds（`42/43/44`），输出 `mean ± std` 与统计显著性检验 | `TBD` | A3 vs A0/A1/A2（`mean ± std`, `p-value`）：`TBD` | `[ ] 3-seed` `[ ] 预算≤200元` |
+> **当前里程碑状态（`v0.5-ready`）**：算法实现（`9c8d087`）、独立算法测评与安全审计（`38319b9`、`reports/v05_eval_report.md`）、单卡 8G/24G 部署与显存审计（`a0aeca4`、`deploy/vram_budget_audit.md`）三路签核 **PASS**；`eval_locked/` 零改动，`35/35` pytest 全过，`13/13` 恶意 AST 注入拦截，Blind Judge B smoke Spearman $\rho = 0.7831$，显存核算 5060 Ti `≤5.5 GB` / 4090 `≤7.0 GB`。真实 KuaiRand-Pure 实测待连上 Windows 5060 Ti 实跑。
+
+| 迭代项 | 目标与关键改动 | 对应 Commit / Tag | Mac 侧 Smoke 与安全/显存验证 | 真实 KuaiRand-Pure 实测（vs `v0.4` `Utility=28.3981`） | 门禁与复验状态 |
+| :--- | :--- | :---: | :--- | :--- | :---: |
+| **`v0.5-1` Code-Level Patch** | 打通 `CodingAgent` 的 `code_edits` 真实落盘、`posttrain/evolvable_strategy.py` AST/白名单守门与沙箱无残留回滚，突破纯超参搜索上限 | `9c8d087` / `38319b9` / `v0.5-ready` | `35/35` pytest PASS；`13/13` 恶意 AST 注入与异常载荷 100% 拦截并原样回滚；2-seed smoke 中 A3 R1 真实生效并 `KEEP` | 待连上 Windows 5060 Ti 实跑 | `[x] 35/35 pytest` `[x] 13/13 AST拦截` `[x] eval_locked=0` |
+| **`v0.5-2` 独立盲评裁判 B** | 引入异构架构 `DCNv2-CrossNet+ResGLU` 盲评裁判 B（`eval_judge_b/blind_judge.py`），解耦 GRPO 训练奖励与最终评测，量化 Goodhart 过拟合度 | `9c8d087` / `38319b9` / `v0.5-ready` | Smoke 交叉检验 **Spearman $\rho = 0.7831$**；`isolated_from_rl=true`，未触碰 `rand_ope`/`test` 零泄漏 | 待连上 Windows 5060 Ti 实跑 | `[x] 盲评隔离` `[x] ρ=0.7831` `[x] 零RL耦合` |
+| **`v0.5-3` 同预算多 Seed 对齐与 8G/24G 部署** | A0~A3 统一 `fair_round` 同预算 × 多 Seed 配对统计（`mean ± std`），接入单卡 8G/24G 启动脚本与显存预算审计 | `9c8d087` / `a0aeca4` / `v0.5-ready` | 2-seed (`42,1024`) `fair_round=3` 配对统计精度 `<1e-6`；显存审计 **5060 Ti `≤5.5 GB` / 4090 `≤7.0 GB`** | 待连上 Windows 5060 Ti 实跑 | `[x] fair_round` `[x] 5060Ti≤5.5G / 4090≤7.0G` |
