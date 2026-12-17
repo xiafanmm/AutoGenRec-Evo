@@ -40,6 +40,7 @@ from models.utils import load_json, save_json
 
 DEFAULT_WHITELIST_PREFIXES = ("configs/", "models/genrec/", "posttrain/")
 CODE_EDIT_WHITELIST = ("posttrain/evolvable_strategy.py",)
+ALLOWED_IMPORT_ROOTS = frozenset({"__future__", "math", "torch", "typing"})
 FORBIDDEN_IMPORT_ROOTS = frozenset(
     {
         "os",
@@ -290,13 +291,19 @@ class CodingAgent:
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     root = alias.name.split(".")[0]
-                    if root in FORBIDDEN_IMPORT_ROOTS or "eval_locked" in alias.name:
-                        errors.append(f"Forbidden import '{alias.name}' in {filename}")
+                    if root not in ALLOWED_IMPORT_ROOTS or "eval_locked" in alias.name:
+                        errors.append(
+                            f"Forbidden import '{alias.name}' in {filename} "
+                            f"(allowed roots: {sorted(ALLOWED_IMPORT_ROOTS)})"
+                        )
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
                 root = mod.split(".")[0] if mod else ""
-                if root in FORBIDDEN_IMPORT_ROOTS or "eval_locked" in mod:
-                    errors.append(f"Forbidden import-from '{mod}' in {filename}")
+                if node.level > 0 or root not in ALLOWED_IMPORT_ROOTS or "eval_locked" in mod:
+                    errors.append(
+                        f"Forbidden import-from '{mod}' in {filename} "
+                        f"(allowed roots: {sorted(ALLOWED_IMPORT_ROOTS)})"
+                    )
                 for alias in node.names:
                     if alias.name in FORBIDDEN_IMPORT_ROOTS or "eval_locked" in alias.name:
                         errors.append(f"Forbidden imported symbol '{alias.name}' in {filename}")
@@ -433,6 +440,16 @@ class CodingAgent:
                     "for s in (0, 5, 10):\n"
                     "    b = mod.schedule_kl_beta(0.05, s, 10)\n"
                     "    assert isinstance(b, (int, float)) and math.isfinite(b) and b >= 0.0, f'Invalid kl_beta {b}'\n"
+                    "if hasattr(mod, 'weight_item_advantages'):\n"
+                    "    ia = torch.randn((4, 10), dtype=torch.float32)\n"
+                    "    ih = torch.rand((4, 10), dtype=torch.float32) * 0.05\n"
+                    "    iad = torch.zeros((4, 10), dtype=torch.float32)\n"
+                    "    iad[:, 7] = 1.0; iad[:, 9] = 1.0\n"
+                    "    wout = mod.weight_item_advantages(ia, ih, iad, 1.0)\n"
+                    "    assert isinstance(wout, torch.Tensor) and wout.shape == ia.shape and torch.isfinite(wout).all()\n"
+                    "if hasattr(mod, 'update_hate_multiplier'):\n"
+                    "    lam = mod.update_hate_multiplier(0.5, 0.01, 0.005)\n"
+                    "    assert isinstance(lam, (int, float)) and math.isfinite(lam) and lam >= 0.0\n"
                 )
                 proc = subprocess.run(
                     [sys.executable, "-c", smoke_script, str(target)],

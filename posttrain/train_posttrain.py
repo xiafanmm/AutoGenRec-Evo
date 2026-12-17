@@ -112,7 +112,7 @@ def run_posttrain(
     else:
         trainer = GRPOTrainer(model, scorer, trie, sid_payload["items"], histories, device, cfg)
 
-    train_stats = trainer.train(pt_cfg)
+    train_stats = trainer.train(pt_cfg, baseline_hate_rate=baseline_hate_rate)
     ckpt_path = out_dir / f"genrec_{algo}.pt"
     torch.save(model.state_dict(), ckpt_path)
 
