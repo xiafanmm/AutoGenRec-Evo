@@ -21,7 +21,7 @@ rqvae:
   num_layers: 3
   codebook_size: 256
   commitment_cost: 0.25
-  batch_size: 512
+  batch_size: 2048
   epochs: 80
   lr: 1.0e-3
   kmeans_init: true
@@ -30,7 +30,7 @@ simulator:
   hidden_dim: 256
   num_experts: 4
   dropout: 0.1
-  batch_size: 1024
+  batch_size: 4096
   epochs: 15
   lr: 1.0e-3
   fatigue_alpha: 0.15
@@ -53,8 +53,8 @@ genrec:
   d_ff: 1536
   dropout: 0.1
   max_seq_len: 256
-  batch_size: 128
-  grad_accum_steps: 2
+  batch_size: 384
+  grad_accum_steps: 1
   epochs: 12
   lr: 3.0e-4
   weight_decay: 0.01
@@ -62,7 +62,7 @@ genrec:
   beam_size: 24
   temperature: 1.0
   window_stride_items: 2
-  eval_batch_size: 64
+  eval_batch_size: 128
   target_ad_slots: 2
   ad_slot_min: 1
   ad_slot_max: 2

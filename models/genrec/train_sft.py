@@ -19,6 +19,9 @@ from models.genrec.trie import SemanticIDTrie, trie_constrained_mix_decode_batch
 from models.rqvae.train_rqvae import BOS_TOKEN_ID, PAD_TOKEN_ID
 from models.utils import (
     amp_autocast_context,
+    build_adamw,
+    build_dataloader_kwargs,
+    configure_cuda_perf,
     load_config,
     load_json,
     resolve_device,
@@ -38,13 +41,13 @@ class SIDSequenceDataset(Dataset):
         window_stride_items: int = 2,
         pad_token_id: int = PAD_TOKEN_ID,
     ) -> None:
-        self.samples: List[Tuple[List[int], List[int]]] = []
+        raw_samples: List[Tuple[List[int], List[int]]] = []
         stride_toks = max(1, window_stride_items) * tokens_per_item
         for seq in sequences:
             if len(seq) < 2:
                 continue
             if len(seq) <= max_seq_len:
-                self.samples.append((seq[:-1], seq[1:]))
+                raw_samples.append((seq[:-1], seq[1:]))
             else:
                 # Slide item-aligned windows across full history and always include the tail window
                 starts = list(range(0, len(seq) - max_seq_len + 1, stride_toks))
@@ -53,20 +56,22 @@ class SIDSequenceDataset(Dataset):
                     starts.append(last_start)
                 for st in starts:
                     window = seq[st : st + max_seq_len]
-                    self.samples.append((window[:-1], window[1:]))
+                    raw_samples.append((window[:-1], window[1:]))
         self.max_len = max_seq_len - 1
         self.pad_token_id = pad_token_id
+        n = len(raw_samples)
+        self.inputs = torch.full((n, self.max_len), pad_token_id, dtype=torch.long)
+        self.targets = torch.full((n, self.max_len), pad_token_id, dtype=torch.long)
+        for idx, (inp, tgt) in enumerate(raw_samples):
+            length = len(inp)
+            self.inputs[idx, :length] = torch.tensor(inp, dtype=torch.long)
+            self.targets[idx, :length] = torch.tensor(tgt, dtype=torch.long)
 
     def __len__(self) -> int:
-        return len(self.samples)
+        return int(self.inputs.shape[0])
 
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        inp, tgt = self.samples[idx]
-        pad_len = self.max_len - len(inp)
-        if pad_len > 0:
-            inp = inp + [self.pad_token_id] * pad_len
-            tgt = tgt + [self.pad_token_id] * pad_len
-        return torch.tensor(inp, dtype=torch.long), torch.tensor(tgt, dtype=torch.long)
+        return self.inputs[idx], self.targets[idx]
 
 
 def _build_user_token_histories(
@@ -100,6 +105,7 @@ def train_and_evaluate_sft(
     seed = int(cfg.get("seed", 42))
     set_seed(seed)
     device = resolve_device(cfg.get("device", "auto"))
+    configure_cuda_perf(device)
 
     data_dir = Path(cfg["paths"]["data_dir"])
     rq_dir = Path(cfg["paths"]["rqvae_dir"])
@@ -142,13 +148,16 @@ def train_and_evaluate_sft(
         raise ValueError("No valid training sequences constructed for GenRec-SFT.")
 
     use_cuda = device.type == "cuda"
-    num_workers = int(gcfg.get("num_workers", 4 if use_cuda else 0))
+    dl_kwargs = build_dataloader_kwargs(
+        device=device,
+        num_workers=gcfg.get("num_workers"),
+        prefetch_factor=int(gcfg.get("prefetch_factor", 2)),
+    )
     loader = DataLoader(
         ds,
         batch_size=int(gcfg.get("batch_size", 32)),
         shuffle=True,
-        num_workers=num_workers,
-        pin_memory=use_cuda,
+        **dl_kwargs,
     )
 
     model = GenRecDecoder(
@@ -162,10 +171,11 @@ def train_and_evaluate_sft(
         pad_token_id=PAD_TOKEN_ID,
     ).to(device)
 
-    optimizer = torch.optim.AdamW(
+    optimizer = build_adamw(
         model.parameters(),
         lr=float(gcfg.get("lr", 1e-3)),
         weight_decay=float(gcfg.get("weight_decay", 0.01)),
+        device=device,
     )
 
     epochs = int(gcfg.get("epochs", 5))
@@ -173,9 +183,9 @@ def train_and_evaluate_sft(
     last_loss = 0.0
     for _ in range(epochs):
         model.train()
-        tot_loss = 0.0
+        loss_sum = torch.zeros((), dtype=torch.float32, device=device)
         n_b = 0
-        optimizer.zero_grad()
+        optimizer.zero_grad(set_to_none=True)
         for step_idx, (inp, tgt) in enumerate(loader, start=1):
             inp = inp.to(device, non_blocking=use_cuda)
             tgt = tgt.to(device, non_blocking=use_cuda)
@@ -186,10 +196,10 @@ def train_and_evaluate_sft(
             if step_idx % grad_accum_steps == 0 or step_idx == len(loader):
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 optimizer.step()
-                optimizer.zero_grad()
-            tot_loss += float(loss.item())
+                optimizer.zero_grad(set_to_none=True)
+            loss_sum += loss.detach().float()
             n_b += 1
-        last_loss = tot_loss / max(1, n_b)
+        last_loss = float((loss_sum / max(1, n_b)).item())
 
     torch.save(model.state_dict(), out_dir / "genrec_sft.pt")
 

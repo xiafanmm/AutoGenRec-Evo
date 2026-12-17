@@ -8,15 +8,15 @@ from typing import Any, Dict, List, Tuple
 import torch
 
 from models.genrec.trie import SemanticIDTrie
-from models.utils import amp_autocast_context
+from models.utils import amp_autocast_context, build_adamw, configure_cuda_perf
 from posttrain import evolvable_strategy
 from posttrain.evolvable_strategy import schedule_kl_beta, transform_advantages
 from posttrain.interfaces import PostTrainConfig, PostTrainerInterface
 from posttrain.reward import (
     SimulatorRewardScorer,
-    compute_item_logprobs_batch,
-    compute_slate_logprobs_batch,
-    sample_candidate_slates,
+    compute_multi_user_item_logprobs,
+    compute_multi_user_slate_logprobs,
+    sample_candidate_slates_batch,
     slate_to_token_ids,
 )
 
@@ -141,6 +141,7 @@ class GRPOTrainer(PostTrainerInterface):
         self.cfg = cfg
 
     def train(self, config: PostTrainConfig, **kwargs: Any) -> Dict[str, Any]:
+        configure_cuda_perf(self.device)
         pcfg = self.cfg.get("posttrain", {})
         gcfg = self.cfg["genrec"]
         max_users = int(pcfg.get("max_train_users", 24))
@@ -170,13 +171,18 @@ class GRPOTrainer(PostTrainerInterface):
 
         train_users = sorted(self.user_histories.keys())[:max_users]
         grad_accum_steps = max(1, int(pcfg.get("grad_accum_steps", 1)))
-        optimizer = torch.optim.AdamW(
+        rollout_bs = int(pcfg.get("rollout_batch_size", gcfg.get("eval_batch_size", 64)))
+        logprob_bs = int(pcfg.get("logprob_batch_size", 256 if credit_mode == "item_level" else 128))
+        default_u_bs = 8 if credit_mode == "item_level" else 16
+        user_batch_size = max(1, int(pcfg.get("grpo_user_batch_size", default_u_bs)))
+        optimizer = build_adamw(
             self.policy.parameters(),
             lr=float(config.lr),
             weight_decay=float(pcfg.get("weight_decay", 0.01)),
+            device=self.device,
         )
 
-        # Rollout G candidates per user via batched KV-cached sampling, then optimize with PPO-clip + KL
+        # Rollout G candidates per user via batched KV-cached GPU sampling, then optimize with PPO-clip + KL
         last_loss = 0.0
         last_kl = 0.0
         last_reward = 0.0
@@ -186,120 +192,158 @@ class GRPOTrainer(PostTrainerInterface):
         num_epochs = max(1, int(config.epochs))
         global_step = 0
         estimated_total_steps = max(1, num_epochs * max(1, len(train_users)))
+        train_contexts = {uid: self.user_histories[uid] for uid in train_users}
 
         for _epoch in range(num_epochs):
-            rollouts: List[Tuple[int, List[List[int]], torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]] = []
+            slates_by_user = sample_candidate_slates_batch(
+                model=self.policy,
+                user_contexts=train_contexts,
+                trie=self.trie,
+                num_candidates=group_size,
+                top_k=top_k,
+                tokens_per_item=tokens_per_item,
+                temperature=temp,
+                target_ad_slots=target_ads,
+                ad_slot_min=ad_min,
+                ad_slot_max=ad_max,
+                device=self.device,
+                ad_slot_strategy=ad_slot_strategy,
+                prefill_batch_size=rollout_bs,
+            )
+
+            valid_entries: List[Tuple[int, List[List[int]], List[List[int]]]] = []
+            flat_uids: List[int] = []
+            flat_slates: List[List[int]] = []
+            user_slices: List[Tuple[int, int]] = []
             for uid in train_users:
-                ctx = self.user_histories[uid]
-                slates = sample_candidate_slates(
-                    model=self.policy,
-                    context_tokens=ctx,
-                    trie=self.trie,
-                    num_candidates=group_size,
-                    top_k=top_k,
-                    tokens_per_item=tokens_per_item,
-                    temperature=temp,
-                    target_ad_slots=target_ads,
-                    ad_slot_min=ad_min,
-                    ad_slot_max=ad_max,
-                    device=self.device,
-                    ad_slot_strategy=ad_slot_strategy,
-                )
+                slates = slates_by_user.get(uid, [])
                 if len(slates) < 2:
                     continue
+                s_start = len(flat_slates)
+                flat_uids.extend([uid] * len(slates))
+                flat_slates.extend(slates)
+                user_slices.append((s_start, len(flat_slates)))
                 slate_toks_list = [slate_to_token_ids(s, self.sid_items) for s in slates]
-                if credit_mode == "item_level":
-                    item_utils, item_hates_np, item_is_ads_np = self.reward_scorer.score_slates_per_item(
-                        [uid] * len(slates), slates
-                    )
-                    with torch.no_grad(), amp_autocast_context(self.device):
-                        old_lps = compute_item_logprobs_batch(
-                            self.policy, ctx, slate_toks_list, self.device, tokens_per_item=tokens_per_item
-                        )
-                        ref_lps = compute_item_logprobs_batch(
-                            self.ref_policy, ctx, slate_toks_list, self.device, tokens_per_item=tokens_per_item
-                        )
-                    rew_t = torch.tensor(item_utils, dtype=torch.float32, device=self.device)
-                    hates_t = torch.tensor(item_hates_np, dtype=torch.float32, device=self.device)
-                    ads_t = torch.tensor(item_is_ads_np, dtype=torch.float32, device=self.device)
-                else:
-                    if primal_dual:
-                        item_utils, item_hates_np, item_is_ads_np = self.reward_scorer.score_slates_per_item(
-                            [uid] * len(slates), slates
-                        )
-                        rewards = item_utils.sum(axis=-1).tolist()
-                        hates_t = torch.tensor(item_hates_np, dtype=torch.float32, device=self.device)
-                        ads_t = torch.tensor(item_is_ads_np, dtype=torch.float32, device=self.device)
-                    else:
-                        rewards = self.reward_scorer.score_slates([uid] * len(slates), slates)
-                        hates_t, ads_t = None, None
-                    with torch.no_grad(), amp_autocast_context(self.device):
-                        old_lps = compute_slate_logprobs_batch(
-                            self.policy, ctx, slate_toks_list, self.device
-                        )
-                        ref_lps = compute_slate_logprobs_batch(
-                            self.ref_policy, ctx, slate_toks_list, self.device
-                        )
-                    rew_t = torch.tensor(rewards, dtype=torch.float32, device=self.device)
-                rollouts.append((uid, slate_toks_list, old_lps, ref_lps, rew_t, hates_t, ads_t))
+                valid_entries.append((uid, slates, slate_toks_list))
 
-            if not rollouts:
+            if not valid_entries:
                 continue
+
+            # Batched simulator reward scoring across all rolled-out users
+            need_per_item = credit_mode == "item_level" or primal_dual
+            if need_per_item:
+                all_item_utils, all_item_hates, all_item_ads = self.reward_scorer.score_slates_per_item(
+                    flat_uids, flat_slates
+                )
+            else:
+                all_slate_rewards = self.reward_scorer.score_slates(flat_uids, flat_slates)
+
+            # Batched old_logps & ref_logps across all valid users
+            ctxs_list = [self.user_histories[uid] for uid, _, _ in valid_entries]
+            toks_list = [st_list for _, _, st_list in valid_entries]
+            with torch.no_grad(), amp_autocast_context(self.device):
+                if credit_mode == "item_level":
+                    old_lps_list = compute_multi_user_item_logprobs(
+                        self.policy, ctxs_list, toks_list, self.device,
+                        tokens_per_item=tokens_per_item, max_batch_size=logprob_bs,
+                    )
+                    ref_lps_list = compute_multi_user_item_logprobs(
+                        self.ref_policy, ctxs_list, toks_list, self.device,
+                        tokens_per_item=tokens_per_item, max_batch_size=logprob_bs,
+                    )
+                else:
+                    old_lps_list = compute_multi_user_slate_logprobs(
+                        self.policy, ctxs_list, toks_list, self.device, max_batch_size=logprob_bs,
+                    )
+                    ref_lps_list = compute_multi_user_slate_logprobs(
+                        self.ref_policy, ctxs_list, toks_list, self.device, max_batch_size=logprob_bs,
+                    )
+
+            rollouts: List[Tuple[int, List[List[int]], torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, float | None]] = []
+            for idx, (uid, _slates, slate_toks_list) in enumerate(valid_entries):
+                s_start, s_end = user_slices[idx]
+                if credit_mode == "item_level":
+                    rew_t = torch.tensor(all_item_utils[s_start:s_end], dtype=torch.float32, device=self.device)
+                    hates_np = all_item_hates[s_start:s_end]
+                    hates_t = torch.tensor(hates_np, dtype=torch.float32, device=self.device)
+                    ads_t = torch.tensor(all_item_ads[s_start:s_end], dtype=torch.float32, device=self.device)
+                    mean_hate_val: float | None = float(hates_np.mean())
+                elif primal_dual:
+                    rew_np = all_item_utils[s_start:s_end].sum(axis=-1)
+                    hates_np = all_item_hates[s_start:s_end]
+                    rew_t = torch.tensor(rew_np, dtype=torch.float32, device=self.device)
+                    hates_t = torch.tensor(hates_np, dtype=torch.float32, device=self.device)
+                    ads_t = torch.tensor(all_item_ads[s_start:s_end], dtype=torch.float32, device=self.device)
+                    mean_hate_val = float(hates_np.mean())
+                else:
+                    rew_t = torch.tensor(all_slate_rewards[s_start:s_end], dtype=torch.float32, device=self.device)
+                    hates_t, ads_t, mean_hate_val = None, None, None
+                rollouts.append((uid, slate_toks_list, old_lps_list[idx], ref_lps_list[idx], rew_t, hates_t, ads_t, mean_hate_val))
 
             self.policy.train()
             tot_loss, tot_kl, tot_rew, tot_hate = 0.0, 0.0, 0.0, 0.0
-            optimizer.zero_grad()
-            for r_idx, (uid, slate_toks_list, old_lps, ref_lps, rew_t, hates_t, ads_t) in enumerate(rollouts, start=1):
-                ctx = self.user_histories[uid]
+            optimizer.zero_grad(set_to_none=True)
+            num_chunks = (len(rollouts) + user_batch_size - 1) // user_batch_size
+            for c_idx, start in enumerate(range(0, len(rollouts), user_batch_size), start=1):
+                chunk = rollouts[start : start + user_batch_size]
+                chunk_ctxs = [self.user_histories[r[0]] for r in chunk]
+                chunk_toks = [r[1] for r in chunk]
                 with amp_autocast_context(self.device):
                     if credit_mode == "item_level":
-                        new_lps = compute_item_logprobs_batch(
-                            self.policy, ctx, slate_toks_list, self.device, tokens_per_item=tokens_per_item
+                        new_lps_chunk = compute_multi_user_item_logprobs(
+                            self.policy, chunk_ctxs, chunk_toks, self.device,
+                            tokens_per_item=tokens_per_item, max_batch_size=logprob_bs,
                         )
-                        eff_rew = rew_t
                     else:
-                        new_lps = compute_slate_logprobs_batch(
-                            self.policy, ctx, slate_toks_list, self.device
+                        new_lps_chunk = compute_multi_user_slate_logprobs(
+                            self.policy, chunk_ctxs, chunk_toks, self.device, max_batch_size=logprob_bs,
                         )
-                        eff_rew = (
-                            rew_t - hate_lambda * (hates_t.mean(dim=-1) - target_hate) * 10.0
-                            if (primal_dual and hates_t is not None)
-                            else rew_t
+
+                    chunk_losses: List[torch.Tensor] = []
+                    for (_uid, _st, old_lps, ref_lps, rew_t, hates_t, ads_t, mean_hate_val), new_lps in zip(chunk, new_lps_chunk):
+                        if credit_mode == "item_level":
+                            eff_rew = rew_t
+                        else:
+                            eff_rew = (
+                                rew_t - hate_lambda * (hates_t.mean(dim=-1) - target_hate) * 10.0
+                                if (primal_dual and hates_t is not None)
+                                else rew_t
+                            )
+                        loss, diag = compute_grpo_loss(
+                            new_logps=new_lps,
+                            old_logps=old_lps,
+                            ref_logps=ref_lps,
+                            rewards=eff_rew,
+                            clip_eps=float(config.clip_eps),
+                            kl_beta=float(config.kl_beta),
+                            step=global_step,
+                            total_steps=estimated_total_steps,
+                            credit_mode=credit_mode,
+                            item_hates=hates_t,
+                            item_is_ad=ads_t,
+                            hate_multiplier=hate_lambda if primal_dual else 0.0,
                         )
-                    loss, diag = compute_grpo_loss(
-                        new_logps=new_lps,
-                        old_logps=old_lps,
-                        ref_logps=ref_lps,
-                        rewards=eff_rew,
-                        clip_eps=float(config.clip_eps),
-                        kl_beta=float(config.kl_beta),
-                        step=global_step,
-                        total_steps=estimated_total_steps,
-                        credit_mode=credit_mode,
-                        item_hates=hates_t,
-                        item_is_ad=ads_t,
-                        hate_multiplier=hate_lambda if primal_dual else 0.0,
-                    )
-                    global_step += 1
-                    last_eff_kl_beta = diag["effective_kl_beta"]
-                    scaled_loss = loss / grad_accum_steps
+                        global_step += 1
+                        last_eff_kl_beta = diag["effective_kl_beta"]
+                        chunk_losses.append(loss)
+                        tot_kl += diag["kl"]
+                        tot_rew += diag["mean_reward"]
+                        if mean_hate_val is not None:
+                            tot_hate += mean_hate_val
+                            if primal_dual:
+                                hate_lambda = _update_dual_multiplier(
+                                    hate_lambda, mean_hate_val, target_hate, lr=dual_lr, max_lam=dual_max
+                                )
+
+                    chunk_loss = torch.stack(chunk_losses).mean()
+                    scaled_loss = chunk_loss / grad_accum_steps
                 scaled_loss.backward()
-                if r_idx % grad_accum_steps == 0 or r_idx == len(rollouts):
+                if c_idx % grad_accum_steps == 0 or c_idx == num_chunks:
                     torch.nn.utils.clip_grad_norm_(self.policy.parameters(), 1.0)
                     optimizer.step()
-                    optimizer.zero_grad()
+                    optimizer.zero_grad(set_to_none=True)
 
-                if hates_t is not None:
-                    batch_hate = float(hates_t.mean().item())
-                    tot_hate += batch_hate
-                    if primal_dual:
-                        hate_lambda = _update_dual_multiplier(
-                            hate_lambda, batch_hate, target_hate, lr=dual_lr, max_lam=dual_max
-                        )
-
-                tot_loss += float(loss.item())
-                tot_kl += diag["kl"]
-                tot_rew += diag["mean_reward"]
+                tot_loss += float(chunk_loss.item()) * len(chunk)
 
             n = len(rollouts)
             total_groups = n

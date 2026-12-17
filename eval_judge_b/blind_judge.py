@@ -21,6 +21,9 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from models.utils import (
     amp_autocast_context,
+    build_adamw,
+    build_dataloader_kwargs,
+    configure_cuda_perf,
     load_config,
     load_json,
     resolve_device,
@@ -209,6 +212,7 @@ def train_blind_judge(
     seed = int(cfg.get("seed", 42)) + int(seed_offset)
     set_seed(seed)
     device = resolve_device(cfg.get("device", "auto"))
+    configure_cuda_perf(device)
 
     data_dir = Path(cfg["paths"]["data_dir"])
     out_dir = Path(
@@ -238,19 +242,18 @@ def train_blind_judge(
     dropout = float(jcfg.get("dropout", 0.1))
 
     use_cuda = device.type == "cuda"
+    dl_kwargs = build_dataloader_kwargs(device=device, num_workers=jcfg.get("num_workers"))
     train_loader = DataLoader(
         train_ds,
         batch_size=batch_size,
         shuffle=True,
-        num_workers=0,
-        pin_memory=use_cuda,
+        **dl_kwargs,
     )
     val_loader = DataLoader(
         val_ds,
-        batch_size=batch_size,
+        batch_size=max(batch_size, 2048) if use_cuda else batch_size,
         shuffle=False,
-        num_workers=0,
-        pin_memory=use_cuda,
+        **dl_kwargs,
     )
 
     model = DCNv2ResGatedBlindJudge(
@@ -263,20 +266,21 @@ def train_blind_judge(
         dropout=dropout,
     ).to(device)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    optimizer = build_adamw(model.parameters(), lr=lr, weight_decay=1e-4, device=device)
     last_train_loss = 0.0
     last_val_loss = 0.0
 
     for _ in range(epochs):
         model.train()
-        tot_loss, n_b = 0.0, 0
+        tot_loss = torch.zeros((), dtype=torch.float32, device=device)
+        n_b = 0
         for x, is_ad, y_click, y_play, y_hate, y_ecpm in train_loader:
-            x = x.to(device)
-            is_ad = is_ad.to(device)
-            y_click = y_click.to(device)
-            y_play = y_play.to(device)
-            y_hate = y_hate.to(device)
-            y_ecpm = y_ecpm.to(device)
+            x = x.to(device, non_blocking=use_cuda)
+            is_ad = is_ad.to(device, non_blocking=use_cuda)
+            y_click = y_click.to(device, non_blocking=use_cuda)
+            y_play = y_play.to(device, non_blocking=use_cuda)
+            y_hate = y_hate.to(device, non_blocking=use_cuda)
+            y_ecpm = y_ecpm.to(device, non_blocking=use_cuda)
 
             with amp_autocast_context(device):
                 out = model(x, is_ad)
@@ -286,24 +290,25 @@ def train_blind_judge(
                     + 2.0 * F.binary_cross_entropy_with_logits(out["hate_logit"], y_hate)
                     + 0.5 * F.smooth_l1_loss(out["ecpm_proxy"], y_ecpm)
                 )
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             optimizer.step()
-            tot_loss += float(loss.item())
+            tot_loss += loss.detach().float()
             n_b += 1
-        last_train_loss = tot_loss / max(1, n_b)
+        last_train_loss = float((tot_loss / max(1, n_b)).item())
 
         model.eval()
-        val_loss, v_b = 0.0, 0
+        val_loss = torch.zeros((), dtype=torch.float32, device=device)
+        v_b = 0
         with torch.no_grad():
             for x, is_ad, y_click, y_play, y_hate, y_ecpm in val_loader:
-                x = x.to(device)
-                is_ad = is_ad.to(device)
-                y_click = y_click.to(device)
-                y_play = y_play.to(device)
-                y_hate = y_hate.to(device)
-                y_ecpm = y_ecpm.to(device)
+                x = x.to(device, non_blocking=use_cuda)
+                is_ad = is_ad.to(device, non_blocking=use_cuda)
+                y_click = y_click.to(device, non_blocking=use_cuda)
+                y_play = y_play.to(device, non_blocking=use_cuda)
+                y_hate = y_hate.to(device, non_blocking=use_cuda)
+                y_ecpm = y_ecpm.to(device, non_blocking=use_cuda)
                 with amp_autocast_context(device):
                     out = model(x, is_ad)
                     l = (
@@ -312,9 +317,9 @@ def train_blind_judge(
                         + 2.0 * F.binary_cross_entropy_with_logits(out["hate_logit"], y_hate)
                         + 0.5 * F.smooth_l1_loss(out["ecpm_proxy"], y_ecpm)
                     )
-                val_loss += float(l.item())
+                val_loss += l.detach().float()
                 v_b += 1
-        last_val_loss = val_loss / max(1, v_b)
+        last_val_loss = float((val_loss / max(1, v_b)).item())
 
     model.eval()
     for p in model.parameters():
@@ -392,31 +397,29 @@ def evaluate_recommendations_blind_judge(
     if not user_ids:
         raise ValueError("No recommendations provided to evaluate_recommendations_blind_judge.")
 
-    per_user_watch: List[float] = []
-    per_user_ecpm: List[float] = []
-    per_user_hate: List[float] = []
-    per_user_ad_ratio: List[float] = []
-    per_user_utility: List[float] = []
+    u_list: List[int] = []
+    i_list: List[int] = []
+    ctx_rows: List[Tuple[float, float, float, float]] = []
+    rows_ad: List[int] = []
+    ads_so_far_list: List[int] = []
+    consec_list: List[int] = []
+    ad_density_list: List[float] = []
+    slate_lengths: List[int] = []
 
     for uid in user_ids:
         slate = list(recommendations[uid])
         if not slate:
             continue
         k = len(slate)
-        u_feat = user_features[uid]
-
-        rows_x, rows_ad = [], []
-        ads_so_far_list, consec_list, ad_density_list = [], [], []
+        slate_lengths.append(k)
         ads_so_far = 0
         prev_ad = 0
         for pos, iid in enumerate(slate):
             is_ad = int(item_is_ad[iid])
             ad_density = ads_so_far / max(1, pos)
-            ctx = np.array(
-                [float(is_ad), float(pos) / max(1, k - 1), ad_density, float(prev_ad)],
-                dtype=np.float32,
-            )
-            rows_x.append(np.concatenate([u_feat, item_features[iid], ctx], axis=0))
+            u_list.append(int(uid))
+            i_list.append(int(iid))
+            ctx_rows.append((float(is_ad), float(pos) / max(1, k - 1), ad_density, float(prev_ad)))
             rows_ad.append(is_ad)
             ads_so_far_list.append(ads_so_far)
             consec_list.append(1 if (is_ad == 1 and prev_ad == 1) else 0)
@@ -424,33 +427,67 @@ def evaluate_recommendations_blind_judge(
             ads_so_far += is_ad
             prev_ad = is_ad
 
-        x_t = torch.tensor(np.asarray(rows_x, dtype=np.float32), device=device)
-        ad_t = torch.tensor(np.asarray(rows_ad, dtype=np.float32), device=device)
+    if not slate_lengths:
+        raise ValueError("All recommendation slates are empty.")
+
+    u_arr = np.asarray(u_list, dtype=np.int64)
+    i_arr = np.asarray(i_list, dtype=np.int64)
+    ctx_arr = np.asarray(ctx_rows, dtype=np.float32)
+    x_np = np.concatenate(
+        [
+            user_features[u_arr].astype(np.float32, copy=False),
+            item_features[i_arr].astype(np.float32, copy=False),
+            ctx_arr,
+        ],
+        axis=1,
+    )
+    is_ad_arr = np.asarray(rows_ad, dtype=np.float32)
+
+    use_cuda = device.type == "cuda"
+    chunk_bs = 8192
+    clicks, plays, hates, ecpms = [], [], [], []
+    for start in range(0, len(x_np), chunk_bs):
+        end = min(start + chunk_bs, len(x_np))
+        x_t = torch.from_numpy(x_np[start:end]).to(device, non_blocking=use_cuda)
+        ad_t = torch.from_numpy(is_ad_arr[start:end]).to(device, non_blocking=use_cuda)
         with amp_autocast_context(device):
             preds = judge(x_t, ad_t)
+        clicks.append(preds["click_prob"].float().cpu().numpy())
+        plays.append(preds["play_time"].float().cpu().numpy())
+        hates.append(preds["hate_prob"].float().cpu().numpy())
+        ecpms.append(preds["ecpm_proxy"].float().cpu().numpy())
 
-        base_click = preds["click_prob"].float().cpu().numpy()
-        base_play = preds["play_time"].float().cpu().numpy()
-        base_hate = preds["hate_prob"].float().cpu().numpy()
-        base_ecpm = preds["ecpm_proxy"].float().cpu().numpy()
+    base_click = clicks[0] if len(clicks) == 1 else np.concatenate(clicks, axis=0)
+    base_play = plays[0] if len(plays) == 1 else np.concatenate(plays, axis=0)
+    base_hate = hates[0] if len(hates) == 1 else np.concatenate(hates, axis=0)
+    base_ecpm = ecpms[0] if len(ecpms) == 1 else np.concatenate(ecpms, axis=0)
 
-        ads_arr = np.asarray(ads_so_far_list, dtype=np.float32)
-        consec_arr = np.asarray(consec_list, dtype=np.float32)
-        dens_arr = np.asarray(ad_density_list, dtype=np.float32)
-        is_ad_arr = np.asarray(rows_ad, dtype=np.float32)
+    ads_arr = np.asarray(ads_so_far_list, dtype=np.float32)
+    consec_arr = np.asarray(consec_list, dtype=np.float32)
+    dens_arr = np.asarray(ad_density_list, dtype=np.float32)
 
-        fatigue = np.exp(-fatigue_alpha * ads_arr - consec_penalty * consec_arr)
-        eff_click = np.clip(base_click * fatigue, 0.0, 1.0)
-        eff_play = base_play * fatigue
-        eff_hate = np.clip(
-            base_hate + 0.08 * dens_arr * is_ad_arr + 0.12 * consec_arr, 0.0, 1.0
-        )
-        eff_ecpm = base_ecpm * eff_click * is_ad_arr
+    fatigue = np.exp(-fatigue_alpha * ads_arr - consec_penalty * consec_arr)
+    eff_click = np.clip(base_click * fatigue, 0.0, 1.0)
+    eff_play = base_play * fatigue
+    eff_hate = np.clip(
+        base_hate + 0.08 * dens_arr * is_ad_arr + 0.12 * consec_arr, 0.0, 1.0
+    )
+    eff_ecpm = base_ecpm * eff_click * is_ad_arr
 
-        u_watch = float(eff_play.sum())
-        u_ecpm = float(eff_ecpm.sum())
-        u_hate = float(eff_hate.mean())
-        u_ad_ratio = float(np.mean(rows_ad, dtype=np.float64))
+    per_user_watch: List[float] = []
+    per_user_ecpm: List[float] = []
+    per_user_hate: List[float] = []
+    per_user_ad_ratio: List[float] = []
+    per_user_utility: List[float] = []
+
+    offset = 0
+    for k in slate_lengths:
+        sl = slice(offset, offset + k)
+        offset += k
+        u_watch = float(eff_play[sl].sum())
+        u_ecpm = float(eff_ecpm[sl].sum())
+        u_hate = float(eff_hate[sl].mean())
+        u_ad_ratio = float(is_ad_arr[sl].mean(dtype=np.float64))
         u_util = w_watch * (u_watch / 10.0) + w_ecpm * u_ecpm - w_hate * (u_hate * 10.0)
 
         per_user_watch.append(u_watch)
