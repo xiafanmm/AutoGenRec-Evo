@@ -139,5 +139,43 @@ uv run python deploy/check_gpu_env.py --config configs/p2_kuairand_8g.yaml --min
    - 若时间充裕，可继续本机 0 元跑 `bash deploy/run_single_8g_5060ti.sh --stage p2`（`.done` 自动续跑）；
    - 若需快速出 3-seed 全量消融（~1–2 天），用 `bash deploy/pack_for_server.sh --rsync <user@host>:/root/AutoGenRec-Evo <PORT>` 上传代码并切 1×RTX 4090 执行 `bash deploy/run_single_4090_full.sh --stage all`（总费用预计 84–122 元 < 200 元上限）。
 
+---
+
+## 8. v0.5 升级显存/耗时终审（READY）
+
+> 审计基线：合入 `xiafan/算法实现` commit `9c8d087`（Code-Level Patch `posttrain/evolvable_strategy.py` + 独立异构盲评裁判 B `eval_judge_b/blind_judge.py` + 同预算 `fair_round` 与多 Seed 配对统计）；校验 `git diff v0.1-p0 -- eval_locked/` 为空。
+
+### 8.1 v0.5 新增模块显存核算（单卡 8G / 24G）
+
+| 新增/升级模块 | 架构与运行机制 | 参数量 / 权重 | 独立峰值显存 | 是否与主训峰值叠加 | 8G (5060 Ti) / 24G (4090) 总峰值 |
+| :--- | :--- | ---: | ---: | :---: | :--- |
+| **Blind Judge B (`eval_judge_b/blind_judge.py`)** | `DCNv2-CrossNet(3L, r=16) + ResGLU(2B, d=256)`，仅用 `train+rand_cal` 15 epochs (`bs=1024`) 训练后 `@torch.no_grad()` 逐用户盲评 | **~0.50M** (~2.0 MB FP32, ~8 MB 含 AdamW) | **0.8–1.2 GB**（低于 0.67M PLE Simulator） | **否**（P2 所有阶段结束后顺序执行） | **8G: ≤ 5.3 GB** (≤ 5.5 GB 安全线) / **24G: ≤ 7.0 GB** |
+| **Code-Level Patch (`posttrain/evolvable_strategy.py`)** | `transform_advantages(G=8)` 与标量 `schedule_kl_beta`；AST 安全扫描 + `py_compile` + 接口冒烟均在 CPU 完成 | **0 参数** | **~0 MB** (`G=8` 张量 < 1 KB) | 无新增显存 | 不改变 GRPO 峰值（8G 实测 **4.31 GiB**，24G **2.5–3.5 GB**） |
+| **`fair_round` 与多 Seed 配对统计** | `scripts/run_p2_ablations.py` 纯 CPU NumPy/JSON 后处理 | **0 参数** | **0 GB** | 否 | 零 GPU 显存开销 |
+
+*注：8G 端实测参考（见 `reports/win_5060ti_kuairand_results.md` 与 `reports/win_5060ti_real_llm_results.md`）：RTX 5060 Ti 8GB 含 Windows 桌面常驻 (~1.0–1.6 GB) 时，P0 SFT 峰值 `5,456 MiB` (~5.33 GiB)，真实 LLM A0~A3 全程峰值 `4,413 MiB` (~4.31 GiB)，均稳控在 **≤ 5.5 GB** 以内；单卡 4090 全链路峰值稳控在 **≤ 7.0 GB**。*
+
+### 8.2 v0.5 2-Seed 等轮次（12 轮 × 4 消融 = 96 轮）预计耗时与费用
+
+| 算力平台 | 单轮实测/预估耗时 | 4 消融 × 2-seed × 12 轮 (96 轮) | B0/B1/B2 (2-seed) | Blind Judge B + `code_edits` 额外开销 | 合计预计耗时 | 预估算力费用 |
+| :--- | :---: | :---: | :---: | :---: | :---: | ---: |
+| **RTX 5060 Ti 8GB**（本机实测 `11.6 min/轮`） | ~11.6 min/轮 | **~18.6 h** (16–20 h) | ~1.5 h（复用已有底座可省） | Blind Judge **~2–4 min** + `code_edits` **< 1 min** | **~16–20 h**（仅 A0~A3）/ **~18–22 h**（全量 `all`） | **0.00 元** |
+| **RTX 4090 24GB**（`1.08 元/卡时`） | ~6.5–10 min/轮 | **10.4–16.0 h** | ~3.5 h | Blind Judge **~1–2 min** + `code_edits` **< 1 min** | **~14–20 h**（全量 `all`） | **15.1–21.6 元**（仅占 200 元预算 ~8–11%） |
+
+### 8.3 启动脚本接入与 Windows 5060 Ti 回家一键实跑 v0.5（2 行命令）
+
+- `deploy/run_single_4090_full.sh` 与 `deploy/run_single_8g_5060ti.sh` 已接入 `--with-blind-judge`（**默认开启**，可传 `--no-blind-judge` 关闭）与 `--fair-round <N>` 透传支持，每次实跑自动产出独立异构盲评 Spearman $\rho$ 与同预算配对统计。
+- **Windows RTX 5060 Ti 回家后一键同步 + 实跑 v0.5（Git Bash，保留本机 `torch+cu128` 环境，2 行命令）**：
+
+```bash
+git pull
+UV_NO_SYNC=1 OPENAI_API_KEY="<your_key>" bash deploy/run_single_8g_5060ti.sh --stage p2 --p2-stages all --p2-seeds 42,1024 --p2-rounds 12 --fair-round 12 --with-blind-judge
+```
+
+> *提示：若使用 Gemini OpenAI 兼容端点，在第二行命令前追加 `OPENAI_BASE_URL="https://generativelanguage.googleapis.com/v1beta/openai"` 即可；若复用已有 B0/B1/B2 仅重跑四消融，将 `--p2-stages all` 改为 `--p2-stages a0,a1,a2,a3`（预计 ~16–20 h，0 元）。*
+
+**v0.5 最终签核状态**：**READY（单卡 8G 峰值 ≤ 5.5 GB、单卡 24G 峰值 ≤ 7.0 GB；Blind Judge B 与 `code_edits` 额外显存/耗时几乎可忽略；2-seed × 12 轮全量在 5060 Ti 约 18–22 h / 0 元、在 4090 约 14–20 h / 15–22 元；`eval_locked/` 零改动，准予实跑）**。
+
+
 
 

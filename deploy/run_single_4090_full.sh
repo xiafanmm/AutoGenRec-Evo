@@ -21,6 +21,8 @@ P1_ROUNDS="${P1_ROUNDS:-60}"
 P2_STAGES="${P2_STAGES:-all}"            # 传给 run_p2_ablations.py --stages
 P2_SEEDS="${P2_SEEDS:-42,1024,2026}"     # 3-seed 默认配置
 P2_ROUNDS="${P2_ROUNDS:-25}"             # 每组消融轮数
+WITH_BLIND_JUDGE="${WITH_BLIND_JUDGE:-1}" # 默认开启独立异构盲评裁判 B (DCNv2-CrossNet+ResGLU)
+FAIR_ROUND="${FAIR_ROUND:-}"             # 可选：显式指定同预算公平截断轮次（留空默认 min(rounds)）
 MAX_GPU_HOURS="${MAX_GPU_HOURS:-150.0}"  # 预留 ~35h 调试缓冲（硬上限 185h / 200 元）
 MOCK_LLM="${MOCK_LLM:-0}"
 FORCE_RERUN="${FORCE_RERUN:-0}"
@@ -39,6 +41,9 @@ usage() {
   --p2-stages <list>     P2 跑批子集，如 b0,b1,b2_dpo,b2_grpo 或 all (默认: all)
   --p2-seeds <list>      P2 随机种子列表 (默认: 42,1024,2026)
   --p2-rounds <N>        P2 每组 Agent 消融轮数 (默认: 25)
+  --with-blind-judge     启用独立异构盲评裁判 B 产出 Spearman rho (默认开启)
+  --no-blind-judge       关闭独立盲评裁判 B（仅快速调试时使用）
+  --fair-round <N>       透传 --fair-round，显式指定同预算公平截断轮次
   --max-gpu-hours <H>    P1 预算熔断上限 (默认: 150.0，硬上限 185.0 / 200 元)
   --mock-llm             使用 MockLLMClient（不消耗外部 LLM API；否则需设置 OPENAI_API_KEY）
   --force                忽略 .done 标记，强制重跑所选阶段
@@ -55,6 +60,9 @@ while [[ $# -gt 0 ]]; do
     --p2-stages) P2_STAGES="$2"; shift 2 ;;
     --p2-seeds) P2_SEEDS="$2"; shift 2 ;;
     --p2-rounds) P2_ROUNDS="$2"; shift 2 ;;
+    --with-blind-judge) WITH_BLIND_JUDGE="1"; shift ;;
+    --no-blind-judge) WITH_BLIND_JUDGE="0"; shift ;;
+    --fair-round) FAIR_ROUND="$2"; shift 2 ;;
     --max-gpu-hours) MAX_GPU_HOURS="$2"; shift 2 ;;
     --mock-llm) MOCK_LLM="1"; shift ;;
     --force) FORCE_RERUN="1"; shift ;;
@@ -201,6 +209,12 @@ do_p2_ablations() {
   if [[ "${MOCK_LLM}" == "1" ]]; then
     extra+=("--mock-llm")
   fi
+  if [[ "${WITH_BLIND_JUDGE}" == "1" ]]; then
+    extra+=("--with-blind-judge")
+  fi
+  if [[ -n "${FAIR_ROUND}" ]]; then
+    extra+=("--fair-round" "${FAIR_ROUND}")
+  fi
   run_logged "10_p2_ablations.log" \
     uv run python -m scripts.run_p2_ablations \
       --config "${P2_CONFIG}" \
@@ -240,7 +254,7 @@ case "${STAGE}" in
     ;;
   p2)
     do_preflight
-    run_stage_with_checkpoint "p2_ablations" "4. P2 基准与消融跑批 (stages=${P2_STAGES}, seeds=${P2_SEEDS}, rounds=${P2_ROUNDS})" "35~57 h / 38~62 元" do_p2_ablations
+    run_stage_with_checkpoint "p2_ablations" "4. P2 基准与消融跑批 (stages=${P2_STAGES}, seeds=${P2_SEEDS}, rounds=${P2_ROUNDS}, fair_round=${FAIR_ROUND:-auto}, blind_judge=${WITH_BLIND_JUDGE})" "35~57 h / 38~62 元" do_p2_ablations
     ;;
   report)
     run_stage_with_checkpoint "report" "5. 导出简历图表与 Case Studies + 终验" "<2 分钟 / ~0.04 元" do_report
@@ -250,7 +264,7 @@ case "${STAGE}" in
     run_stage_with_checkpoint "p0" "1. P0 基础流水线 (预处理+RQ-VAE+Simulator+SFT)" "4~6 h / 4.3~6.5 元" do_p0
     run_stage_with_checkpoint "p1_baseline" "2. P1 DPO/GRPO 基线校准" "0.5~1.5 h / 0.5~1.6 元" do_p1_baseline
     run_stage_with_checkpoint "p1_research" "3. P1 Auto Research 主探索 (${P1_ROUNDS} 轮)" "6~14 h / 6.5~15.1 元" do_p1_research
-    run_stage_with_checkpoint "p2_ablations" "4. P2 基准与消融跑批 (stages=${P2_STAGES}, seeds=${P2_SEEDS}, rounds=${P2_ROUNDS})" "35~57 h / 38~62 元" do_p2_ablations
+    run_stage_with_checkpoint "p2_ablations" "4. P2 基准与消融跑批 (stages=${P2_STAGES}, seeds=${P2_SEEDS}, rounds=${P2_ROUNDS}, fair_round=${FAIR_ROUND:-auto}, blind_judge=${WITH_BLIND_JUDGE})" "35~57 h / 38~62 元" do_p2_ablations
     run_stage_with_checkpoint "report" "5. 导出简历图表与 Case Studies + 终验" "<2 分钟 / ~0.04 元" do_report
     ;;
   *)
