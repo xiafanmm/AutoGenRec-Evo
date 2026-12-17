@@ -13,7 +13,15 @@ import torch
 from torch.utils.data import DataLoader, TensorDataset
 
 from models.rqvae.model import RQVAE
-from models.utils import load_config, resolve_device, save_json, set_seed
+from models.utils import (
+    build_adamw,
+    build_dataloader_kwargs,
+    configure_cuda_perf,
+    load_config,
+    resolve_device,
+    save_json,
+    set_seed,
+)
 
 # Reserved special token IDs for GenRec vocabulary
 PAD_TOKEN_ID = 0
@@ -123,6 +131,7 @@ def train_rqvae_pipeline(cfg: Dict[str, Any]) -> Dict[str, Any]:
     seed = int(cfg.get("seed", 42))
     set_seed(seed)
     device = resolve_device(cfg.get("device", "auto"))
+    configure_cuda_perf(device)
 
     data_dir = Path(cfg["paths"]["data_dir"])
     rq_dir = Path(cfg["paths"]["rqvae_dir"])
@@ -147,30 +156,40 @@ def train_rqvae_pipeline(cfg: Dict[str, Any]) -> Dict[str, Any]:
     if bool(rcfg.get("kmeans_init", True)):
         model.kmeans_init(x_all, seed=seed)
 
+    use_cuda = device.type == "cuda"
     ds = TensorDataset(torch.from_numpy(item_features))
-    loader = DataLoader(ds, batch_size=int(rcfg.get("batch_size", 64)), shuffle=True)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=float(rcfg.get("lr", 1e-3)), weight_decay=1e-4)
+    dl_kwargs = build_dataloader_kwargs(device, num_workers=0)
+    loader = DataLoader(ds, batch_size=int(rcfg.get("batch_size", 64)), shuffle=True, **dl_kwargs)
+    optimizer = build_adamw(
+        model.parameters(),
+        lr=float(rcfg.get("lr", 1e-3)),
+        weight_decay=1e-4,
+        device=device,
+    )
 
     epochs = int(rcfg.get("epochs", 25))
     last_loss = 0.0
     last_recon = 0.0
     for epoch in range(1, epochs + 1):
         model.train()
-        tot_l, tot_r, n_b = 0.0, 0.0, 0
+        tot_l = torch.zeros((), dtype=torch.float32, device=device)
+        tot_r = torch.zeros((), dtype=torch.float32, device=device)
+        n_b = 0
         for (bx,) in loader:
-            bx = bx.to(device)
+            bx = bx.to(device, non_blocking=use_cuda)
             out = model(bx)
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
             out["loss"].backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             optimizer.step()
-            tot_l += float(out["loss"].item())
-            tot_r += float(out["recon_loss"].item())
+            tot_l += out["loss"].detach().float()
+            tot_r += out["recon_loss"].detach().float()
             n_b += 1
         if epoch < epochs and epoch % 5 == 0:
             model.reset_dead_codes(x_all)
-        last_loss = tot_l / max(1, n_b)
-        last_recon = tot_r / max(1, n_b)
+        denom = max(1, n_b)
+        last_loss = float((tot_l / denom).item())
+        last_recon = float((tot_r / denom).item())
 
     codes = model.encode_codes(x_all)
     sid_payload, stats = assign_semantic_ids(codes, video_types, codebook_size)

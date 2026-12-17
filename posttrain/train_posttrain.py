@@ -17,7 +17,7 @@ from models.genrec.model import GenRecDecoder
 from models.genrec.train_sft import _build_user_token_histories, train_and_evaluate_sft
 from models.genrec.trie import SemanticIDTrie, trie_constrained_mix_decode_batch
 from models.rqvae.train_rqvae import BOS_TOKEN_ID, PAD_TOKEN_ID
-from models.utils import load_config, load_json, resolve_device, save_json, set_seed
+from models.utils import configure_cuda_perf, load_config, load_json, resolve_device, save_json, set_seed
 from posttrain.dpo import DPOTrainer
 from posttrain.grpo import GRPOTrainer
 from posttrain.interfaces import PostTrainConfig
@@ -33,6 +33,7 @@ def run_posttrain(
     seed = int(cfg.get("seed", 42))
     set_seed(seed)
     device = resolve_device(cfg.get("device", "auto"))
+    configure_cuda_perf(device)
 
     pcfg = cfg.get("posttrain", {})
     algo = (method or pcfg.get("method", "grpo")).lower()

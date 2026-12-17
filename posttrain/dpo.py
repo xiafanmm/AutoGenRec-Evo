@@ -9,13 +9,12 @@ import torch
 import torch.nn.functional as F
 
 from models.genrec.trie import SemanticIDTrie
-from models.utils import amp_autocast_context
+from models.utils import amp_autocast_context, build_adamw, configure_cuda_perf
 from posttrain.interfaces import PostTrainConfig, PostTrainerInterface
 from posttrain.reward import (
     SimulatorRewardScorer,
-    compute_slate_logprob,
-    compute_slate_logprobs_batch,
-    sample_candidate_slates,
+    compute_multi_user_slate_logprobs,
+    sample_candidate_slates_batch,
     slate_to_token_ids,
 )
 
@@ -66,31 +65,49 @@ class DPOTrainer(PostTrainerInterface):
         self, user_ids: List[int], num_candidates: int, temperature: float
     ) -> List[Tuple[int, List[int], List[int], float]]:
         gcfg = self.cfg["genrec"]
+        pcfg = self.cfg.get("posttrain", {})
         top_k = int(gcfg.get("top_k", 10))
         target_ads = int(gcfg.get("target_ad_slots", 2))
         ad_min = int(gcfg.get("ad_slot_min", 1))
         ad_max = int(gcfg.get("ad_slot_max", 2))
         ad_slot_strategy = str(gcfg.get("ad_slot_strategy", "fixed_interleave"))
+        rollout_bs = int(pcfg.get("rollout_batch_size", gcfg.get("eval_batch_size", 64)))
 
-        pairs: List[Tuple[int, List[int], List[int], float]] = []
+        user_contexts = {uid: self.user_histories[uid] for uid in user_ids}
+        slates_by_user = sample_candidate_slates_batch(
+            model=self.policy,
+            user_contexts=user_contexts,
+            trie=self.trie,
+            num_candidates=num_candidates,
+            top_k=top_k,
+            temperature=temperature,
+            target_ad_slots=target_ads,
+            ad_slot_min=ad_min,
+            ad_slot_max=ad_max,
+            device=self.device,
+            ad_slot_strategy=ad_slot_strategy,
+            prefill_batch_size=rollout_bs,
+        )
+
+        flat_uids: List[int] = []
+        flat_slates: List[List[int]] = []
+        user_slices: List[Tuple[int, int, int, List[List[int]]]] = []
         for uid in user_ids:
-            ctx = self.user_histories[uid]
-            slates = sample_candidate_slates(
-                model=self.policy,
-                context_tokens=ctx,
-                trie=self.trie,
-                num_candidates=num_candidates,
-                top_k=top_k,
-                temperature=temperature,
-                target_ad_slots=target_ads,
-                ad_slot_min=ad_min,
-                ad_slot_max=ad_max,
-                device=self.device,
-                ad_slot_strategy=ad_slot_strategy,
-            )
+            slates = slates_by_user.get(uid, [])
             if len(slates) < 2:
                 continue
-            rewards = self.reward_scorer.score_slates([uid] * len(slates), slates)
+            start = len(flat_slates)
+            flat_uids.extend([uid] * len(slates))
+            flat_slates.extend(slates)
+            user_slices.append((uid, start, len(flat_slates), slates))
+
+        if not flat_slates:
+            return []
+
+        all_rewards = self.reward_scorer.score_slates(flat_uids, flat_slates)
+        pairs: List[Tuple[int, List[int], List[int], float]] = []
+        for uid, start, end, slates in user_slices:
+            rewards = all_rewards[start:end]
             best_i = int(max(range(len(slates)), key=lambda i: rewards[i]))
             worst_i = int(min(range(len(slates)), key=lambda i: rewards[i]))
             margin = float(rewards[best_i] - rewards[worst_i])
@@ -106,30 +123,35 @@ class DPOTrainer(PostTrainerInterface):
         return pairs
 
     def train(self, config: PostTrainConfig, **kwargs: Any) -> Dict[str, Any]:
+        configure_cuda_perf(self.device)
         pcfg = self.cfg.get("posttrain", {})
         max_users = int(pcfg.get("max_train_users", 24))
         num_cands = int(pcfg.get("dpo_candidates_per_user", 4))
         temp = float(pcfg.get("sampling_temperature", 1.15))
         beta = float(config.kl_beta)
+        logprob_bs = int(pcfg.get("logprob_batch_size", 128))
 
         train_users = sorted(self.user_histories.keys())[:max_users]
         pairs = self._build_preference_pairs(train_users, num_cands, temp)
         if not pairs:
             return {"method": "dpo", "pair_count": 0, "dpo_loss": 0.0, "dpo_acc": 0.0}
 
-        # Precompute frozen reference log-probs once
-        ref_cache: List[Tuple[torch.Tensor, torch.Tensor]] = []
+        # Precompute frozen reference log-probs in batched forward passes
+        all_ctxs = [self.user_histories[uid] for uid, _, _, _ in pairs]
+        all_pair_toks = [[c_toks, r_toks] for _, c_toks, r_toks, _ in pairs]
         with torch.no_grad(), amp_autocast_context(self.device):
-            for uid, chosen_toks, rej_toks, _ in pairs:
-                ctx = self.user_histories[uid]
-                rc = compute_slate_logprob(self.ref_policy, ctx, chosen_toks, self.device)
-                rr = compute_slate_logprob(self.ref_policy, ctx, rej_toks, self.device)
-                ref_cache.append((rc, rr))
+            ref_lps_list = compute_multi_user_slate_logprobs(
+                self.ref_policy, all_ctxs, all_pair_toks, self.device, max_batch_size=logprob_bs
+            )
+        ref_cache: List[Tuple[torch.Tensor, torch.Tensor]] = [
+            (lp[0], lp[1]) for lp in ref_lps_list
+        ]
 
-        optimizer = torch.optim.AdamW(
+        optimizer = build_adamw(
             self.policy.parameters(),
             lr=float(config.lr),
             weight_decay=float(pcfg.get("weight_decay", 0.01)),
+            device=self.device,
         )
         batch_size = max(1, int(pcfg.get("batch_size", 8)))
         grad_accum_steps = max(1, int(pcfg.get("grad_accum_steps", 1)))
@@ -139,29 +161,28 @@ class DPOTrainer(PostTrainerInterface):
         for _epoch in range(max(1, int(config.epochs))):
             self.policy.train()
             tot_loss, tot_acc, steps = 0.0, 0.0, 0
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
             num_chunks = (len(pairs) + batch_size - 1) // batch_size
             for c_idx, start in enumerate(range(0, len(pairs), batch_size), start=1):
                 chunk = pairs[start : start + batch_size]
                 ref_chunk = ref_cache[start : start + batch_size]
+                chunk_ctxs = [self.user_histories[uid] for uid, _, _, _ in chunk]
+                chunk_toks = [[c_toks, r_toks] for _, c_toks, r_toks, _ in chunk]
 
                 with amp_autocast_context(self.device):
-                    p_chosen, p_rej, r_chosen, r_rej = [], [], [], []
-                    for (uid, c_toks, r_toks, _), (rc, rr) in zip(chunk, ref_chunk):
-                        ctx = self.user_histories[uid]
-                        pair_lps = compute_slate_logprobs_batch(
-                            self.policy, ctx, [c_toks, r_toks], self.device
-                        )
-                        p_chosen.append(pair_lps[0])
-                        p_rej.append(pair_lps[1])
-                        r_chosen.append(rc)
-                        r_rej.append(rr)
+                    policy_lps_list = compute_multi_user_slate_logprobs(
+                        self.policy, chunk_ctxs, chunk_toks, self.device, max_batch_size=logprob_bs
+                    )
+                    p_chosen = torch.stack([lp[0] for lp in policy_lps_list])
+                    p_rej = torch.stack([lp[1] for lp in policy_lps_list])
+                    r_chosen = torch.stack([rc for rc, _ in ref_chunk])
+                    r_rej = torch.stack([rr for _, rr in ref_chunk])
 
                     loss, diag = compute_dpo_loss(
-                        torch.stack(p_chosen),
-                        torch.stack(p_rej),
-                        torch.stack(r_chosen),
-                        torch.stack(r_rej),
+                        p_chosen,
+                        p_rej,
+                        r_chosen,
+                        r_rej,
                         beta=beta,
                     )
                     scaled_loss = loss / grad_accum_steps
@@ -169,7 +190,7 @@ class DPOTrainer(PostTrainerInterface):
                 if c_idx % grad_accum_steps == 0 or c_idx == num_chunks:
                     torch.nn.utils.clip_grad_norm_(self.policy.parameters(), 1.0)
                     optimizer.step()
-                    optimizer.zero_grad()
+                    optimizer.zero_grad(set_to_none=True)
 
                 tot_loss += float(loss.item())
                 tot_acc += diag["dpo_acc"]

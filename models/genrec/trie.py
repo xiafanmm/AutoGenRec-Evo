@@ -12,6 +12,7 @@ import torch.nn.functional as F
 
 from models.genrec.model import KVCache
 from models.rqvae.train_rqvae import AD_TOKEN_ID, ORG_TOKEN_ID
+from models.utils import amp_autocast_context
 
 
 @dataclass
@@ -26,6 +27,7 @@ class SemanticIDTrie:
     def __init__(self) -> None:
         self.root = _TrieNode()
         self.item_count = 0
+        self._table_cache: Dict[Tuple[str, int, int], Tuple[torch.Tensor, torch.Tensor, List[Optional[int]]]] = {}
 
     def insert(self, token_ids: Sequence[int], item_id: int) -> None:
         node = self.root
@@ -36,6 +38,47 @@ class SemanticIDTrie:
             node = node.children[t]
         node.item_id = int(item_id)
         self.item_count += 1
+        if self._table_cache:
+            self._table_cache.clear()
+
+    def get_transition_tables(
+        self, vocab_size: int, device: torch.device
+    ) -> Tuple[torch.Tensor, torch.Tensor, List[Optional[int]]]:
+        """Compile/return cached (valid_mask, next_node, leaf_item) tables on `device` for vectorized GPU decoding."""
+        cache_key = (str(device), int(vocab_size), self.item_count)
+        cached = self._table_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        nodes: List[_TrieNode] = []
+        node_ids: Dict[int, int] = {}
+
+        def _register(n: _TrieNode) -> int:
+            nid = node_ids.get(id(n))
+            if nid is None:
+                nid = len(nodes)
+                node_ids[id(n)] = nid
+                nodes.append(n)
+                for child in n.children.values():
+                    _register(child)
+            return nid
+
+        _register(self.root)
+        num_nodes = len(nodes)
+        valid_mask = torch.zeros((num_nodes, vocab_size), dtype=torch.bool)
+        next_node = torch.zeros((num_nodes, vocab_size), dtype=torch.int32)
+        leaf_item: List[Optional[int]] = [None] * num_nodes
+
+        for nid, n in enumerate(nodes):
+            leaf_item[nid] = n.item_id
+            for tok, child in n.children.items():
+                if 0 <= tok < vocab_size:
+                    valid_mask[nid, tok] = True
+                    next_node[nid, tok] = node_ids[id(child)]
+
+        tables = (valid_mask.to(device), next_node.to(device), leaf_item)
+        self._table_cache[cache_key] = tables
+        return tables
 
     def valid_next_tokens(self, prefix: Sequence[int]) -> List[int]:
         node = self.root
@@ -71,6 +114,83 @@ def _gather_kv_cache(kvs: KVCache, beam_indices: torch.Tensor) -> KVCache:
 
 
 @torch.no_grad()
+def _decode_branch_batched_users(
+    model: torch.nn.Module,
+    batch_kvs: KVCache,
+    trie: SemanticIDTrie,
+    first_token: int,
+    tokens_per_item: int,
+    beam_size: int,
+    temperature: float,
+    device: torch.device,
+) -> List[List[Tuple[int, float]]]:
+    """Vectorized multi-user KV-cached Trie beam search with GPU-side masking and zero inner syncs."""
+    bsz = batch_kvs[0][0].shape[0]
+    if first_token not in trie.root.children:
+        return [[] for _ in range(bsz)]
+
+    inv_temp = 1.0 / max(temperature, 1e-5)
+    cur_kvs = batch_kvs
+    cur_k = 1
+    cur_toks = torch.full((bsz, 1), first_token, dtype=torch.long, device=device)
+    cur_scores = torch.zeros((bsz, 1), dtype=torch.float32, device=device)
+    cur_nodes: Optional[torch.Tensor] = None
+    valid_mask: Optional[torch.Tensor] = None
+    next_node: Optional[torch.Tensor] = None
+    leaf_item: List[Optional[int]] = []
+
+    with amp_autocast_context(device):
+        for step in range(1, tokens_per_item):
+            logits, cur_kvs = model.forward_with_cache(cur_toks, past_kvs=cur_kvs)
+            next_logits = logits[:, -1, :].float() * inv_temp
+            vocab_size = next_logits.shape[-1]
+
+            if valid_mask is None or next_node is None or cur_nodes is None:
+                valid_mask, next_node, leaf_item = trie.get_transition_tables(vocab_size, device)
+                cur_nodes = next_node[0, first_token].long().view(1, 1).expand(bsz, 1)
+
+            log_probs = F.log_softmax(next_logits, dim=-1).view(bsz, cur_k, vocab_size)
+            step_mask = valid_mask[cur_nodes]  # (B, cur_k, V)
+            cand_scores = (cur_scores.unsqueeze(-1) + log_probs).masked_fill(~step_mask, float("-inf"))
+            flat_scores = cand_scores.view(bsz, cur_k * vocab_size)
+
+            next_k = min(beam_size, cur_k * vocab_size)
+            top_scores, top_idx = torch.topk(flat_scores, k=next_k, dim=-1)
+            parent_beam = top_idx // vocab_size
+            chosen_tok = top_idx % vocab_size
+
+            parent_node = cur_nodes.gather(1, parent_beam)
+            cur_nodes = next_node[parent_node, chosen_tok].long()
+            cur_scores = top_scores
+
+            if step < tokens_per_item - 1:
+                user_offsets = (torch.arange(bsz, device=device) * cur_k).unsqueeze(1)
+                global_parent = (user_offsets + parent_beam).reshape(-1)
+                cur_kvs = _gather_kv_cache(cur_kvs, global_parent)
+                cur_toks = chosen_tok.reshape(bsz * next_k, 1)
+            cur_k = next_k
+
+    if cur_nodes is None:
+        return [[] for _ in range(bsz)]
+
+    final_nodes = cur_nodes.cpu().tolist()
+    final_scores = cur_scores.cpu().tolist()
+    all_results: List[List[Tuple[int, float]]] = []
+    for u_nodes, u_scores in zip(final_nodes, final_scores):
+        res: List[Tuple[int, float]] = []
+        seen = set()
+        for nid, sc in zip(u_nodes, u_scores):
+            if not math.isfinite(sc):
+                continue
+            iid = leaf_item[nid]
+            if iid is not None and iid not in seen:
+                seen.add(iid)
+                res.append((iid, float(sc)))
+        all_results.append(res)
+    return all_results
+
+
+@torch.no_grad()
 def _decode_branch_cached(
     model: torch.nn.Module,
     ctx_kvs: KVCache,
@@ -82,47 +202,16 @@ def _decode_branch_cached(
     device: torch.device,
 ) -> List[Tuple[int, float]]:
     """KV-cached beam search constrained to Trie paths starting with `first_token`."""
-    if first_token not in trie.valid_next_tokens([]):
-        return []
-
-    beams: List[Tuple[List[int], float]] = [([first_token], 0.0)]
-    cur_kvs = ctx_kvs
-    cur_toks = torch.tensor([[first_token]], dtype=torch.long, device=device)
-
-    for _step in range(1, tokens_per_item):
-        logits, cur_kvs = model.forward_with_cache(cur_toks, past_kvs=cur_kvs)
-        next_logits = logits[:, -1, :] / max(temperature, 1e-5)
-        log_probs = F.log_softmax(next_logits, dim=-1).cpu()
-
-        # Candidate tuple: (parent_beam_idx, new_prefix, new_score)
-        candidates: List[Tuple[int, List[int], float]] = []
-        for b_idx, (prefix, score) in enumerate(beams):
-            valid_toks = trie.valid_next_tokens(prefix)
-            if not valid_toks:
-                continue
-            for tok in valid_toks:
-                candidates.append(
-                    (b_idx, prefix + [tok], score + float(log_probs[b_idx, tok].item()))
-                )
-
-        if not candidates:
-            break
-        candidates.sort(key=lambda x: x[2], reverse=True)
-        selected = candidates[:beam_size]
-
-        parent_idx = torch.tensor([c[0] for c in selected], dtype=torch.long, device=device)
-        cur_kvs = _gather_kv_cache(cur_kvs, parent_idx)
-        cur_toks = torch.tensor([[c[1][-1]] for c in selected], dtype=torch.long, device=device)
-        beams = [(c[1], c[2]) for c in selected]
-
-    results: List[Tuple[int, float]] = []
-    seen = set()
-    for prefix, score in beams:
-        iid = trie.lookup_item(prefix)
-        if iid is not None and iid not in seen:
-            seen.add(iid)
-            results.append((iid, score))
-    return results
+    return _decode_branch_batched_users(
+        model=model,
+        batch_kvs=ctx_kvs,
+        trie=trie,
+        first_token=first_token,
+        tokens_per_item=tokens_per_item,
+        beam_size=beam_size,
+        temperature=temperature,
+        device=device,
+    )[0]
 
 
 VALID_AD_SLOT_STRATEGIES = ("fixed_interleave", "late_nonconsec", "fatigue_aware")
@@ -284,7 +373,8 @@ def trie_constrained_mix_decode(
     max_ctx = max(1, model.max_seq_len - tokens_per_item)
     base_ctx = context_tokens[-max_ctx:]
     ctx_inp = torch.tensor([base_ctx], dtype=torch.long, device=dev)
-    _, ctx_kvs = model.forward_with_cache(ctx_inp, past_kvs=None)
+    with amp_autocast_context(dev):
+        _, ctx_kvs = model.forward_with_cache(ctx_inp, past_kvs=None)
 
     org_cands = _decode_branch_cached(
         model=model,
@@ -333,13 +423,17 @@ def trie_constrained_mix_decode_batch(
     device: torch.device | None = None,
     prefill_batch_size: int = 64,
     ad_slot_strategy: str = "fixed_interleave",
+    max_decode_beams: int = 1024,
 ) -> Dict[int, List[int]]:
-    """Batch-prefill users grouped by exact context length, then run KV-cached Trie beam search."""
+    """Batch-prefill and vectorized multi-user KV-cached Trie beam search grouped by context length."""
     model.eval()
     dev = device or next(model.parameters()).device
     max_ctx = max(1, model.max_seq_len - tokens_per_item)
+    org_beam = max(beam_size, top_k)
+    ad_beam = max(beam_size, target_ad_slots + 2)
+    decode_chunk_size = max(1, min(prefill_batch_size, max_decode_beams // max(1, max(org_beam, ad_beam))))
 
-    # Group users by clipped context length for padding-free exact batched prefill
+    # Group users by clipped context length for padding-free exact batched prefill + decode
     by_len: Dict[int, List[Tuple[int, List[int]]]] = {}
     for uid, ctx in user_contexts.items():
         clipped = ctx[-max_ctx:]
@@ -350,38 +444,45 @@ def trie_constrained_mix_decode_batch(
         for start in range(0, len(entries), prefill_batch_size):
             chunk = entries[start : start + prefill_batch_size]
             batch_inp = torch.tensor([c for _, c in chunk], dtype=torch.long, device=dev)
-            _, batch_kvs = model.forward_with_cache(batch_inp, past_kvs=None)
+            with amp_autocast_context(dev):
+                _, batch_kvs = model.forward_with_cache(batch_inp, past_kvs=None)
 
-            for local_i, (uid, _ctx) in enumerate(chunk):
-                idx_t = torch.tensor([local_i], dtype=torch.long, device=dev)
-                u_kvs = _gather_kv_cache(batch_kvs, idx_t)
-                org_cands = _decode_branch_cached(
+            for d_start in range(0, len(chunk), decode_chunk_size):
+                d_end = min(d_start + decode_chunk_size, len(chunk))
+                sub_chunk = chunk[d_start:d_end]
+                if d_start == 0 and d_end == len(chunk):
+                    sub_kvs = batch_kvs
+                else:
+                    sub_kvs = [(k[d_start:d_end], v[d_start:d_end]) for k, v in batch_kvs]
+
+                org_cands_batch = _decode_branch_batched_users(
                     model=model,
-                    ctx_kvs=u_kvs,
+                    batch_kvs=sub_kvs,
                     trie=trie,
                     first_token=ORG_TOKEN_ID,
                     tokens_per_item=tokens_per_item,
-                    beam_size=max(beam_size, top_k),
+                    beam_size=org_beam,
                     temperature=temperature,
                     device=dev,
                 )
-                ad_cands = _decode_branch_cached(
+                ad_cands_batch = _decode_branch_batched_users(
                     model=model,
-                    ctx_kvs=u_kvs,
+                    batch_kvs=sub_kvs,
                     trie=trie,
                     first_token=AD_TOKEN_ID,
                     tokens_per_item=tokens_per_item,
-                    beam_size=max(beam_size, target_ad_slots + 2),
+                    beam_size=ad_beam,
                     temperature=temperature,
                     device=dev,
                 )
-                results[uid] = _interleave_mix_slate(
-                    org_cands=org_cands,
-                    ad_cands=ad_cands,
-                    top_k=top_k,
-                    target_ad_slots=target_ad_slots,
-                    ad_slot_min=ad_slot_min,
-                    ad_slot_max=ad_slot_max,
-                    ad_slot_strategy=ad_slot_strategy,
-                )
+                for (uid, _ctx), org_cands, ad_cands in zip(sub_chunk, org_cands_batch, ad_cands_batch):
+                    results[uid] = _interleave_mix_slate(
+                        org_cands=org_cands,
+                        ad_cands=ad_cands,
+                        top_k=top_k,
+                        target_ad_slots=target_ad_slots,
+                        ad_slot_min=ad_slot_min,
+                        ad_slot_max=ad_slot_max,
+                        ad_slot_strategy=ad_slot_strategy,
+                    )
     return results
