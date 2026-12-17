@@ -1,7 +1,7 @@
-# AutoGenRec-Evo 演进账本（v0.1-p0 → v0.5-ready）
+# AutoGenRec-Evo 演进账本（v0.1-p0 → v0.6.3-kuairand-verified）
 
-> 维护分支：`xiafanmm/迭代记录` ｜ 锚定基线：`v0.5-ready`（Mac 侧开发与双路验收 PASS） ｜ 评测完整性：`eval_locked/` 相对 `v0.1-p0` **零改动**。
-> 所有量化指标均严格摘自仓库实测报告（`reports/p{0,1,2}_eval_report.md`、`reports/v05_eval_report.md`、`reports/win_5060ti_{kuairand,real_llm}_results.md`、`deploy/vram_budget_audit.md`）。
+> 维护分支：`xiafanmm/迭代记录` ｜ 锚定基线：`v0.6.3-kuairand-verified`（Colab L4 真实 KuaiRand-Pure 3-Seed + Blind Judge B 全闭环 PASS） ｜ 评测完整性：`eval_locked/` 相对 `v0.1-p0` **零改动**。
+> 所有量化指标均严格摘自仓库实测报告（`reports/p{0,1,2}_eval_report.md`、`reports/v05_eval_report.md`、`reports/v06_full_eval_report.md`、`reports/infra_optimization_plan.md`、`reports/v06_overnight_summary.md`、`reports/win_5060ti_{kuairand,real_llm}_results.md`、`deploy/vram_budget_audit.md`）及 L4 实测原始 JSON。
 
 ---
 
@@ -14,7 +14,10 @@
 | **`v0.3-p3-ready`** | `c41cb40` | P2 强基线 B0 PLE + 4 消融（A0~A3）+ 300-DPI 图表/Case 导出；P3 上卡前加固（变长曲线、TTT 达标率、断点续跑、`validate_kuairand.py`） | `31/31` | 单卡 4090 峰值 `≤7.0 GB`；3-seed 全量预计 `84.0–121.5 元` |
 | **`v0.3.1-8g-ready`** | `63b3443` | 新增 RTX 5060 Ti 8GB（Blackwell `sm_120`, `cu128`）专用配置 `configs/p{0,1,2}_kuairand_8g.yaml`、预检脚本与一键启动器 | `31/31` | 8G 核算峰值 `≤4.5 GB`；自有本机 `0` 算力费 |
 | **`v0.4-kuairand-real-llm`** | `fdc3626` | 真实 KuaiRand-Pure（194.1 MB CSV）在 5060 Ti 8GB 跑通 P0→P1→P2（mock 4h23m + 真实 `gemini-3.5-flash-lite` 39 轮 7h37m）；加固 `llm_client.py` | `31/31` | 实测峰值 `7,752 MiB`（P2 全量）/ `4,413 MiB`（39 轮真实 LLM），0 OOM，`0` 算力费 |
-| **`v0.5-ready`** | `9c8d087` / `38319b9` / `a0aeca4` | Code-Level Patch（`code_edits` AST 安全沙箱落盘与无残留回滚）+ 异构独立盲评裁判 B（`DCNv2-CrossNet+ResGLU`）+ 同预算多 Seed 对齐消融；Mac 侧开发与独立测评/线上显存双路验收 **PASS** | `35/35` | 显存审计 PASS：5060 Ti `≤5.5 GB` / 4090 `≤7.0 GB`（真实 KuaiRand-Pure 待连上 Windows 5060 Ti 实跑） |
+| **`v0.5-ready`** | `9c8d087` / `38319b9` / `a0aeca4` | Code-Level Patch（`code_edits` AST 安全沙箱落盘与无残留回滚）+ 异构独立盲评裁判 B（`DCNv2-CrossNet+ResGLU`）+ 同预算多 Seed 对齐消融；Mac 侧开发与独立测评/线上显存双路验收 **PASS** | `35/35` | 显存审计 PASS：5060 Ti `≤5.5 GB` / 4090 `≤7.0 GB` |
+| **`v0.5.2-colab-t4-fix`** | `8bb04a6` / `54c8649` | 排除 T4 (`sm_75`) 软件仿真 `bf16` 并加固 Colab Cell 2/3 `pytest`；首次在 Colab NVIDIA L4 (`22.03 GiB`) 跑通真实 KuaiRand-Pure v0.5 P0→P2 与 Blind Judge B（$\rho=0.9000$） | `35/35` | L4 实测峰值 `7,414 MiB (7.24 GB)`，总耗时 `10,274.5s`（`7.79 CU`）；暴露 GPU 利用率 `13%~35%` 瓶颈 |
+| **`v0.6.2-infra-fast`** | `86aea06` / `2484169` / `13d16de` / `b6fe896` | 落地 v0.6 Step 0 Oracle + Iter-1 (`item_level` GRPO + `fatigue_aware` 槽位) + Iter-2 (`Primal-Dual` + W1~W3 闭环) + `tests/__init__.py` 防遮蔽 + 全链路 GPU 向量化 Trie/Rollout/Reward/LogProb + TF32/fused AdamW | `52/52` | L4 GPU 利用率飙升至 **`65.2%~86.9%`（峰值 `100%`）**；P0 压至 `953.7s`（Simulator `1.78×` 提速） |
+| **`v0.6.3-kuairand-verified`** | 见本分支提交 | 完成 L4 真实 KuaiRand-Pure Step 0 Oracle（`Oracle-1=32.2218`, `Oracle-2=36.6598`）+ Iter-1/2 A/B + Iter-3 3-Seed（`arm1` **`31.0166 ± 0.5236`**, `3/3` 全胜, Guardrails `3/3`）+ Blind Judge B（**$\rho=1.0000$**）+ 回填 `p1_kuairand_4090.yaml` L4 防 OOM 安全参数并科学止损 | `52/52` | L4 `item_level` 峰值稳控 **`15.48~15.66 GB`**（0 OOM）；全程实耗 **`13.65 CU / 100.00 CU`**（节余 `86.35 CU`） |
 
 ---
 
@@ -56,6 +59,21 @@
 | **A2 (`no_skill`)** | **Real Gemini (8r)** | `27.6799` | `246.73` | `3.837` | `0.001566` | `0.500 / 0.000 / 0.250` | `0` | `1.4658` | 反思带来 `+0.4386` vs A1，但后期停滞 |
 | **A3 (`full AutoGenRec-Evo`)** | **Real Gemini (15r)** | **`28.3981`** | **`253.87`** | **`3.842`** | `0.001566` | `0.429 / 0.125 / 0.267` | **`1`** | `3.0380` | **唯一 Late KR>0**；前 8 轮已达 `27.8376` 领先 A0~A2；R6 蒸馏 `skill_4d317c01`（复用 3 次，`avg_gain=+0.2705`），R12 跃升 `+0.5605` |
 
+### 2.3 真实 KuaiRand-Pure L4 实测口径（Colab NVIDIA L4 `sm_89`, `22.03 GiB`, `bf16`, `num_eval_users=2,000`）
+- **v0.5.2 L4 基准（`54c8649`, `seed=42`, 4r mock-llm, 总耗时 `10,274.5s`, 峰值 `7.24 GB`）**：
+  - `B1 SFT (8.8135)` → `B2-DPO (15.4320)` → `B0 PLE (21.5528)` → `B2-GRPO (26.7146)` → `A3 v0.5 (27.0591)`；Blind Judge B **Spearman $\rho = 0.9000$**（`b1=9.2477`, `b2_dpo=14.7894`, `b0=21.1323`, `b2_grpo=24.5027`, `a3=24.4580`）；`code_edits` 真实触发 2 次（R1 `KEEP`, R4 `DISCARD`）。
+- **v0.6.2 Step 0 Oracle 天花板（`b6fe896`, `eval_users=500`, `50.84s`）**：
+  - `P0 SFT = 8.7279` → **`Oracle-1 ({3,6}) = 32.2218`**（`WatchTime=291.69, eCPM=3.9001, Hate=0.001675`）→ **`Oracle-2 ([7,9]) = 36.6598`**（`WatchTime=338.22, eCPM=3.6150, Hate=0.001347`，槽位空间 `+4.4379`）；`Oracle-3 (Beam Rerank) = 20.6627`。
+
+| v0.6.2 / v0.6.3 实验组（`b6fe896`, L4 `bf16`） | Seed 42 Utility | 3-Seed Mean ± Std (`ddof=1`) | WatchTime (3-Seed / s42) | eCPM | Hate Rate | Guardrails | Blind Judge B Utility | GPU Util / Peak VRAM |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`p0_sft`** (n=1) | `8.7279` | `8.7279` | `80.59` | `0.919` | `0.001676` | `1/1` | `9.4794 ± 0.0000` | P0 全套 `953.7s` |
+| **`arm0_v05_baseline`** (`slate_level` + `fixed_interleave`, n=3) | `29.2987` | `29.3136 ± 0.1456` | `262.60 ± 1.45` | `3.903 ± 0.001` | `0.001718 ± 0.000021` | **`0/3`** | `26.3724 ± 0.2401` | `65.2%~67.5%` / `4.60 GB` |
+| **`arm1_v06_iter1`** (`item_level` + `fatigue_aware`, n=3) | **`31.6189`** | **`31.0166 ± 0.5236`** | **`282.60 ± 5.42`** | `3.509 ± 0.108` | `0.001270 ± 0.000042` | **`3/3`** | **`29.5876 ± 0.4337`** | `84.2%~86.9%` / `15.48~15.66 GB` |
+| **`arm2_v06_iter2`** (`+ primal_dual`, n=1) | `31.5576` | `31.5576` | `287.61` | `3.559` | **`0.001248`** | `1/1` | **`29.8079 ± 0.0000`** | `86.0%` / `15.49 GB` |
+
+- **3-Seed 配对统计（`arm1 - arm0`, `seeds=[42, 1024, 2025]`）**：`Utility Δ = +1.7030 ± 0.5675`（`+2.3202 / +1.5851 / +1.2037`, **`3/3` 全胜**），`WatchTime Δ = +20.00 ± 6.05s`，`HateRate Δ = -0.000448 ± 0.000039`（`-26.1%`）；Blind Judge B（`DCNv2-CrossNet+ResGLU`, `isolated_from_rl=true`）跨 4 系统 **Spearman $\rho = 1.0000$**。
+
 ---
 
 ## 三、关键踩坑与质量门禁闭环记录（工程亮点）
@@ -69,15 +87,20 @@
 | **P1** | **O1~O3 单卡 24G OOM 与超时**：`num_workers=4` 抢卡 OOM；FP32 SFT `bs=256` 达 `17.5–21.5 GB`；GRPO `B=1` 串行超 `720s` | O1 改 `num_workers=1`、`timeout=1200`；O2 启用 CUDA `bf16` + `grad_accum=2`；O3 实现批量 Trie KV-cache rollout 与 batched logprob | SFT 峰值降至 `5.5–7.0 GB`，GRPO 单轮压至 3–6 min，smoke 提速 ~3× |
 | **P2/P3** | **变长曲线崩溃、TTT 虚低、续跑覆写与数据缺预检**：预算熔断致曲线不等长抛 `ValueError`，未达标 seed 被忽略 | `3d3c233` 实现末值 forward-fill 曲线对齐、补 `target_reach_rate`、`--stages` 元数据保护，新增 `data/validate_kuairand.py` 接入 `check_gpu_env.py` | 31/31 pytest PASS；KuaiRand-Pure 秒级预检 4/4 PASS |
 | **v0.3.1 / v0.4** | **Blackwell 8G `sm_120` 适配 & 真实 LLM 稳定性**：5060 Ti 需 `cu128` 且防 8G OOM；API 存在 Markdown 围栏/429/`reasoning_effort` 400 | 推出 `configs/p{0,1,2}_kuairand_8g.yaml`（`bs=64×4`/`16×4`）+ `sm_120` matmul 自检；`llm_client.py` 增加剥离围栏、429/5xx 退避重试、400 降级重发与白名单提示 | 真实 KuaiRand 39 轮峰值 `4,413 MiB`（全量 `7,752 MiB`），0 OOM，39/39 Replay 零偏差 |
+| **v0.5.2** | **T4 `bf16` 软件仿真极慢 + Colab Cell 3 `pytest` 挂起**：T4 (`sm_75`) 无原生 `bf16` 导致训练极慢，Notebook Cell 3 易挂起 | `8bb04a6` / `54c8649` 显式按算力区分 `sm_80+` 原生 `bf16` 与 T4 回退 `fp16 + GradScaler`，加固 Cell 2/3 `pytest` 执行 | L4 实测 `get_cuda_amp_dtype(0) -> torch.bfloat16`，全流程跑通 0 异常 |
+| **v0.6.1** | **Colab `dist-packages/tests` 命名空间遮蔽**：系统预装 `tests` 包遮蔽仓库 `tests/` 目录致 `pytest` 收集异常 | `2484169` 新增 `tests/__init__.py` 显式声明仓库测试包命名空间 | Colab L4 上 `/usr/bin/python3 -m pytest -q` 实测 `52 passed in 27.46s` |
+| **v0.6.2 (Infra)** | **L4 GPU 利用率仅 `13%~35%`（显存 7.24/22.03 GB）**：逐用户 Trie 解码触发 16,000 次 CUDA 同步；`B=1..10` 串行打分与更新 | `13d16de` / `b6fe896` 落地 GPU 向量化 Trie 解码、批量 rollout/reward、padding-free 多用户 logprob、TF32 + fused AdamW | L4 GPU 利用率跃升至 **`65.2%~86.9%`（峰值 `100%`）**，Simulator 提速 `1.78×`，`arm0` 单次全训+评测仅 `322.8s` |
+| **v0.6.2 (审计)** | **Oracle 极严约束 `lam=0` 静默回退 & W1~W3 缺陷**：二分上界不足致回退 `lam=0`；2D 冒烟缺失；W1 AST 黑名单可绕过；W2 `ddof=0`；W3 盲评口径错位 | `3108e0a` / `6f02d46` 指数倍增二分 + `_assign_min_hate()` 兜底 + W1 严格导入白名单 + W2 `ddof=1`/`None` 掩码 + W3 双口径盲评 | `reports/v06_full_eval_report.md` 终审 **0 Blocker / 0 新增 Warning**，W1 8/8 红队载荷 100% 拦截 |
+| **v0.6.3 (L4 OOM)** | **L4 (22.03 GiB) `item_level` GRPO 差 26 MiB OOM**：`grpo_user_batch_size=16, logprob_batch_size=256` 占满 `22.02/22.03 GiB` OOM；首次续跑因残余显存再报 `20 MiB` OOM | 清理内核并切换等价 16-user 有效批次 `grpo_user_batch_size=8, grad_accum_steps=2, logprob_batch_size=128` 断点续跑，并永久回填 `configs/p1_kuairand_4090.yaml` | 4 次 `item_level` L4 训练峰值稳在 **`15.48~15.66 GB`**（0 OOM），`52/52 pytest` 全绿 |
 
 ---
 
-## 四、`v0.5` 迭代追踪记录（`v0.5-ready` Mac 侧开发与双路验收 PASS）
+## 四、`v0.5` 与 `v0.6` 迭代追踪记录（`v0.6.3-kuairand-verified` 全闭环 PASS）
 
-> **当前里程碑状态（`v0.5-ready`）**：算法实现（`9c8d087`）、独立算法测评与安全审计（`38319b9`、`reports/v05_eval_report.md`）、单卡 8G/24G 部署与显存审计（`a0aeca4`、`deploy/vram_budget_audit.md`）三路签核 **PASS**；`eval_locked/` 零改动，`35/35` pytest 全过，`13/13` 恶意 AST 注入拦截，Blind Judge B smoke Spearman $\rho = 0.7831$，显存核算 5060 Ti `≤5.5 GB` / 4090 `≤7.0 GB`。真实 KuaiRand-Pure 实测待连上 Windows 5060 Ti 实跑。
+> **当前里程碑状态（`v0.6.3-kuairand-verified`）**：已在 Colab NVIDIA L4 (`22.03 GiB`, `bf16`) 完成真实 KuaiRand-Pure 全链路验证（`v0.5.2` + `v0.6.2` Infra 加速 + Step 0 Oracle + Iter-1/2 A/B + Iter-3 3-Seed + Blind Judge B），`eval_locked/` 零改动，`52/52` pytest 全绿；单 Seed 最高 **`31.6189`**（达 `Oracle-1=32.2218` 的 **98.1%**），3-Seed 配对 **`+1.7030 ± 0.5675`（3/3 全胜，Guardrails 3/3）**，Blind Judge B **Spearman $\rho = 1.0000$**；全程实耗 **`13.65 CU / 100.00 CU`**，科学止损收口（详见 `reports/v06_overnight_summary.md`）。
 
-| 迭代项 | 目标与关键改动 | 对应 Commit / Tag | Mac 侧 Smoke 与安全/显存验证 | 真实 KuaiRand-Pure 实测（vs `v0.4` `Utility=28.3981`） | 门禁与复验状态 |
+| 迭代项 | 目标与关键改动 | 对应 Commit / Tag | 本地 Smoke 与安全/显存验证 | 真实 KuaiRand-Pure L4 实测结论 | 门禁与复验状态 |
 | :--- | :--- | :---: | :--- | :--- | :---: |
-| **`v0.5-1` Code-Level Patch** | 打通 `CodingAgent` 的 `code_edits` 真实落盘、`posttrain/evolvable_strategy.py` AST/白名单守门与沙箱无残留回滚，突破纯超参搜索上限 | `9c8d087` / `38319b9` / `v0.5-ready` | `35/35` pytest PASS；`13/13` 恶意 AST 注入与异常载荷 100% 拦截并原样回滚；2-seed smoke 中 A3 R1 真实生效并 `KEEP` | 待连上 Windows 5060 Ti 实跑 | `[x] 35/35 pytest` `[x] 13/13 AST拦截` `[x] eval_locked=0` |
-| **`v0.5-2` 独立盲评裁判 B** | 引入异构架构 `DCNv2-CrossNet+ResGLU` 盲评裁判 B（`eval_judge_b/blind_judge.py`），解耦 GRPO 训练奖励与最终评测，量化 Goodhart 过拟合度 | `9c8d087` / `38319b9` / `v0.5-ready` | Smoke 交叉检验 **Spearman $\rho = 0.7831$**；`isolated_from_rl=true`，未触碰 `rand_ope`/`test` 零泄漏 | 待连上 Windows 5060 Ti 实跑 | `[x] 盲评隔离` `[x] ρ=0.7831` `[x] 零RL耦合` |
-| **`v0.5-3` 同预算多 Seed 对齐与 8G/24G 部署** | A0~A3 统一 `fair_round` 同预算 × 多 Seed 配对统计（`mean ± std`），接入单卡 8G/24G 启动脚本与显存预算审计 | `9c8d087` / `a0aeca4` / `v0.5-ready` | 2-seed (`42,1024`) `fair_round=3` 配对统计精度 `<1e-6`；显存审计 **5060 Ti `≤5.5 GB` / 4090 `≤7.0 GB`** | 待连上 Windows 5060 Ti 实跑 | `[x] fair_round` `[x] 5060Ti≤5.5G / 4090≤7.0G` |
+| **`v0.5` 升级包** | Code-Level Patch（`code_edits` AST 沙箱）+ 异构 Blind Judge B + `fair_round` 同预算多 Seed + T4/L4 Colab 适配 | `9c8d087` / `54c8649` (`v0.5.2-colab-t4-fix`) | `35/35` pytest；13/13 AST 拦截；Smoke $\rho=0.7831$ | L4 全流程 `10,274.5s`（`7.24 GB`）：A3 `27.0591` > B2-GRPO `26.7146`，Blind Judge B **$\rho=0.9000$**，2 次 `code_edits` 真实触发 | `[x] L4实测PASS` `[x] ρ=0.9000` |
+| **`v0.6` Step 0 Oracle & Infra** | 30s 只读 Oracle 三级天花板诊断 + 全链路 GPU 向量化 Trie/Rollout/Reward/LogProb + TF32/fused AdamW | `e68a974` / `6f02d46` / `b6fe896` (`v0.6.2-infra-fast`) | `52/52` pytest；Oracle 极严约束修复 PASS；W1 8/8 拦截 | L4 利用率 **`65.2%~86.9%`（峰值 `100%`）**；`Oracle-1=32.2218`, `Oracle-2=36.6598` (`[7,9]`), 槽位空间 `+4.4379` | `[x] 52/52 pytest` `[x] 利用率86%` |
+| **`v0.6` Iter-1/2/3 & 止损归档** | `item_level` GRPO + 推理分布对齐 + `fatigue_aware` 槽位 + `Primal-Dual` + W2/W3 3-Seed 显著性与 Blind Judge B 终验 + 回填 L4 安全参数 | `3108e0a` / `v0.6.3-kuairand-verified` | `52/52` pytest；`eval_locked/` 0 改动；L4 安全参数峰值 `15.5 GB`（0 OOM） | `arm1` s42 **`31.6189`**（`Oracle-1` `98.1%`），3-Seed **`31.0166 ± 0.5236`**（vs `arm0` **`+1.7030 ± 0.5675`, 3/3 全胜**, Guardrails **`3/3` vs `0/3`**），Blind Judge B **$\rho=1.0000$**；实耗 **`13.65 CU / 100 CU`**，科学止损 | `[x] 3/3全胜` `[x] ρ=1.0000` `[x] 13.65 CU止损` |

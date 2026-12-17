@@ -76,10 +76,10 @@ posttrain:
   weight_decay: 0.01
   epochs: 4
   batch_size: 64
-  grad_accum_steps: 1
+  grad_accum_steps: 2 # Keeps 16-user effective batch with grpo_user_batch_size=8; L4 item_level peak ~15.5 GB (avoids 26 MiB OOM on 22.03 GiB L4)
   rollout_batch_size: 128
-  logprob_batch_size: 256
-  grpo_user_batch_size: 16
+  logprob_batch_size: 128
+  grpo_user_batch_size: 8
   max_train_users: 2000
   # DPO parameters
   dpo_beta: 0.1
