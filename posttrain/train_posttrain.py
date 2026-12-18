@@ -73,12 +73,17 @@ def run_posttrain(
     item_features = np.load(data_dir / "item_features.npy")
     item_is_ad = items_df["is_ad"].to_numpy(dtype=np.int64)
 
+    gcfg = cfg["genrec"]
     max_hist_items = int(cfg["data"].get("max_history_len", 16))
+    sampling_mode = str(gcfg.get("sft_sampling_mode", "click_only"))
     histories = _build_user_token_histories(
-        train_df, sid_payload["items"], max_history_items=max_hist_items, positive_only=True
+        train_df,
+        sid_payload["items"],
+        max_history_items=max_hist_items,
+        positive_only=True,
+        sampling_mode=sampling_mode,
     )
 
-    gcfg = cfg["genrec"]
     user_feat_dim = resolve_user_feat_dim(gcfg, user_features)
     model = GenRecDecoder(
         vocab_size=vocab_size,

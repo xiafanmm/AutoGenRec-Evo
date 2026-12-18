@@ -253,7 +253,11 @@ def run_shift_recovery_benchmark(
     pcfg = cfg.get("posttrain", {})
     uf_dim = resolve_user_feat_dim(gcfg, user_features)
     histories = _build_user_token_histories(
-        train_df, sid_payload["items"], max_history_items=int(cfg["data"].get("max_history_len", 32)), positive_only=True
+        train_df,
+        sid_payload["items"],
+        max_history_items=int(cfg["data"].get("max_history_len", 32)),
+        positive_only=True,
+        sampling_mode=str(gcfg.get("sft_sampling_mode", "click_only")),
     )
     eval_users = sorted(set(test_df["user_id"].unique().tolist()) | set(rand_df["user_id"].unique().tolist()))
     eval_users = eval_users[: int(gcfg.get("max_eval_users", 64))]

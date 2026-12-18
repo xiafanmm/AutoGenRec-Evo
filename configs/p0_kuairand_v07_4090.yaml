@@ -22,6 +22,7 @@ rqvae:
   codebook_size: 256
   commitment_cost: 0.25
   use_sinkhorn: true
+  sinkhorn_last_layer_only: true
   sinkhorn_eps: 0.05
   sinkhorn_iters: 3
   batch_size: 2048

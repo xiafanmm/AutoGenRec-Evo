@@ -142,6 +142,7 @@ def train_rqvae_pipeline(cfg: Dict[str, Any]) -> Dict[str, Any]:
     use_sinkhorn = bool(rcfg.get("use_sinkhorn", False))
     sinkhorn_eps = float(rcfg.get("sinkhorn_eps", 0.05))
     sinkhorn_iters = int(rcfg.get("sinkhorn_iters", 3))
+    sinkhorn_last_layer_only = bool(rcfg.get("sinkhorn_last_layer_only", True))
     model = RQVAE(
         input_dim=item_features.shape[1],
         hidden_dim=int(rcfg.get("hidden_dim", 64)),
@@ -152,6 +153,7 @@ def train_rqvae_pipeline(cfg: Dict[str, Any]) -> Dict[str, Any]:
         use_sinkhorn=use_sinkhorn,
         sinkhorn_eps=sinkhorn_eps,
         sinkhorn_iters=sinkhorn_iters,
+        sinkhorn_last_layer_only=sinkhorn_last_layer_only,
     ).to(device)
 
     x_all = torch.from_numpy(item_features).to(device)
@@ -196,6 +198,7 @@ def train_rqvae_pipeline(cfg: Dict[str, Any]) -> Dict[str, Any]:
     codes = model.encode_codes(x_all)
     sid_payload, stats = assign_semantic_ids(codes, video_types, codebook_size)
     stats["use_sinkhorn"] = use_sinkhorn
+    stats["sinkhorn_last_layer_only"] = sinkhorn_last_layer_only
     stats["sinkhorn_eps"] = sinkhorn_eps
     stats["sinkhorn_iters"] = sinkhorn_iters
     stats["device"] = str(device)
