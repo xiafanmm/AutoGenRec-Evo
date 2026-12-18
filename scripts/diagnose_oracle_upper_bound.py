@@ -457,7 +457,11 @@ def diagnose_oracle_upper_bound(
         sid_payload = load_json(rq_dir / "semantic_ids.json")
         trie = SemanticIDTrie.from_sid_payload(sid_payload)
         histories = _build_user_token_histories(
-            train_df, sid_payload["items"], max_history_items=int(cfg["data"].get("max_history_len", 16)), positive_only=True
+            train_df,
+            sid_payload["items"],
+            max_history_items=int(cfg["data"].get("max_history_len", 16)),
+            positive_only=True,
+            sampling_mode=str(gcfg.get("sft_sampling_mode", "click_only")),
         )
         user_feat_dim = resolve_user_feat_dim(gcfg, user_features)
         model = GenRecDecoder(

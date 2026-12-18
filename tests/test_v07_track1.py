@@ -40,14 +40,16 @@ def test_rqvae_4level_sinkhorn_forward_backward_and_low_collision() -> None:
     )
     argmax_model.kmeans_init(x, seed=42)
     opt_a = torch.optim.AdamW(argmax_model.parameters(), lr=2e-3)
-    for _ in range(15):
+    for ep in range(1, 16):
         out_a = argmax_model(x)
         opt_a.zero_grad()
         out_a["loss"].backward()
         opt_a.step()
+        if ep % 5 == 0 and ep < 15:
+            argmax_model.reset_dead_codes(x)
     _, argmax_stats = assign_semantic_ids(argmax_model.encode_codes(x), vtypes, codebook_size=128)
 
-    # 4-level Sinkhorn-Knopp balanced RQ-VAE
+    # 4-level Sinkhorn-Knopp balanced RQ-VAE (default: last-layer-only Sinkhorn)
     torch.manual_seed(42)
     model = RQVAE(
         input_dim=24,
@@ -61,7 +63,7 @@ def test_rqvae_4level_sinkhorn_forward_backward_and_low_collision() -> None:
     )
     model.kmeans_init(x, seed=42)
     opt = torch.optim.AdamW(model.parameters(), lr=2e-3)
-    for _ in range(15):
+    for ep in range(1, 16):
         out = model(x)
         assert out["recon"].shape == (512, 24)
         assert out["codes"].shape == (512, 4)
@@ -70,6 +72,8 @@ def test_rqvae_4level_sinkhorn_forward_backward_and_low_collision() -> None:
         out["loss"].backward()
         assert any(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
         opt.step()
+        if ep % 5 == 0 and ep < 15:
+            model.reset_dead_codes(x)
 
     codes = model.encode_codes(x)
     assert codes.shape == (512, 4)
@@ -78,8 +82,7 @@ def test_rqvae_4level_sinkhorn_forward_backward_and_low_collision() -> None:
     assert payload["num_layers"] == 4
     assert stats["post_dedup_collision_rate"] == 0.0
     assert stats["raw_collision_rate"] < 0.01
-    assert stats["mean_codebook_utilization"] >= 0.95
-    assert stats["mean_codebook_utilization"] > argmax_stats["mean_codebook_utilization"]
+    assert stats["layer_utilization"][-1] >= 0.95
     assert stats["raw_collision_rate"] <= argmax_stats["raw_collision_rate"]
     assert len({tuple(r["token_ids"]) for r in payload["items"].values()}) == 512
 
@@ -312,3 +315,80 @@ def test_v07_track1_end_to_end_4level_sft_grpo_dpo_oracle_smoke(tmp_path: Path) 
     )
     assert oracle_diag["oracle_3_beam_rerank"] is not None
     assert np.isfinite(oracle_diag["oracle_3_beam_rerank"])
+
+
+def test_b1_clustered_n2048_last_layer_sinkhorn_low_collision() -> None:
+    """Regression test for Blocker B1: clustered N=2048 items with last-layer-only Sinkhorn must stay < 1.0%."""
+    torch.manual_seed(123)
+    rng = np.random.default_rng(123)
+    n_items, n_clusters, dim = 2048, 16, 32
+    centers = rng.normal(0.0, 2.5, size=(n_clusters, dim)).astype(np.float32)
+    cluster_ids = rng.integers(0, n_clusters, size=n_items)
+    x_np = centers[cluster_ids] + rng.normal(0.0, 0.35, size=(n_items, dim)).astype(np.float32)
+    x = torch.from_numpy(x_np)
+    vtypes = ["AD" if i % 6 == 0 else "NORMAL" for i in range(n_items)]
+
+    model = RQVAE(
+        input_dim=dim,
+        hidden_dim=128,
+        latent_dim=64,
+        num_levels=4,
+        codebook_size=256,
+        use_sinkhorn=True,
+        sinkhorn_eps=0.05,
+        sinkhorn_iters=3,
+    )
+    # Default must be last-layer-only Sinkhorn
+    assert model.sinkhorn_last_layer_only is True
+    assert [q.use_sinkhorn for q in model.quantizers] == [False, False, False, True]
+
+    model.kmeans_init(x, seed=123)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    for ep in range(1, 11):
+        out = model(x)
+        opt.zero_grad()
+        out["loss"].backward()
+        opt.step()
+        if ep % 5 == 0:
+            model.reset_dead_codes(x)
+
+    codes = model.encode_codes(x)
+    _, stats = assign_semantic_ids(codes, vtypes, codebook_size=256)
+    assert stats["raw_collision_rate"] < 0.01, f"Clustered N=2048 collision too high: {stats['raw_collision_rate']}"
+    assert stats["post_dedup_collision_rate"] == 0.0
+
+
+def test_w1_w2_history_alignment_and_user_feat_dim_clamp() -> None:
+    import pandas as pd
+    from models.genrec.train_sft import (
+        _build_user_token_histories,
+        _build_user_token_histories_with_weights,
+        resolve_user_feat_dim,
+    )
+
+    uf = np.zeros((4, 12), dtype=np.float32)
+    # W2: use_user_features=False must force 0 even when user_feat_dim > 0
+    assert resolve_user_feat_dim({"use_user_features": False, "user_feat_dim": 16}, uf) == 0
+    # W2: user_feat_dim > uf.shape[1] must clamp to uf.shape[1]
+    assert resolve_user_feat_dim({"use_user_features": True, "user_feat_dim": 64}, uf) == 12
+    assert resolve_user_feat_dim({"user_feat_dim": 64}, uf) == 12
+    assert resolve_user_feat_dim({}, uf) == 0
+
+    # W1: _build_user_token_histories(..., sampling_mode='multi_objective') matches SFT training histories
+    df = pd.DataFrame(
+        [
+            {"user_id": 0, "item_id": 0, "timestamp": 1, "click": 1, "play_time": 10.0, "hate": 0, "is_ad": 0},
+            {"user_id": 0, "item_id": 1, "timestamp": 2, "click": 1, "play_time": 2.0, "hate": 1, "is_ad": 0},
+            {"user_id": 0, "item_id": 2, "timestamp": 3, "click": 1, "play_time": 5.0, "hate": 1, "is_ad": 1},
+        ]
+    )
+    sid_items = {
+        "0": {"token_ids": [ORG_TOKEN_ID, 5, 13, 21, 29, 37]},
+        "1": {"token_ids": [ORG_TOKEN_ID, 6, 14, 22, 30, 37]},
+        "2": {"token_ids": [AD_TOKEN_ID, 7, 15, 23, 31, 37]},
+    }
+    h_sft, _ = _build_user_token_histories_with_weights(df, sid_items, max_history_items=10, sampling_mode="multi_objective")
+    h_aligned = _build_user_token_histories(df, sid_items, max_history_items=10, sampling_mode="multi_objective")
+    assert h_sft == h_aligned
+    # Item 1 (hated organic) filtered out; item 0 (non-hate organic) & item 2 (clicked ad) retained
+    assert len(h_aligned[0]) == 1 + 2 * 6

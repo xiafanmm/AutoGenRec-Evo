@@ -35,11 +35,15 @@ VALID_SFT_SAMPLING_MODES = ("click_only", "multi_objective")
 
 def resolve_user_feat_dim(gcfg: Dict[str, Any], user_features: np.ndarray) -> int:
     """Resolve user side-feature projection dimension from config flags (0 disables projection)."""
+    max_cols = int(user_features.shape[1]) if user_features.ndim >= 2 else 0
+    use_flag = gcfg.get("use_user_features")
+    if use_flag is False:
+        return 0
     explicit = gcfg.get("user_feat_dim")
     if explicit is not None and int(explicit) > 0:
-        return int(explicit)
-    if bool(gcfg.get("use_user_features", False)):
-        return int(user_features.shape[1])
+        return min(int(explicit), max_cols)
+    if bool(use_flag):
+        return max_cols
     return 0
 
 
@@ -111,7 +115,13 @@ def _build_user_token_histories(
     sid_items: Dict[str, Dict[str, Any]],
     max_history_items: int,
     positive_only: bool = True,
+    sampling_mode: str = "click_only",
 ) -> Dict[int, List[int]]:
+    if str(sampling_mode).lower() == "multi_objective":
+        histories, _ = _build_user_token_histories_with_weights(
+            df, sid_items, max_history_items=max_history_items, sampling_mode="multi_objective"
+        )
+        return histories
     work = df[df["click"] > 0] if positive_only else df
     if len(work) == 0:
         work = df

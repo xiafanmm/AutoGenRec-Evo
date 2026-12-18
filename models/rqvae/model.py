@@ -100,6 +100,7 @@ class RQVAE(nn.Module):
         sinkhorn_eps: float = 0.05,
         sinkhorn_iters: int = 3,
         num_levels: Optional[int] = None,
+        sinkhorn_last_layer_only: bool = True,
     ) -> None:
         super().__init__()
         eff_layers = int(num_levels) if num_levels is not None else int(num_layers)
@@ -113,6 +114,7 @@ class RQVAE(nn.Module):
         self.use_sinkhorn = bool(use_sinkhorn)
         self.sinkhorn_eps = float(sinkhorn_eps)
         self.sinkhorn_iters = max(1, int(sinkhorn_iters))
+        self.sinkhorn_last_layer_only = bool(sinkhorn_last_layer_only)
 
         self.encoder = nn.Sequential(
             nn.Linear(input_dim, hidden_dim),
@@ -128,11 +130,12 @@ class RQVAE(nn.Module):
                     codebook_size,
                     latent_dim,
                     commitment_cost,
-                    use_sinkhorn=self.use_sinkhorn,
+                    use_sinkhorn=self.use_sinkhorn
+                    and ((layer_idx == eff_layers - 1) if self.sinkhorn_last_layer_only else True),
                     sinkhorn_eps=self.sinkhorn_eps,
                     sinkhorn_iters=self.sinkhorn_iters,
                 )
-                for _ in range(eff_layers)
+                for layer_idx in range(eff_layers)
             ]
         )
         self.decoder = nn.Sequential(
