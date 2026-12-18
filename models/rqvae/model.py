@@ -1,8 +1,8 @@
-"""3-Layer Residual Quantized VAE (RQ-VAE) for Semantic ID generation."""
+"""Configurable N-Layer Residual Quantized VAE (RQ-VAE) with optional Sinkhorn-Knopp balancing."""
 
 from __future__ import annotations
 
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -14,11 +14,22 @@ from sklearn.cluster import MiniBatchKMeans
 class VectorQuantizerLayer(nn.Module):
     """Single residual quantization codebook layer with straight-through estimator."""
 
-    def __init__(self, codebook_size: int, latent_dim: int, commitment_cost: float = 0.25) -> None:
+    def __init__(
+        self,
+        codebook_size: int,
+        latent_dim: int,
+        commitment_cost: float = 0.25,
+        use_sinkhorn: bool = False,
+        sinkhorn_eps: float = 0.05,
+        sinkhorn_iters: int = 3,
+    ) -> None:
         super().__init__()
         self.codebook_size = codebook_size
         self.latent_dim = latent_dim
         self.commitment_cost = commitment_cost
+        self.use_sinkhorn = bool(use_sinkhorn)
+        self.sinkhorn_eps = float(sinkhorn_eps)
+        self.sinkhorn_iters = max(1, int(sinkhorn_iters))
         self.embedding = nn.Embedding(codebook_size, latent_dim)
         nn.init.uniform_(self.embedding.weight, -1.0 / codebook_size, 1.0 / codebook_size)
 
@@ -35,6 +46,22 @@ class VectorQuantizerLayer(nn.Module):
             centers = np.concatenate([centers, extra], axis=0)
         self.embedding.weight.data.copy_(torch.from_numpy(centers).to(self.embedding.weight.device))
 
+    @torch.no_grad()
+    def sinkhorn_assign(self, dists: torch.Tensor) -> torch.Tensor:
+        """Log-domain Sinkhorn-Knopp balanced optimal transport assignment for codebook indices."""
+        if dists.shape[0] < 2 or dists.shape[1] < 2:
+            return torch.argmin(dists, dim=1)
+        d = dists.detach().float()
+        # Scale-invariant distance normalization so sinkhorn_eps behaves consistently across residual layers
+        d_centered = d - d.min(dim=1, keepdim=True).values
+        d_scale = d_centered.std().clamp_min(1e-6)
+        eps = max(self.sinkhorn_eps, 1e-4)
+        log_p = -(d_centered / d_scale) / eps  # (B, K)
+        for _ in range(self.sinkhorn_iters):
+            log_p = log_p - torch.logsumexp(log_p, dim=1, keepdim=True)
+            log_p = log_p - torch.logsumexp(log_p, dim=0, keepdim=True)
+        return torch.argmax(log_p, dim=1)
+
     def forward(self, z: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # z: (B, D), weight: (K, D)
         w = self.embedding.weight
@@ -43,7 +70,10 @@ class VectorQuantizerLayer(nn.Module):
             - 2.0 * (z @ w.t())
             + w.pow(2).sum(dim=1).unsqueeze(0)
         )
-        indices = torch.argmin(dists, dim=1)  # (B,)
+        if self.use_sinkhorn and dists.shape[0] >= 2:
+            indices = self.sinkhorn_assign(dists)
+        else:
+            indices = torch.argmin(dists, dim=1)  # (B,)
         q = self.embedding(indices)  # (B, D)
 
         codebook_loss = F.mse_loss(q, z.detach())
@@ -56,7 +86,7 @@ class VectorQuantizerLayer(nn.Module):
 
 
 class RQVAE(nn.Module):
-    """3-Layer Residual Quantized Variational Autoencoder."""
+    """Configurable N-Layer Residual Quantized Variational Autoencoder."""
 
     def __init__(
         self,
@@ -66,12 +96,25 @@ class RQVAE(nn.Module):
         num_layers: int = 3,
         codebook_size: int = 16,
         commitment_cost: float = 0.25,
+        use_sinkhorn: bool = False,
+        sinkhorn_eps: float = 0.05,
+        sinkhorn_iters: int = 3,
+        num_levels: Optional[int] = None,
+        sinkhorn_last_layer_only: bool = True,
     ) -> None:
         super().__init__()
+        eff_layers = int(num_levels) if num_levels is not None else int(num_layers)
+        if eff_layers < 1:
+            raise ValueError(f"num_layers/num_levels must be >= 1, got {eff_layers}")
         self.input_dim = input_dim
         self.latent_dim = latent_dim
-        self.num_layers = num_layers
+        self.num_layers = eff_layers
+        self.num_levels = eff_layers
         self.codebook_size = codebook_size
+        self.use_sinkhorn = bool(use_sinkhorn)
+        self.sinkhorn_eps = float(sinkhorn_eps)
+        self.sinkhorn_iters = max(1, int(sinkhorn_iters))
+        self.sinkhorn_last_layer_only = bool(sinkhorn_last_layer_only)
 
         self.encoder = nn.Sequential(
             nn.Linear(input_dim, hidden_dim),
@@ -83,8 +126,16 @@ class RQVAE(nn.Module):
         )
         self.quantizers = nn.ModuleList(
             [
-                VectorQuantizerLayer(codebook_size, latent_dim, commitment_cost)
-                for _ in range(num_layers)
+                VectorQuantizerLayer(
+                    codebook_size,
+                    latent_dim,
+                    commitment_cost,
+                    use_sinkhorn=self.use_sinkhorn
+                    and ((layer_idx == eff_layers - 1) if self.sinkhorn_last_layer_only else True),
+                    sinkhorn_eps=self.sinkhorn_eps,
+                    sinkhorn_iters=self.sinkhorn_iters,
+                )
+                for layer_idx in range(eff_layers)
             ]
         )
         self.decoder = nn.Sequential(

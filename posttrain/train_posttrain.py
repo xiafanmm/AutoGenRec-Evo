@@ -14,7 +14,11 @@ from eval_locked.metrics import build_metrics_report, compute_offline_metrics
 from eval_locked.train_simulator import load_frozen_simulator
 from eval_locked.user_simulator import run_simulated_ab
 from models.genrec.model import GenRecDecoder
-from models.genrec.train_sft import _build_user_token_histories, train_and_evaluate_sft
+from models.genrec.train_sft import (
+    _build_user_token_histories,
+    resolve_user_feat_dim,
+    train_and_evaluate_sft,
+)
 from models.genrec.trie import SemanticIDTrie, trie_constrained_mix_decode_batch
 from models.rqvae.train_rqvae import BOS_TOKEN_ID, PAD_TOKEN_ID
 from models.utils import configure_cuda_perf, load_config, load_json, resolve_device, save_json, set_seed
@@ -69,12 +73,18 @@ def run_posttrain(
     item_features = np.load(data_dir / "item_features.npy")
     item_is_ad = items_df["is_ad"].to_numpy(dtype=np.int64)
 
+    gcfg = cfg["genrec"]
     max_hist_items = int(cfg["data"].get("max_history_len", 16))
+    sampling_mode = str(gcfg.get("sft_sampling_mode", "click_only"))
     histories = _build_user_token_histories(
-        train_df, sid_payload["items"], max_history_items=max_hist_items, positive_only=True
+        train_df,
+        sid_payload["items"],
+        max_history_items=max_hist_items,
+        positive_only=True,
+        sampling_mode=sampling_mode,
     )
 
-    gcfg = cfg["genrec"]
+    user_feat_dim = resolve_user_feat_dim(gcfg, user_features)
     model = GenRecDecoder(
         vocab_size=vocab_size,
         d_model=int(gcfg.get("d_model", 64)),
@@ -84,6 +94,7 @@ def run_posttrain(
         max_seq_len=int(gcfg.get("max_seq_len", 128)),
         dropout=float(gcfg.get("dropout", 0.1)),
         pad_token_id=PAD_TOKEN_ID,
+        user_feat_dim=user_feat_dim,
     ).to(device)
     model.load_state_dict(torch.load(sft_ckpt, map_location=device, weights_only=True))
 
@@ -138,6 +149,7 @@ def run_posttrain(
         device=device,
         prefill_batch_size=int(gcfg.get("eval_batch_size", 64)),
         ad_slot_strategy=str(gcfg.get("ad_slot_strategy", "fixed_interleave")),
+        user_features=user_features[:, :user_feat_dim] if user_feat_dim > 0 else None,
     )
     save_json({str(k): v for k, v in recommendations.items()}, out_dir / "recommendations.json")
 

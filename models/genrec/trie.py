@@ -5,8 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from itertools import combinations
 import math
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -22,7 +23,7 @@ class _TrieNode:
 
 
 class SemanticIDTrie:
-    """Prefix tree storing valid 5-token Semantic IDs: [type_token, c0, c1, c2, c3]."""
+    """Prefix tree storing valid variable-length Semantic IDs: [type_token, c0, ..., c_{L-1}, dedup]."""
 
     def __init__(self) -> None:
         self.root = _TrieNode()
@@ -365,6 +366,7 @@ def trie_constrained_mix_decode(
     ad_slot_max: int = 2,
     device: torch.device | None = None,
     ad_slot_strategy: str = "fixed_interleave",
+    user_feature: Optional[Any] = None,
 ) -> List[int]:
     """Decode Top-K mix-ranked slate (organic + ad) using shared KV-cache prefill."""
     model.eval()
@@ -373,8 +375,18 @@ def trie_constrained_mix_decode(
     max_ctx = max(1, model.max_seq_len - tokens_per_item)
     base_ctx = context_tokens[-max_ctx:]
     ctx_inp = torch.tensor([base_ctx], dtype=torch.long, device=dev)
+    uf_dim = int(getattr(model, "user_feat_dim", 0))
+    uf_t = None
+    if user_feature is not None and uf_dim > 0:
+        uf_t = torch.as_tensor(user_feature, dtype=torch.float32, device=dev)
+        if uf_t.ndim == 1:
+            uf_t = uf_t.unsqueeze(0)
+        uf_t = uf_t[:, :uf_dim]
     with amp_autocast_context(dev):
-        _, ctx_kvs = model.forward_with_cache(ctx_inp, past_kvs=None)
+        if uf_t is not None:
+            _, ctx_kvs = model.forward_with_cache(ctx_inp, past_kvs=None, user_features=uf_t)
+        else:
+            _, ctx_kvs = model.forward_with_cache(ctx_inp, past_kvs=None)
 
     org_cands = _decode_branch_cached(
         model=model,
@@ -424,6 +436,7 @@ def trie_constrained_mix_decode_batch(
     prefill_batch_size: int = 64,
     ad_slot_strategy: str = "fixed_interleave",
     max_decode_beams: int = 1024,
+    user_features: Optional[np.ndarray] = None,
 ) -> Dict[int, List[int]]:
     """Batch-prefill and vectorized multi-user KV-cached Trie beam search grouped by context length."""
     model.eval()
@@ -432,6 +445,8 @@ def trie_constrained_mix_decode_batch(
     org_beam = max(beam_size, top_k)
     ad_beam = max(beam_size, target_ad_slots + 2)
     decode_chunk_size = max(1, min(prefill_batch_size, max_decode_beams // max(1, max(org_beam, ad_beam))))
+    uf_dim = int(getattr(model, "user_feat_dim", 0))
+    use_uf = user_features is not None and uf_dim > 0
 
     # Group users by clipped context length for padding-free exact batched prefill + decode
     by_len: Dict[int, List[Tuple[int, List[int]]]] = {}
@@ -445,7 +460,14 @@ def trie_constrained_mix_decode_batch(
             chunk = entries[start : start + prefill_batch_size]
             batch_inp = torch.tensor([c for _, c in chunk], dtype=torch.long, device=dev)
             with amp_autocast_context(dev):
-                _, batch_kvs = model.forward_with_cache(batch_inp, past_kvs=None)
+                if use_uf and user_features is not None:
+                    uids_chunk = [uid for uid, _ in chunk]
+                    batch_uf = torch.from_numpy(
+                        np.asarray(user_features[uids_chunk, :uf_dim], dtype=np.float32)
+                    ).to(dev)
+                    _, batch_kvs = model.forward_with_cache(batch_inp, past_kvs=None, user_features=batch_uf)
+                else:
+                    _, batch_kvs = model.forward_with_cache(batch_inp, past_kvs=None)
 
             for d_start in range(0, len(chunk), decode_chunk_size):
                 d_end = min(d_start + decode_chunk_size, len(chunk))

@@ -33,16 +33,16 @@ CODE_TOKEN_OFFSET = 5
 
 
 def assign_semantic_ids(
-    codes_3layer: np.ndarray,
+    codes: np.ndarray,
     video_types: List[str],
     codebook_size: int,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """Assign collision-dedup [c0, c1, c2, c3] + <ORG>/<AD> token sequences and compute stats."""
-    num_items, num_layers = codes_3layer.shape
-    if num_layers != 3:
-        raise ValueError(f"Expected 3-layer RQ-VAE codes, got shape {codes_3layer.shape}")
+    """Assign collision-dedup [c0, ..., c_{L-1}, dedup] + <ORG>/<AD> token sequences for L-layer RQ-VAE."""
+    if codes.ndim != 2 or codes.shape[1] < 1:
+        raise ValueError(f"Expected 2D RQ-VAE codes with >= 1 layer, got shape {codes.shape}")
+    num_items, num_layers = codes.shape
 
-    bucket_counts: Dict[Tuple[str, int, int, int], int] = defaultdict(int)
+    bucket_counts: Dict[Tuple[Any, ...], int] = defaultdict(int)
     max_dedup = 0
     raw_collisions = 0
 
@@ -50,46 +50,43 @@ def assign_semantic_ids(
     for item_id in range(num_items):
         vtype = str(video_types[item_id]).upper()
         type_token = "<AD>" if vtype == "AD" else "<ORG>"
-        type_id = AD_TOKEN_ID if vtype == "AD" else ORG_TOKEN_ID
 
-        c0, c1, c2 = (int(codes_3layer[item_id, 0]), int(codes_3layer[item_id, 1]), int(codes_3layer[item_id, 2]))
-        key = (type_token, c0, c1, c2)
-        c3 = bucket_counts[key]
-        if c3 > 0:
+        layer_codes = [int(codes[item_id, l]) for l in range(num_layers)]
+        key = (type_token, *layer_codes)
+        dedup_idx = bucket_counts[key]
+        if dedup_idx > 0:
             raw_collisions += 1
         bucket_counts[key] += 1
-        max_dedup = max(max_dedup, c3)
+        max_dedup = max(max_dedup, dedup_idx)
 
         item_records[str(item_id)] = {
             "item_id": item_id,
             "video_type": "AD" if vtype == "AD" else "NORMAL",
             "type_token": type_token,
-            "codes": [c0, c1, c2, c3],
+            "codes": [*layer_codes, dedup_idx],
         }
 
     # Build globally disjoint token IDs for each position:
-    # [type_id, t0, t1, t2, t3]
+    # [type_id, t0, ..., t_{L-1}, t_dedup]
     dedup_vocab_size = max_dedup + 1
-    c0_offset = CODE_TOKEN_OFFSET
-    c1_offset = c0_offset + codebook_size
-    c2_offset = c1_offset + codebook_size
-    c3_offset = c2_offset + codebook_size
-    vocab_size = c3_offset + dedup_vocab_size
+    offsets: Dict[str, int] = {
+        f"c{l}": CODE_TOKEN_OFFSET + l * codebook_size for l in range(num_layers)
+    }
+    dedup_offset = CODE_TOKEN_OFFSET + num_layers * codebook_size
+    offsets[f"c{num_layers}"] = dedup_offset
+    vocab_size = dedup_offset + dedup_vocab_size
+    tokens_per_item = num_layers + 2
 
     for rec in item_records.values():
-        c0, c1, c2, c3 = rec["codes"]
+        rec_codes = rec["codes"]
         type_id = AD_TOKEN_ID if rec["type_token"] == "<AD>" else ORG_TOKEN_ID
-        rec["token_ids"] = [
-            type_id,
-            c0_offset + c0,
-            c1_offset + c1,
-            c2_offset + c2,
-            c3_offset + c3,
+        rec["token_ids"] = [type_id] + [
+            offsets[f"c{l}"] + rec_codes[l] for l in range(num_layers + 1)
         ]
 
     # Utilization per layer
     layer_utilizations = [
-        round(float(len(np.unique(codes_3layer[:, l])) / codebook_size), 6) for l in range(3)
+        round(float(len(np.unique(codes[:, l])) / codebook_size), 6) for l in range(num_layers)
     ]
     mean_utilization = round(float(np.mean(layer_utilizations)), 6)
     raw_collision_rate = round(float(raw_collisions / max(1, num_items)), 6)
@@ -97,8 +94,9 @@ def assign_semantic_ids(
     sid_payload = {
         "vocab_size": int(vocab_size),
         "codebook_size": int(codebook_size),
+        "num_layers": int(num_layers),
         "dedup_vocab_size": int(dedup_vocab_size),
-        "tokens_per_item": 5,
+        "tokens_per_item": int(tokens_per_item),
         "special_tokens": {
             "PAD": PAD_TOKEN_ID,
             "BOS": BOS_TOKEN_ID,
@@ -106,17 +104,14 @@ def assign_semantic_ids(
             "<ORG>": ORG_TOKEN_ID,
             "<AD>": AD_TOKEN_ID,
         },
-        "offsets": {
-            "c0": c0_offset,
-            "c1": c1_offset,
-            "c2": c2_offset,
-            "c3": c3_offset,
-        },
+        "offsets": offsets,
         "items": item_records,
     }
     stats = {
         "num_items": int(num_items),
+        "num_layers": int(num_layers),
         "codebook_size": int(codebook_size),
+        "tokens_per_item": int(tokens_per_item),
         "layer_utilization": layer_utilizations,
         "mean_codebook_utilization": mean_utilization,
         "raw_collision_count": int(raw_collisions),
@@ -143,13 +138,22 @@ def train_rqvae_pipeline(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
     rcfg = cfg["rqvae"]
     codebook_size = int(rcfg.get("codebook_size", 16))
+    num_layers = int(rcfg.get("num_layers", rcfg.get("num_levels", 3)))
+    use_sinkhorn = bool(rcfg.get("use_sinkhorn", False))
+    sinkhorn_eps = float(rcfg.get("sinkhorn_eps", 0.05))
+    sinkhorn_iters = int(rcfg.get("sinkhorn_iters", 3))
+    sinkhorn_last_layer_only = bool(rcfg.get("sinkhorn_last_layer_only", True))
     model = RQVAE(
         input_dim=item_features.shape[1],
         hidden_dim=int(rcfg.get("hidden_dim", 64)),
         latent_dim=int(rcfg.get("latent_dim", 32)),
-        num_layers=int(rcfg.get("num_layers", 3)),
+        num_layers=num_layers,
         codebook_size=codebook_size,
         commitment_cost=float(rcfg.get("commitment_cost", 0.25)),
+        use_sinkhorn=use_sinkhorn,
+        sinkhorn_eps=sinkhorn_eps,
+        sinkhorn_iters=sinkhorn_iters,
+        sinkhorn_last_layer_only=sinkhorn_last_layer_only,
     ).to(device)
 
     x_all = torch.from_numpy(item_features).to(device)
@@ -193,6 +197,10 @@ def train_rqvae_pipeline(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
     codes = model.encode_codes(x_all)
     sid_payload, stats = assign_semantic_ids(codes, video_types, codebook_size)
+    stats["use_sinkhorn"] = use_sinkhorn
+    stats["sinkhorn_last_layer_only"] = sinkhorn_last_layer_only
+    stats["sinkhorn_eps"] = sinkhorn_eps
+    stats["sinkhorn_iters"] = sinkhorn_iters
     stats["device"] = str(device)
     stats["epochs"] = epochs
     stats["final_loss"] = round(last_loss, 6)

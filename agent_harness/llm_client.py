@@ -10,9 +10,29 @@ import time
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from agent_harness.schemas import EvalReport, HypothesisCard
+
+GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+_SECRET_PATTERNS = (
+    re.compile(r"Bearer\s+[A-Za-z0-9_\-\.]+", flags=re.IGNORECASE),
+    re.compile(r"sk-[A-Za-z0-9_\-]{12,}"),
+    re.compile(r"AIza[0-9A-Za-z_\-]{16,}"),
+    re.compile(r"(?:api[_-]?key|token)\s*[:=]\s*['\"]?[A-Za-z0-9_\-\.]{8,}['\"]?", flags=re.IGNORECASE),
+)
+
+
+def redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
+    """Scrub API keys and Bearer tokens from error messages, logs, and serialized traces."""
+    out = str(text or "")
+    for secret in extra_secrets:
+        if secret and len(secret) >= 6:
+            out = out.replace(secret, "[REDACTED]")
+    for pat in _SECRET_PATTERNS:
+        out = pat.sub("[REDACTED]", out)
+    return out
 
 
 class BaseLLMClient(ABC):
@@ -96,6 +116,10 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
         "  - ONLY '__future__', 'math', 'torch', 'typing' imports are allowed; all other imports are blocked."
     )
 
+    @classmethod
+    def format_tuning_guide(cls, target_config_path: str) -> str:
+        return cls.WHITELIST_TUNING_GUIDE.replace("configs/p1_kuairand_8g.yaml", target_config_path)
+
     def __init__(
         self,
         api_key: Optional[str] = None,
@@ -104,18 +128,64 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
         timeout: int = 60,
         reasoning_effort: Optional[str] = None,
         max_retries: int = 3,
+        provider: str = "auto",
+        target_config_path: str = "configs/p2_kuairand_v07_4090.yaml",
     ) -> None:
-        self.api_key = api_key or os.environ.get("OPENAI_API_KEY", "")
-        self.base_url = (
-            base_url or os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
-        ).rstrip("/")
-        self.model = model or os.environ.get("LLM_MODEL", "gpt-4o-mini")
+        prov = str(provider or "auto").strip().lower()
+        if prov not in ("auto", "openai", "gemini"):
+            raise ValueError(f"Unsupported provider={provider!r}; expected 'auto', 'openai', or 'gemini'")
+
+        openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
+        gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+
+        if prov == "gemini":
+            resolved_key = (api_key or gemini_key).strip()
+            resolved_prov = "gemini"
+        elif prov == "openai":
+            resolved_key = (api_key or openai_key).strip()
+            resolved_prov = "openai"
+        else:
+            if api_key:
+                resolved_key = api_key.strip()
+                resolved_prov = "gemini" if (base_url and "generativelanguage" in base_url) else "openai"
+            elif openai_key:
+                resolved_key = openai_key
+                resolved_prov = "openai"
+            elif gemini_key:
+                resolved_key = gemini_key
+                resolved_prov = "gemini"
+            else:
+                resolved_key = ""
+                resolved_prov = "openai"
+
+        self.provider = resolved_prov
+        self.api_key = resolved_key
+        self.target_config_path = str(target_config_path)
+        default_url = GEMINI_OPENAI_BASE_URL if self.provider == "gemini" else "https://api.openai.com/v1"
+        default_model = DEFAULT_GEMINI_MODEL if self.provider == "gemini" else "gpt-4o-mini"
+        env_url = os.environ.get("OPENAI_BASE_URL", "").strip()
+        self.base_url = (base_url or (env_url if self.provider == "openai" and env_url else default_url)).rstrip("/")
+        self.model = model or os.environ.get("LLM_MODEL", default_model)
         self.timeout = timeout
         eff = reasoning_effort if reasoning_effort is not None else os.environ.get("LLM_REASONING_EFFORT", "low")
         self.reasoning_effort: Optional[str] = eff.strip() if isinstance(eff, str) and eff.strip() else None
         self.max_retries = max(0, int(max_retries))
+        self.telemetry: Dict[str, int] = {
+            "requests": 0,
+            "code_edit_proposals": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+        }
         if not self.api_key:
-            raise ValueError("OPENAI_API_KEY is required when not running with --mock-llm.")
+            raise ValueError(
+                "OPENAI_API_KEY or GEMINI_API_KEY is required when not running with --mock-llm."
+            )
+
+    def __repr__(self) -> str:
+        return (
+            f"OpenAICompatibleLLMClient(provider={self.provider!r}, model={self.model!r}, "
+            f"base_url={self.base_url!r}, target_config_path={self.target_config_path!r}, api_key='[REDACTED]')"
+        )
 
     def _chat_json(
         self,
@@ -153,6 +223,11 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                     body = json.loads(resp.read().decode("utf-8"))
+                self.telemetry["requests"] += 1
+                usage = body.get("usage") or {}
+                if isinstance(usage, dict):
+                    self.telemetry["prompt_tokens"] += int(usage.get("prompt_tokens", 0) or 0)
+                    self.telemetry["completion_tokens"] += int(usage.get("completion_tokens", 0) or 0)
                 content = body["choices"][0]["message"]["content"]
                 return _parse_json_response(content)
             except urllib.error.HTTPError as exc:
@@ -166,25 +241,23 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
                     time.sleep(1.5 * (2**attempt))
                     attempt += 1
                     continue
-                raise
+                raise RuntimeError(
+                    redact_secrets(f"LLM HTTP {exc.code}: {exc.reason}", (self.api_key,))
+                ) from None
             except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, IndexError) as exc:
                 last_exc = exc
                 if attempt < self.max_retries:
                     time.sleep(1.5 * (2**attempt))
                     attempt += 1
                     continue
-                raise
+                raise RuntimeError(
+                    redact_secrets(f"LLM request failed: {exc}", (self.api_key,))
+                ) from None
 
         assert last_exc is not None
-        raise last_exc
+        raise RuntimeError(redact_secrets(f"LLM request failed: {last_exc}", (self.api_key,))) from None
 
-    def propose_hypothesis(
-        self,
-        round_idx: int,
-        compressed_context: Dict[str, Any],
-        forced_category: Optional[str] = None,
-        ablation_mode: str = "full",
-    ) -> HypothesisCard:
+    def build_system_prompt(self, ablation_mode: str = "full") -> str:
         mode_guidance = {
             "full": (
                 "Mode=full: Carefully study recent_failure_memory and top_kept_summaries to avoid "
@@ -209,23 +282,33 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
             ),
         }.get(ablation_mode, "")
 
-        sys_p = (
+        guide = self.format_tuning_guide(self.target_config_path)
+        return (
             "You are Brainstorm Agent for AutoGenRec-Evo, an autonomous recommendation research loop "
             "maximizing composite_utility = 1.0*(WatchTime/10) + 0.8*eCPM - 4.0*(HateRate*10) "
             "subject to strict guardrails: ad_ratio in [0.10, 0.20] and hate_rate <= baseline_hate_rate.\n"
-            f"{self.WHITELIST_TUNING_GUIDE}\n"
+            f"{guide}\n"
             f"{mode_guidance}\n"
             "Return ONLY a valid JSON object (no markdown fences, no extra prose) with exact keys:\n"
             "  category ('posttrain' | 'decoding' | 'hyperparam'),\n"
             "  title (concise string),\n"
             "  motivation (concise scientific rationale),\n"
-            "  target_file ('configs/p1_kuairand_8g.yaml'),\n"
+            f"  target_file ('{self.target_config_path}'),\n"
             "  config_overrides (dict of allowed dotted keys to values),\n"
             "  code_edits (optional list of {'file': 'posttrain/evolvable_strategy.py', 'content': '...'} or []),\n"
             "  expected_effect (string),\n"
             "  risk (string),\n"
             "  skill_used (matching skill_id string from active_skills, or null)."
         )
+
+    def propose_hypothesis(
+        self,
+        round_idx: int,
+        compressed_context: Dict[str, Any],
+        forced_category: Optional[str] = None,
+        ablation_mode: str = "full",
+    ) -> HypothesisCard:
+        sys_p = self.build_system_prompt(ablation_mode=ablation_mode)
         usr_p = json.dumps(
             {
                 "round_idx": round_idx,
@@ -250,12 +333,14 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
             for ed in raw_edits:
                 if isinstance(ed, dict) and "file" in ed and "content" in ed:
                     code_edits.append({"file": str(ed["file"]), "content": str(ed["content"])})
+        if code_edits:
+            self.telemetry["code_edit_proposals"] += 1
         return HypothesisCard(
             hypothesis_id=f"hyp_{round_idx:03d}",
             category=cat,
             title=str(data.get("title", f"Round {round_idx} proposal")),
             motivation=str(data.get("motivation", "")),
-            target_file=str(data.get("target_file") or "configs/p1_kuairand_8g.yaml"),
+            target_file=str(data.get("target_file") or self.target_config_path),
             config_overrides=overrides,
             code_edits=code_edits,
             expected_effect=str(data.get("expected_effect", "")),

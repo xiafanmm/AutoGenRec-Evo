@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -30,6 +30,23 @@ from models.utils import (
 )
 
 
+VALID_SFT_SAMPLING_MODES = ("click_only", "multi_objective")
+
+
+def resolve_user_feat_dim(gcfg: Dict[str, Any], user_features: np.ndarray) -> int:
+    """Resolve user side-feature projection dimension from config flags (0 disables projection)."""
+    max_cols = int(user_features.shape[1]) if user_features.ndim >= 2 else 0
+    use_flag = gcfg.get("use_user_features")
+    if use_flag is False:
+        return 0
+    explicit = gcfg.get("user_feat_dim")
+    if explicit is not None and int(explicit) > 0:
+        return min(int(explicit), max_cols)
+    if bool(use_flag):
+        return max_cols
+    return 0
+
+
 class SIDSequenceDataset(Dataset):
     """Sliding-window Next-SID Prediction dataset from chronological user histories."""
 
@@ -40,14 +57,17 @@ class SIDSequenceDataset(Dataset):
         tokens_per_item: int = 5,
         window_stride_items: int = 2,
         pad_token_id: int = PAD_TOKEN_ID,
+        user_features_list: Optional[List[np.ndarray]] = None,
+        sample_weights: Optional[List[float]] = None,
+        return_aux: bool = False,
     ) -> None:
-        raw_samples: List[Tuple[List[int], List[int]]] = []
+        raw_samples: List[Tuple[List[int], List[int], int]] = []
         stride_toks = max(1, window_stride_items) * tokens_per_item
-        for seq in sequences:
+        for seq_idx, seq in enumerate(sequences):
             if len(seq) < 2:
                 continue
             if len(seq) <= max_seq_len:
-                raw_samples.append((seq[:-1], seq[1:]))
+                raw_samples.append((seq[:-1], seq[1:], seq_idx))
             else:
                 # Slide item-aligned windows across full history and always include the tail window
                 starts = list(range(0, len(seq) - max_seq_len + 1, stride_toks))
@@ -56,21 +76,37 @@ class SIDSequenceDataset(Dataset):
                     starts.append(last_start)
                 for st in starts:
                     window = seq[st : st + max_seq_len]
-                    raw_samples.append((window[:-1], window[1:]))
+                    raw_samples.append((window[:-1], window[1:], seq_idx))
         self.max_len = max_seq_len - 1
         self.pad_token_id = pad_token_id
+        self.return_aux = bool(return_aux)
         n = len(raw_samples)
         self.inputs = torch.full((n, self.max_len), pad_token_id, dtype=torch.long)
         self.targets = torch.full((n, self.max_len), pad_token_id, dtype=torch.long)
-        for idx, (inp, tgt) in enumerate(raw_samples):
+        uf_dim = (
+            int(user_features_list[0].shape[0])
+            if (user_features_list is not None and len(user_features_list) > 0)
+            else 0
+        )
+        self.user_feats = torch.zeros((n, max(1, uf_dim)), dtype=torch.float32)
+        self.weights = torch.ones(n, dtype=torch.float32)
+        for idx, (inp, tgt, seq_idx) in enumerate(raw_samples):
             length = len(inp)
             self.inputs[idx, :length] = torch.tensor(inp, dtype=torch.long)
             self.targets[idx, :length] = torch.tensor(tgt, dtype=torch.long)
+            if user_features_list is not None and uf_dim > 0:
+                self.user_feats[idx] = torch.from_numpy(
+                    np.asarray(user_features_list[seq_idx], dtype=np.float32)
+                )
+            if sample_weights is not None:
+                self.weights[idx] = float(sample_weights[seq_idx])
 
     def __len__(self) -> int:
         return int(self.inputs.shape[0])
 
-    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, ...]:
+        if self.return_aux:
+            return self.inputs[idx], self.targets[idx], self.user_feats[idx], self.weights[idx]
         return self.inputs[idx], self.targets[idx]
 
 
@@ -79,7 +115,13 @@ def _build_user_token_histories(
     sid_items: Dict[str, Dict[str, Any]],
     max_history_items: int,
     positive_only: bool = True,
+    sampling_mode: str = "click_only",
 ) -> Dict[int, List[int]]:
+    if str(sampling_mode).lower() == "multi_objective":
+        histories, _ = _build_user_token_histories_with_weights(
+            df, sid_items, max_history_items=max_history_items, sampling_mode="multi_objective"
+        )
+        return histories
     work = df[df["click"] > 0] if positive_only else df
     if len(work) == 0:
         work = df
@@ -97,6 +139,69 @@ def _build_user_token_histories(
     return histories
 
 
+def _build_user_token_histories_with_weights(
+    df: pd.DataFrame,
+    sid_items: Dict[str, Dict[str, Any]],
+    max_history_items: int,
+    sampling_mode: str = "click_only",
+) -> Tuple[Dict[int, List[int]], Dict[int, float]]:
+    """Build chronological SID token histories and deterministic multi-objective sample weights."""
+    mode = str(sampling_mode).lower()
+    if mode not in VALID_SFT_SAMPLING_MODES:
+        raise ValueError(
+            f"Unsupported sft_sampling_mode={sampling_mode!r}; expected one of {VALID_SFT_SAMPLING_MODES}"
+        )
+
+    if mode == "click_only":
+        histories = _build_user_token_histories(
+            df, sid_items, max_history_items=max_history_items, positive_only=True
+        )
+        return histories, {uid: 1.0 for uid in histories}
+
+    has_hate = "hate" in df.columns
+    has_ad = "is_ad" in df.columns
+    has_play = "play_time" in df.columns
+
+    click_mask = df["click"] > 0
+    if has_hate and has_ad:
+        keep_mask = click_mask & ((df["hate"] <= 0) | (df["is_ad"] > 0))
+    elif has_hate:
+        keep_mask = click_mask & (df["hate"] <= 0)
+    else:
+        keep_mask = click_mask
+
+    work = df[keep_mask]
+    if len(work) == 0:
+        work = df[click_mask] if int(click_mask.sum()) > 0 else df
+    work = work.sort_values("timestamp", kind="mergesort")
+
+    play_ref = 1.0
+    if has_play and len(work) > 0:
+        q75 = float(np.quantile(work["play_time"].to_numpy(dtype=np.float32), 0.75))
+        play_ref = max(q75, 1e-3)
+
+    histories: Dict[int, List[int]] = {}
+    weights: Dict[int, float] = {}
+    for uid, grp in work.groupby("user_id"):
+        tail = grp.iloc[-max_history_items:]
+        toks = [BOS_TOKEN_ID]
+        for iid in tail["item_id"].tolist():
+            rec = sid_items.get(str(int(iid)))
+            if rec is not None:
+                toks.extend(rec["token_ids"])
+        u_int = int(uid)
+        histories[u_int] = toks
+
+        w = 1.0
+        if has_play:
+            mean_play = float(tail["play_time"].mean())
+            w += 0.5 * min(2.0, max(0.0, mean_play / play_ref))
+        if has_ad and float((tail["is_ad"] > 0).any()) > 0.0:
+            w += 0.15
+        if has_hate:
+            w -= 0.5 * float(tail["hate"].mean())
+        weights[u_int] = float(min(2.5, max(0.5, w)))
+    return histories, weights
 def train_and_evaluate_sft(
     cfg: Dict[str, Any],
     baseline_hate_rate: float | None = None,
@@ -131,18 +236,28 @@ def train_and_evaluate_sft(
     item_features = np.load(data_dir / "item_features.npy")
     item_is_ad = items_df["is_ad"].to_numpy(dtype=np.int64)
 
+    gcfg = cfg["genrec"]
     max_hist_items = int(cfg["data"].get("max_history_len", 16))
-    histories = _build_user_token_histories(
-        train_df, sid_payload["items"], max_history_items=max_hist_items, positive_only=True
+    sampling_mode = str(gcfg.get("sft_sampling_mode", "click_only")).lower()
+    user_feat_dim = resolve_user_feat_dim(gcfg, user_features)
+    histories, user_weights = _build_user_token_histories_with_weights(
+        train_df,
+        sid_payload["items"],
+        max_history_items=max_hist_items,
+        sampling_mode=sampling_mode,
     )
 
-    gcfg = cfg["genrec"]
     max_seq_len = int(gcfg.get("max_seq_len", 128))
+    hist_uids = list(histories.keys())
+    use_aux = user_feat_dim > 0 or sampling_mode == "multi_objective"
     ds = SIDSequenceDataset(
-        list(histories.values()),
+        [histories[uid] for uid in hist_uids],
         max_seq_len=max_seq_len,
         tokens_per_item=tokens_per_item,
         window_stride_items=int(gcfg.get("window_stride_items", 2)),
+        user_features_list=[user_features[uid, :user_feat_dim] for uid in hist_uids] if user_feat_dim > 0 else None,
+        sample_weights=[user_weights[uid] for uid in hist_uids] if sampling_mode == "multi_objective" else None,
+        return_aux=use_aux,
     )
     if len(ds) == 0:
         raise ValueError("No valid training sequences constructed for GenRec-SFT.")
@@ -169,6 +284,7 @@ def train_and_evaluate_sft(
         max_seq_len=max_seq_len,
         dropout=float(gcfg.get("dropout", 0.1)),
         pad_token_id=PAD_TOKEN_ID,
+        user_feat_dim=user_feat_dim,
     ).to(device)
 
     optimizer = build_adamw(
@@ -186,11 +302,21 @@ def train_and_evaluate_sft(
         loss_sum = torch.zeros((), dtype=torch.float32, device=device)
         n_b = 0
         optimizer.zero_grad(set_to_none=True)
-        for step_idx, (inp, tgt) in enumerate(loader, start=1):
-            inp = inp.to(device, non_blocking=use_cuda)
-            tgt = tgt.to(device, non_blocking=use_cuda)
+        for step_idx, batch in enumerate(loader, start=1):
+            if use_aux:
+                inp, tgt, uf, sw = batch
+                inp = inp.to(device, non_blocking=use_cuda)
+                tgt = tgt.to(device, non_blocking=use_cuda)
+                uf_arg = uf.to(device, non_blocking=use_cuda) if user_feat_dim > 0 else None
+                sw_arg = sw.to(device, non_blocking=use_cuda) if sampling_mode == "multi_objective" else None
+            else:
+                inp, tgt = batch
+                inp = inp.to(device, non_blocking=use_cuda)
+                tgt = tgt.to(device, non_blocking=use_cuda)
+                uf_arg = None
+                sw_arg = None
             with amp_autocast_context(device):
-                _, loss = model(inp, tgt)
+                _, loss = model(inp, tgt, user_features=uf_arg, sample_weights=sw_arg)
                 scaled_loss = loss / grad_accum_steps
             scaled_loss.backward()
             if step_idx % grad_accum_steps == 0 or step_idx == len(loader):
@@ -232,6 +358,7 @@ def train_and_evaluate_sft(
         device=device,
         prefill_batch_size=int(gcfg.get("eval_batch_size", 64)),
         ad_slot_strategy=str(gcfg.get("ad_slot_strategy", "fixed_interleave")),
+        user_features=user_features[:, :user_feat_dim] if user_feat_dim > 0 else None,
     )
 
     save_json({str(k): v for k, v in recommendations.items()}, out_dir / "recommendations.json")
@@ -260,6 +387,9 @@ def train_and_evaluate_sft(
         extra_meta={
             "model_params": int(model.count_parameters()),
             "train_sft_loss": round(last_loss, 6),
+            "tokens_per_item": int(tokens_per_item),
+            "user_feat_dim": int(user_feat_dim),
+            "sft_sampling_mode": sampling_mode,
             "device": str(device),
         },
     )
