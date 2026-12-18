@@ -249,9 +249,12 @@ def compute_slate_logprob(
     context_tokens: Sequence[int],
     slate_tokens: Sequence[int],
     device: torch.device,
+    user_feature: Any = None,
 ) -> torch.Tensor:
     """Compute differentiable average log-prob of `slate_tokens` conditioned on `context_tokens`."""
-    return compute_slate_logprobs_batch(model, context_tokens, [slate_tokens], device)[0]
+    return compute_slate_logprobs_batch(
+        model, context_tokens, [slate_tokens], device, user_feature=user_feature
+    )[0]
 
 
 def compute_slate_logprobs_batch(
@@ -259,6 +262,7 @@ def compute_slate_logprobs_batch(
     context_tokens: Sequence[int],
     slate_tokens_list: Sequence[Sequence[int]],
     device: torch.device,
+    user_feature: Any = None,
 ) -> torch.Tensor:
     """Compute differentiable average log-probs for G equal-length slates in a single batched forward."""
     if not slate_tokens_list:
@@ -275,7 +279,15 @@ def compute_slate_logprobs_batch(
     inp_t = torch.tensor(inps, dtype=torch.long, device=device)
     tgt_t = torch.tensor(tgts, dtype=torch.long, device=device)
 
-    logits, _ = model(inp_t)
+    uf_dim = int(getattr(model, "user_feat_dim", 0))
+    if user_feature is not None and uf_dim > 0:
+        uf_t = torch.as_tensor(user_feature, dtype=torch.float32, device=device)
+        if uf_t.ndim == 1:
+            uf_t = uf_t.unsqueeze(0)
+        uf_t = uf_t[:, :uf_dim].expand(inp_t.shape[0], -1)
+        logits, _ = model(inp_t, user_features=uf_t)
+    else:
+        logits, _ = model(inp_t)
     log_probs = F.log_softmax(logits.float(), dim=-1)
     slate_start = len(ctx) - 1
     slate_lp = log_probs[:, slate_start : slate_start + n_slate, :]
@@ -291,6 +303,7 @@ def compute_item_logprobs_batch(
     device: torch.device,
     tokens_per_item: int = 5,
     max_batch_size: int = 64,
+    user_feature: Any = None,
 ) -> torch.Tensor:
     """Compute per-item average log-probs (G, K) conditioned independently on `context_tokens`.
 
@@ -335,11 +348,21 @@ def compute_item_logprobs_batch(
 
     chunk_lps: List[torch.Tensor] = []
     step_bs = max(1, int(max_batch_size))
+    uf_dim = int(getattr(model, "user_feat_dim", 0))
+    uf_base = None
+    if user_feature is not None and uf_dim > 0:
+        uf_base = torch.as_tensor(user_feature, dtype=torch.float32, device=device)
+        if uf_base.ndim == 1:
+            uf_base = uf_base.unsqueeze(0)
+        uf_base = uf_base[:, :uf_dim]
     for start in range(0, len(unique_items), step_bs):
         end = min(start + step_bs, len(unique_items))
         inp_t = torch.tensor(inps[start:end], dtype=torch.long, device=device)
         tgt_t = torch.tensor(tgts[start:end], dtype=torch.long, device=device)
-        logits, _ = model(inp_t)
+        if uf_base is not None:
+            logits, _ = model(inp_t, user_features=uf_base.expand(inp_t.shape[0], -1))
+        else:
+            logits, _ = model(inp_t)
         log_probs = F.log_softmax(logits.float(), dim=-1)
         item_lp = log_probs[:, ctx_len - 1 : ctx_len - 1 + tokens_per_item, :]
         gathered = item_lp.gather(dim=-1, index=tgt_t.unsqueeze(-1)).squeeze(-1)
@@ -356,12 +379,15 @@ def compute_multi_user_slate_logprobs(
     slates_per_user: Sequence[Sequence[Sequence[int]]],
     device: torch.device,
     max_batch_size: int = 128,
+    user_features_list: Sequence[Any] | None = None,
 ) -> List[torch.Tensor]:
     """Batch slate-level log-probs across multiple users grouped by clipped context length."""
     n_users = len(contexts)
     if n_users == 0:
         return []
 
+    uf_dim = int(getattr(model, "user_feat_dim", 0))
+    use_uf = user_features_list is not None and uf_dim > 0
     results: List[torch.Tensor | None] = [None] * n_users
     buckets: Dict[Tuple[int, int], List[Tuple[int, List[int], Sequence[Sequence[int]]]]] = {}
     for u_idx, (ctx_raw, slates) in enumerate(zip(contexts, slates_per_user)):
@@ -380,12 +406,20 @@ def compute_multi_user_slate_logprobs(
     for (ctx_len, n_slate), entries in buckets.items():
         all_inps: List[List[int]] = []
         all_tgts: List[List[int]] = []
+        all_ufs: List[np.ndarray] = []
         slices: List[Tuple[int, int, int]] = []
         for u_idx, ctx, slates in entries:
             s_start = len(all_inps)
+            u_feat = (
+                np.asarray(user_features_list[u_idx], dtype=np.float32)[:uf_dim]
+                if (use_uf and user_features_list is not None)
+                else None
+            )
             for st in slates:
                 all_inps.append(ctx + list(st)[:-1])
                 all_tgts.append(list(st))
+                if u_feat is not None:
+                    all_ufs.append(u_feat)
             slices.append((u_idx, s_start, len(all_inps)))
 
         chunk_lps: List[torch.Tensor] = []
@@ -393,7 +427,11 @@ def compute_multi_user_slate_logprobs(
             end = min(start + step_bs, len(all_inps))
             inp_t = torch.tensor(all_inps[start:end], dtype=torch.long, device=device)
             tgt_t = torch.tensor(all_tgts[start:end], dtype=torch.long, device=device)
-            logits, _ = model(inp_t)
+            if use_uf:
+                uf_t = torch.from_numpy(np.stack(all_ufs[start:end], axis=0)).to(device)
+                logits, _ = model(inp_t, user_features=uf_t)
+            else:
+                logits, _ = model(inp_t)
             log_probs = F.log_softmax(logits.float(), dim=-1)
             slate_lp = log_probs[:, ctx_len - 1 : ctx_len - 1 + n_slate, :]
             gathered = slate_lp.gather(dim=-1, index=tgt_t.unsqueeze(-1)).squeeze(-1)
@@ -413,12 +451,15 @@ def compute_multi_user_item_logprobs(
     device: torch.device,
     tokens_per_item: int = 5,
     max_batch_size: int = 256,
+    user_features_list: Sequence[Any] | None = None,
 ) -> List[torch.Tensor]:
     """Batch item-level log-probs across multiple users grouped by clipped context length with deduplication."""
     n_users = len(contexts)
     if n_users == 0:
         return []
 
+    uf_dim = int(getattr(model, "user_feat_dim", 0))
+    use_uf = user_features_list is not None and uf_dim > 0
     results: List[torch.Tensor | None] = [None] * n_users
     max_ctx = max(1, model.max_seq_len - tokens_per_item)
     buckets: Dict[int, List[Tuple[int, List[int], Sequence[Sequence[int]]]]] = {}
@@ -436,6 +477,7 @@ def compute_multi_user_item_logprobs(
     for ctx_len, entries in buckets.items():
         all_inps: List[List[int]] = []
         all_tgts: List[List[int]] = []
+        all_ufs: List[np.ndarray] = []
         user_maps: List[Tuple[int, int, List[List[int]]]] = []
 
         for u_idx, ctx, slates in entries:
@@ -448,6 +490,11 @@ def compute_multi_user_item_logprobs(
             base_offset = len(all_inps)
             item_to_local: Dict[Tuple[int, ...], int] = {}
             inv_indices: List[List[int]] = []
+            u_feat = (
+                np.asarray(user_features_list[u_idx], dtype=np.float32)[:uf_dim]
+                if (use_uf and user_features_list is not None)
+                else None
+            )
             for st in slates:
                 row_idx: List[int] = []
                 for k in range(k_items):
@@ -458,6 +505,8 @@ def compute_multi_user_item_logprobs(
                         item_to_local[toks] = loc
                         all_inps.append(ctx + list(toks)[:-1])
                         all_tgts.append(list(toks))
+                        if u_feat is not None:
+                            all_ufs.append(u_feat)
                     row_idx.append(loc)
                 inv_indices.append(row_idx)
             user_maps.append((u_idx, base_offset, inv_indices))
@@ -467,7 +516,11 @@ def compute_multi_user_item_logprobs(
             end = min(start + step_bs, len(all_inps))
             inp_t = torch.tensor(all_inps[start:end], dtype=torch.long, device=device)
             tgt_t = torch.tensor(all_tgts[start:end], dtype=torch.long, device=device)
-            logits, _ = model(inp_t)
+            if use_uf:
+                uf_t = torch.from_numpy(np.stack(all_ufs[start:end], axis=0)).to(device)
+                logits, _ = model(inp_t, user_features=uf_t)
+            else:
+                logits, _ = model(inp_t)
             log_probs = F.log_softmax(logits.float(), dim=-1)
             item_lp = log_probs[:, ctx_len - 1 : ctx_len - 1 + tokens_per_item, :]
             gathered = item_lp.gather(dim=-1, index=tgt_t.unsqueeze(-1)).squeeze(-1)
@@ -587,6 +640,7 @@ def sample_candidate_slates_batch(
     ad_slot_strategy: str = "fixed_interleave",
     prefill_batch_size: int = 64,
     max_rollout_streams: int = 1024,
+    user_features: np.ndarray | None = None,
 ) -> Dict[int, List[List[int]]]:
     """Sample `num_candidates` slates per user across multiple users via batched KV-cached GPU rollout."""
     model.eval()
@@ -596,6 +650,8 @@ def sample_candidate_slates_batch(
     org_oversample = max(top_k + 4, int(top_k * 1.5))
     streams_per_user = max(1, num_candidates * org_oversample)
     rollout_chunk = max(1, min(prefill_batch_size, max_rollout_streams // streams_per_user))
+    uf_dim = int(getattr(model, "user_feat_dim", 0))
+    use_uf = user_features is not None and uf_dim > 0
 
     by_len: Dict[int, List[Tuple[int, List[int]]]] = {}
     for uid, ctx in user_contexts.items():
@@ -608,7 +664,14 @@ def sample_candidate_slates_batch(
             chunk = entries[start : start + prefill_batch_size]
             batch_inp = torch.tensor([c for _, c in chunk], dtype=torch.long, device=dev)
             with amp_autocast_context(dev):
-                _, batch_kvs = model.forward_with_cache(batch_inp, past_kvs=None)
+                if use_uf and user_features is not None:
+                    uids_chunk = [uid for uid, _ in chunk]
+                    batch_uf = torch.from_numpy(
+                        np.asarray(user_features[uids_chunk, :uf_dim], dtype=np.float32)
+                    ).to(dev)
+                    _, batch_kvs = model.forward_with_cache(batch_inp, past_kvs=None, user_features=batch_uf)
+                else:
+                    _, batch_kvs = model.forward_with_cache(batch_inp, past_kvs=None)
 
             for r_start in range(0, len(chunk), rollout_chunk):
                 r_end = min(r_start + rollout_chunk, len(chunk))

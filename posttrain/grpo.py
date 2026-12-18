@@ -193,6 +193,11 @@ class GRPOTrainer(PostTrainerInterface):
         global_step = 0
         estimated_total_steps = max(1, num_epochs * max(1, len(train_users)))
         train_contexts = {uid: self.user_histories[uid] for uid in train_users}
+        uf_arr = (
+            getattr(self.reward_scorer, "user_features", None)
+            if int(getattr(self.policy, "user_feat_dim", 0)) > 0
+            else None
+        )
 
         for _epoch in range(num_epochs):
             slates_by_user = sample_candidate_slates_batch(
@@ -209,6 +214,7 @@ class GRPOTrainer(PostTrainerInterface):
                 device=self.device,
                 ad_slot_strategy=ad_slot_strategy,
                 prefill_batch_size=rollout_bs,
+                user_features=uf_arr,
             )
 
             valid_entries: List[Tuple[int, List[List[int]], List[List[int]]]] = []
@@ -241,22 +247,27 @@ class GRPOTrainer(PostTrainerInterface):
             # Batched old_logps & ref_logps across all valid users
             ctxs_list = [self.user_histories[uid] for uid, _, _ in valid_entries]
             toks_list = [st_list for _, _, st_list in valid_entries]
+            ufs_list = [uf_arr[uid] for uid, _, _ in valid_entries] if uf_arr is not None else None
             with torch.no_grad(), amp_autocast_context(self.device):
                 if credit_mode == "item_level":
                     old_lps_list = compute_multi_user_item_logprobs(
                         self.policy, ctxs_list, toks_list, self.device,
                         tokens_per_item=tokens_per_item, max_batch_size=logprob_bs,
+                        user_features_list=ufs_list,
                     )
                     ref_lps_list = compute_multi_user_item_logprobs(
                         self.ref_policy, ctxs_list, toks_list, self.device,
                         tokens_per_item=tokens_per_item, max_batch_size=logprob_bs,
+                        user_features_list=ufs_list,
                     )
                 else:
                     old_lps_list = compute_multi_user_slate_logprobs(
-                        self.policy, ctxs_list, toks_list, self.device, max_batch_size=logprob_bs,
+                        self.policy, ctxs_list, toks_list, self.device,
+                        max_batch_size=logprob_bs, user_features_list=ufs_list,
                     )
                     ref_lps_list = compute_multi_user_slate_logprobs(
-                        self.ref_policy, ctxs_list, toks_list, self.device, max_batch_size=logprob_bs,
+                        self.ref_policy, ctxs_list, toks_list, self.device,
+                        max_batch_size=logprob_bs, user_features_list=ufs_list,
                     )
 
             rollouts: List[Tuple[int, List[List[int]], torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, float | None]] = []
@@ -288,15 +299,18 @@ class GRPOTrainer(PostTrainerInterface):
                 chunk = rollouts[start : start + user_batch_size]
                 chunk_ctxs = [self.user_histories[r[0]] for r in chunk]
                 chunk_toks = [r[1] for r in chunk]
+                chunk_ufs = [uf_arr[r[0]] for r in chunk] if uf_arr is not None else None
                 with amp_autocast_context(self.device):
                     if credit_mode == "item_level":
                         new_lps_chunk = compute_multi_user_item_logprobs(
                             self.policy, chunk_ctxs, chunk_toks, self.device,
                             tokens_per_item=tokens_per_item, max_batch_size=logprob_bs,
+                            user_features_list=chunk_ufs,
                         )
                     else:
                         new_lps_chunk = compute_multi_user_slate_logprobs(
-                            self.policy, chunk_ctxs, chunk_toks, self.device, max_batch_size=logprob_bs,
+                            self.policy, chunk_ctxs, chunk_toks, self.device,
+                            max_batch_size=logprob_bs, user_features_list=chunk_ufs,
                         )
 
                     chunk_losses: List[torch.Tensor] = []

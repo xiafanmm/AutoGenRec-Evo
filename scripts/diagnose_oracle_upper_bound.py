@@ -20,7 +20,7 @@ from scipy.optimize import linear_sum_assignment
 from eval_locked.train_simulator import load_frozen_simulator
 from eval_locked.user_simulator import MultiTaskPLEUserSimulator, run_simulated_ab
 from models.genrec.model import GenRecDecoder
-from models.genrec.train_sft import _build_user_token_histories
+from models.genrec.train_sft import _build_user_token_histories, resolve_user_feat_dim
 from models.genrec.trie import SemanticIDTrie, _decode_branch_cached
 from models.rqvae.train_rqvae import AD_TOKEN_ID, BOS_TOKEN_ID, ORG_TOKEN_ID, PAD_TOKEN_ID
 from models.utils import amp_autocast_context, load_config, load_json, resolve_device, save_json, set_seed
@@ -299,16 +299,23 @@ def _extract_beam_pools(
     tokens_per_item: int,
     temperature: float,
     device: torch.device,
+    user_features: Optional[np.ndarray] = None,
 ) -> Tuple[List[List[int]], List[List[int]]]:
     """Decode Top-`beam_pool_size` organic and ad candidate pools per user from a GenRec checkpoint."""
     model.eval()
     max_ctx = max(1, model.max_seq_len - tokens_per_item)
+    uf_dim = int(getattr(model, "user_feat_dim", 0))
+    use_uf = user_features is not None and uf_dim > 0
     org_pools: List[List[int]] = []
     ad_pools: List[List[int]] = []
     for uid in user_ids:
         ctx = histories.get(uid, [BOS_TOKEN_ID])[-max_ctx:]
         ctx_t = torch.tensor([ctx], dtype=torch.long, device=device)
-        _, ctx_kvs = model.forward_with_cache(ctx_t, past_kvs=None)
+        if use_uf and user_features is not None:
+            uf_t = torch.from_numpy(np.asarray(user_features[uid : uid + 1, :uf_dim], dtype=np.float32)).to(device)
+            _, ctx_kvs = model.forward_with_cache(ctx_t, past_kvs=None, user_features=uf_t)
+        else:
+            _, ctx_kvs = model.forward_with_cache(ctx_t, past_kvs=None)
         org_cands = _decode_branch_cached(
             model, ctx_kvs, trie, ORG_TOKEN_ID, tokens_per_item, beam_pool_size, temperature, device
         )
@@ -452,6 +459,7 @@ def diagnose_oracle_upper_bound(
         histories = _build_user_token_histories(
             train_df, sid_payload["items"], max_history_items=int(cfg["data"].get("max_history_len", 16)), positive_only=True
         )
+        user_feat_dim = resolve_user_feat_dim(gcfg, user_features)
         model = GenRecDecoder(
             vocab_size=int(sid_payload["vocab_size"]),
             d_model=int(gcfg.get("d_model", 64)),
@@ -461,11 +469,13 @@ def diagnose_oracle_upper_bound(
             max_seq_len=int(gcfg.get("max_seq_len", 128)),
             dropout=float(gcfg.get("dropout", 0.1)),
             pad_token_id=PAD_TOKEN_ID,
+            user_feat_dim=user_feat_dim,
         ).to(device)
         model.load_state_dict(torch.load(ckpt, map_location=device, weights_only=True))
         b_org, b_ad = _extract_beam_pools(
             model, eval_users, histories, trie, int(beam_pool_size),
             int(sid_payload["tokens_per_item"]), float(gcfg.get("temperature", 1.0)), device,
+            user_features=user_features[:, :user_feat_dim] if user_feat_dim > 0 else None,
         )
         if all(len(o) >= top_k - len(best_layout) and len(a) >= len(best_layout) for o, a in zip(b_org, b_ad)):
             o3_recs, _o3_feasible = _solve_layout_recommendations(

@@ -112,15 +112,20 @@ class GenRecDecoder(nn.Module):
         max_seq_len: int = 128,
         dropout: float = 0.1,
         pad_token_id: int = 0,
+        user_feat_dim: int = 0,
     ) -> None:
         super().__init__()
         self.vocab_size = vocab_size
         self.d_model = d_model
         self.max_seq_len = max_seq_len
         self.pad_token_id = pad_token_id
+        self.user_feat_dim = max(0, int(user_feat_dim))
 
         self.token_emb = nn.Embedding(vocab_size, d_model, padding_idx=pad_token_id)
         self.pos_emb = nn.Embedding(max_seq_len, d_model)
+        self.user_proj = (
+            nn.Linear(self.user_feat_dim, d_model) if self.user_feat_dim > 0 else None
+        )
         self.drop = nn.Dropout(dropout)
         self.blocks = nn.ModuleList(
             [DecoderBlock(d_model, n_heads, d_ff, dropout) for _ in range(n_layers)]
@@ -144,10 +149,29 @@ class GenRecDecoder(nn.Module):
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
+    def _inject_user_bias(
+        self,
+        x: torch.Tensor,
+        user_features: Optional[torch.Tensor],
+        past_len: int = 0,
+    ) -> torch.Tensor:
+        """Project user side-features as conditional bias on token 0 (prefill only)."""
+        if self.user_proj is None or user_features is None or past_len != 0:
+            return x
+        uf = user_features.to(device=x.device, dtype=x.dtype)
+        if uf.ndim == 1:
+            uf = uf.unsqueeze(0)
+        if uf.shape[0] == 1 and x.shape[0] > 1:
+            uf = uf.expand(x.shape[0], -1)
+        u_bias = self.user_proj(uf).unsqueeze(1)  # (B, 1, D)
+        prefix = x[:, :1, :] + u_bias
+        return torch.cat([prefix, x[:, 1:, :]], dim=1) if x.shape[1] > 1 else prefix
+
     def forward_with_cache(
         self,
         input_ids: torch.Tensor,
         past_kvs: Optional[KVCache] = None,
+        user_features: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, KVCache]:
         """Incremental forward pass with KV-cache for fast autoregressive beam decoding."""
         bsz, seq_len = input_ids.shape
@@ -158,7 +182,9 @@ class GenRecDecoder(nn.Module):
             )
 
         pos = torch.arange(past_len, past_len + seq_len, device=input_ids.device).unsqueeze(0).expand(bsz, seq_len)
-        x = self.drop(self.token_emb(input_ids) + self.pos_emb(pos))
+        x = self.token_emb(input_ids) + self.pos_emb(pos)
+        x = self._inject_user_bias(x, user_features, past_len=past_len)
+        x = self.drop(x)
         new_kvs: KVCache = []
         for idx, block in enumerate(self.blocks):
             pkv = past_kvs[idx] if past_kvs is not None else None
@@ -169,7 +195,11 @@ class GenRecDecoder(nn.Module):
         return logits, new_kvs
 
     def forward(
-        self, input_ids: torch.Tensor, targets: Optional[torch.Tensor] = None
+        self,
+        input_ids: torch.Tensor,
+        targets: Optional[torch.Tensor] = None,
+        user_features: Optional[torch.Tensor] = None,
+        sample_weights: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         bsz, seq_len = input_ids.shape
         if seq_len > self.max_seq_len:
@@ -179,16 +209,30 @@ class GenRecDecoder(nn.Module):
             seq_len = self.max_seq_len
 
         pos = torch.arange(seq_len, device=input_ids.device).unsqueeze(0).expand(bsz, seq_len)
-        x = self.drop(self.token_emb(input_ids) + self.pos_emb(pos))
+        x = self.token_emb(input_ids) + self.pos_emb(pos)
+        x = self._inject_user_bias(x, user_features, past_len=0)
+        x = self.drop(x)
         for block in self.blocks:
             x, _ = block(x, past_kv=None, use_cache=False)
         logits = self.lm_head(self.norm(x))
 
         loss = None
         if targets is not None:
-            loss = F.cross_entropy(
-                logits.reshape(-1, self.vocab_size),
-                targets.reshape(-1),
-                ignore_index=self.pad_token_id,
-            )
+            if sample_weights is None:
+                loss = F.cross_entropy(
+                    logits.reshape(-1, self.vocab_size),
+                    targets.reshape(-1),
+                    ignore_index=self.pad_token_id,
+                )
+            else:
+                per_tok = F.cross_entropy(
+                    logits.reshape(-1, self.vocab_size),
+                    targets.reshape(-1),
+                    ignore_index=self.pad_token_id,
+                    reduction="none",
+                ).view(bsz, seq_len)
+                valid_mask = (targets != self.pad_token_id).float()
+                per_sample = (per_tok * valid_mask).sum(dim=1) / valid_mask.sum(dim=1).clamp_min(1.0)
+                w = sample_weights.to(device=logits.device, dtype=per_sample.dtype)
+                loss = (per_sample * w).sum() / w.sum().clamp_min(1e-6)
         return logits, loss
