@@ -76,7 +76,7 @@ class AutoResearchOrchestrator:
         self.llm = llm_client or (
             MockLLMClient(seed=int(self.cfg.get("seed", 42)), target_config_path=str(self.config_path))
             if mock_llm
-            else OpenAICompatibleLLMClient()
+            else OpenAICompatibleLLMClient(target_config_path=str(self.config_path))
         )
         self.memory = EpisodicMemory(self.runs_dir)
         self.skills = SkillLibrary(

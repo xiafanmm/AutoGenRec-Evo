@@ -1,0 +1,120 @@
+seed: 42
+device: "auto" # auto -> cuda on L4 / RTX 4090 (24GB safe)
+
+paths:
+  raw_data_dir: "data/raw/KuaiRand-Pure"
+  data_dir: "data/processed/kuairand_pure"
+  rqvae_dir: "artifacts/kuairand_4090/rqvae"
+  simulator_dir: "artifacts/kuairand_4090/simulator"
+  genrec_dir: "artifacts/kuairand_4090/genrec"
+  posttrain_dir: "artifacts/kuairand_v07_p2/posttrain"
+  baselines_dir: "artifacts/kuairand_4090/baselines"
+  runs_dir: "artifacts/kuairand_v07_p2/p2_runs"
+  p2_output_dir: "artifacts/kuairand_v07_p2/p2_ablation"
+  figures_dir: "reports/figures"
+
+data:
+  synthetic_smoke: false
+  item_feature_dim: 32
+  max_history_len: 32
+
+rqvae:
+  input_dim: 32
+  hidden_dim: 256
+  latent_dim: 64
+  num_layers: 3
+  codebook_size: 256
+  commitment_cost: 0.25
+  batch_size: 2048
+  epochs: 80
+  lr: 1.0e-3
+  kmeans_init: true
+
+simulator:
+  hidden_dim: 256
+  num_experts: 4
+  dropout: 0.1
+  batch_size: 4096
+  epochs: 15
+  lr: 1.0e-3
+  fatigue_alpha: 0.15
+  consecutive_ad_penalty: 0.20
+  utility_weights:
+    watch_time: 1.0
+    ecpm: 0.8
+    hate_penalty: 4.0
+  guardrails:
+    ad_ratio_min: 0.10
+    ad_ratio_max: 0.20
+    max_hate_rate_delta: 0.0
+  bootstrap_samples: 1000
+
+genrec:
+  # ~19.3M parameters: 8 layers, d_model=384, n_heads=6, d_ff=1536 (SwiGLU)
+  d_model: 384
+  n_heads: 6
+  n_layers: 8
+  d_ff: 1536
+  dropout: 0.1
+  max_seq_len: 256
+  batch_size: 384
+  grad_accum_steps: 1
+  epochs: 12
+  lr: 3.0e-4
+  weight_decay: 0.01
+  top_k: 10
+  beam_size: 24
+  temperature: 1.0
+  window_stride_items: 2
+  eval_batch_size: 128
+  target_ad_slots: 2
+  ad_slot_min: 1
+  ad_slot_max: 2
+  ad_slot_strategy: "fatigue_aware"
+  max_eval_users: 2000
+
+posttrain:
+  method: "grpo"
+  sft_ckpt: "artifacts/kuairand_4090/genrec/genrec_sft.pt"
+  lr: 1.0e-4
+  weight_decay: 0.01
+  epochs: 4
+  batch_size: 64
+  grad_accum_steps: 2 # L4 22.03 GiB safe: effective 16-user batch with peak < 16.5 GB
+  rollout_batch_size: 128
+  logprob_batch_size: 128
+  grpo_user_batch_size: 8
+  max_train_users: 2000
+  dpo_beta: 0.1
+  dpo_candidates_per_user: 6
+  grpo_credit_mode: "item_level"
+  grpo_group_size: 8
+  grpo_clip_eps: 0.2
+  grpo_kl_beta: 0.05
+  primal_dual_enabled: true
+  dual_lr: 5.0
+  dual_max: 20.0
+  sampling_temperature: 1.15
+  reward_weights:
+    watch_time: 1.0
+    ecpm: 0.8
+    hate_penalty: 4.0
+    ad_ratio_penalty: 2.0
+
+harness:
+  timeout_seconds: 1200
+  min_utility_gain: 0.0
+  git_anchor_ref: "v0.1-p0"
+  max_gpu_hours: 185.0
+  loop_detection_threshold: 3
+  top_k_memory_context: 6
+  skill_min_successes: 2
+  num_workers: 1
+  whitelist_prefixes:
+    - "configs/"
+    - "models/genrec/"
+    - "posttrain/"
+
+p2:
+  ablation_rounds: 8
+  seeds: [42, 1024, 2025]
