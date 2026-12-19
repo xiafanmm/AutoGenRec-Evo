@@ -1,7 +1,7 @@
-# AutoGenRec-Evo 演进账本（v0.1-p0 → v0.6.3-kuairand-verified）
+# AutoGenRec-Evo 演进账本（v0.1-p0 → v0.7.1-triple-track-verified）
 
-> 维护分支：`xiafanmm/迭代记录` ｜ 锚定基线：`v0.6.3-kuairand-verified`（Colab L4 真实 KuaiRand-Pure 3-Seed + Blind Judge B 全闭环 PASS） ｜ 评测完整性：`eval_locked/` 相对 `v0.1-p0` **零改动**。
-> 所有量化指标均严格摘自仓库实测报告（`reports/p{0,1,2}_eval_report.md`、`reports/v05_eval_report.md`、`reports/v06_full_eval_report.md`、`reports/infra_optimization_plan.md`、`reports/v06_overnight_summary.md`、`reports/win_5060ti_{kuairand,real_llm}_results.md`、`deploy/vram_budget_audit.md`）及 L4 实测原始 JSON。
+> 维护分支：`xiafanmm/迭代记录` ｜ 锚定基线：`v0.7.1-triple-track-verified`（Colab L4 真实 KuaiRand-Pure 三线实测全闭环 PASS） ｜ 评测完整性：`eval_locked/` 相对 `v0.1-p0` **零改动**。
+> 所有量化指标均严格摘自仓库实测报告（`reports/p{0,1,2}_eval_report.md`、`reports/v05_eval_report.md`、`reports/v06_full_eval_report.md`、`reports/v06_overnight_summary.md`、`reports/v07_full_eval_report.md`、`reports/v07_triple_track_report.md`、`reports/win_5060ti_{kuairand,real_llm}_results.md`、`deploy/vram_budget_audit.md`）及 L4 实测原始 JSON。
 
 ---
 
@@ -17,7 +17,9 @@
 | **`v0.5-ready`** | `9c8d087` / `38319b9` / `a0aeca4` | Code-Level Patch（`code_edits` AST 安全沙箱落盘与无残留回滚）+ 异构独立盲评裁判 B（`DCNv2-CrossNet+ResGLU`）+ 同预算多 Seed 对齐消融；Mac 侧开发与独立测评/线上显存双路验收 **PASS** | `35/35` | 显存审计 PASS：5060 Ti `≤5.5 GB` / 4090 `≤7.0 GB` |
 | **`v0.5.2-colab-t4-fix`** | `8bb04a6` / `54c8649` | 排除 T4 (`sm_75`) 软件仿真 `bf16` 并加固 Colab Cell 2/3 `pytest`；首次在 Colab NVIDIA L4 (`22.03 GiB`) 跑通真实 KuaiRand-Pure v0.5 P0→P2 与 Blind Judge B（$\rho=0.9000$） | `35/35` | L4 实测峰值 `7,414 MiB (7.24 GB)`，总耗时 `10,274.5s`（`7.79 CU`）；暴露 GPU 利用率 `13%~35%` 瓶颈 |
 | **`v0.6.2-infra-fast`** | `86aea06` / `2484169` / `13d16de` / `b6fe896` | 落地 v0.6 Step 0 Oracle + Iter-1 (`item_level` GRPO + `fatigue_aware` 槽位) + Iter-2 (`Primal-Dual` + W1~W3 闭环) + `tests/__init__.py` 防遮蔽 + 全链路 GPU 向量化 Trie/Rollout/Reward/LogProb + TF32/fused AdamW | `52/52` | L4 GPU 利用率飙升至 **`65.2%~86.9%`（峰值 `100%`）**；P0 压至 `953.7s`（Simulator `1.78×` 提速） |
-| **`v0.6.3-kuairand-verified`** | 见本分支提交 | 完成 L4 真实 KuaiRand-Pure Step 0 Oracle（`Oracle-1=32.2218`, `Oracle-2=36.6598`）+ Iter-1/2 A/B + Iter-3 3-Seed（`arm1` **`31.0166 ± 0.5236`**, `3/3` 全胜, Guardrails `3/3`）+ Blind Judge B（**$\rho=1.0000$**）+ 回填 `p1_kuairand_4090.yaml` L4 防 OOM 安全参数并科学止损 | `52/52` | L4 `item_level` 峰值稳控 **`15.48~15.66 GB`**（0 OOM）；全程实耗 **`13.65 CU / 100.00 CU`**（节余 `86.35 CU`） |
+| **`v0.6.3-kuairand-verified`** | `f4dd969` | 完成 L4 真实 KuaiRand-Pure Step 0 Oracle（`Oracle-1=32.2218`, `Oracle-2=36.6598`）+ Iter-1/2 A/B + Iter-3 3-Seed（`arm1` **`31.0166 ± 0.5236`**, `3/3` 全胜, Guardrails `3/3`）+ Blind Judge B（**$\rho=1.0000$**）+ 回填 `p1_kuairand_4090.yaml` L4 防 OOM 安全参数并科学止损 | `52/52` | L4 `item_level` 峰值稳控 **`15.48~15.66 GB`**（0 OOM）；全程实耗 **`13.65 CU / 100.00 CU`**（节余 `86.35 CU`） |
+| **`v0.7-ready`** | `f5e5e25` | 三线架构落地与独立终审 PASS（0 Blocker / 0 新增 Warning）：Track 1（4 层末层 Sinkhorn RQ-VAE + 用户特征/多目标 SFT 基座 + B1/W1/W2 闭环）、Track 2（4-Hook Gemini 客户端 + 密钥脱敏 + L4 安全 `p2_kuairand_v07_4090.yaml`）、Track 3（只读 `eval_shift/` 三场景漂移 + Head/Mid/Tail 分层与 `run_shift_recovery.py`） | `62/62` | Mac 侧审计 + 聚类 `N=7,583` 碰撞 `0.0659%`；全仓 `0` 密钥泄漏 |
+| **`v0.7.1-triple-track-verified`** | 见本分支提交 | Colab L4 真实 KuaiRand-Pure 三线实测归档：Track 1（碰撞 **`1.42%`**、SFT **`10.46`**、3-Seed **`32.07 ± 0.44`** / 最佳 **`32.47 > Oracle-1`**、Blind **$\rho=1.0000$**）、Track 2（真 Gemini 4-Hook KEEP **`32.2349`**、Blind **$\rho=0.9762$**、仅 `125.7k` tokens）、Track 3（3 漂移均值 **`+21.85`** 自恢复 + 诚实剖析 `tail_cov=0.0`）；上游回填修复 `run_p2_ablations.py` / `orchestrator.py` 白名单路径 bug + 补单测 | `63/63` | L4 全程峰值 `16.1~21.7 GB`（0 OOM，GPU 利用率 `75.6%~81.9%` / 峰值 `100%`）；三线实耗 **`40.71 CU`**，余额 **`945.64 CU`** |
 
 ---
 
@@ -74,6 +76,20 @@
 
 - **3-Seed 配对统计（`arm1 - arm0`, `seeds=[42, 1024, 2025]`）**：`Utility Δ = +1.7030 ± 0.5675`（`+2.3202 / +1.5851 / +1.2037`, **`3/3` 全胜**），`WatchTime Δ = +20.00 ± 6.05s`，`HateRate Δ = -0.000448 ± 0.000039`（`-26.1%`）；Blind Judge B（`DCNv2-CrossNet+ResGLU`, `isolated_from_rl=true`）跨 4 系统 **Spearman $\rho = 1.0000$**。
 
+### 2.4 跨版本演进总表（真实 KuaiRand-Pure：`v0.4 → v0.5 → v0.6 → v0.7`）
+
+| 维度 / 核心指标 | **`v0.4`** (5060 Ti 8G, 1-Seed) | **`v0.5.2`** (L4, 1-Seed) | **`v0.6.3`** (L4, 3-Seed) | **`v0.7.1`** (L4 三线实测) |
+| :--- | :---: | :---: | :---: | :---: |
+| RQ-VAE 碰撞率 / 利用率 | `4.59%` / `99.22%` (3L) | `4.59%` / `99.22%` (3L) | `4.59%` / `99.22%` (3L) | **`1.4242%` / `99.71%`** (4L 末层 Sinkhorn) |
+| GenRec-SFT 基座 Utility | `8.3005` | `8.8135` | `8.7279` | **`10.4627`** (`+19.9%` vs v0.6) |
+| 最优 GRPO / 演化单 Seed Utility | `28.3981` (`A3` 15r Gemini) | `27.0591` (`A3` 4r mock) | `31.6189` (`arm1`, `98.1%` Oracle-1) | **`32.4705`** (Track 1 s42, **`> Oracle-1=32.3210`**) / **`32.2349`** (Track 2 真 Gemini 4-Hook KEEP) |
+| 多 Seed GRPO Utility (`ddof=1`) | 1-Seed | 1-Seed | `31.0166 ± 0.5236` (3-Seed) | **`32.0710 ± 0.4380`** (Track 1 3-Seed, **`+1.0544`** vs v0.6, Guardrails `3/3`) |
+| `Oracle-3` (Beam 池重排上界) | — | — | `20.6627` (SFT) | `20.9955` (SFT) → **`36.0348`** (GRPO s42, **`98.3%` Oracle-2**) |
+| 独立异构 Blind Judge B ($\rho$) | — | `0.9000` (5 系统) | **`1.0000`** (4 系统) | **Track 1 `1.0000`** (6 系统) / **Track 2 `0.9762`** (8 系统) |
+| 真实 LLM 代码级进化 (`code_edits`) | Config-only (39r) | mock 2 次触发 | W1 AST 严格白名单 | **真 Gemini 4-Hook 联合改写 1 次 KEEP (`32.2349`, `+1.6883` vs `B2-GRPO`)**，仅 `125,698` tokens |
+| 分布漂移自恢复（Track 3） | — | — | — | 3 场景均值 **`+21.8535`**（`+24.11 / +24.44 / +17.01`）；诚实暴露 `tail_cov=0.0` 局限 |
+| L4 GPU 平均利用率 / 峰值显存 | 8G `4.4~7.8 GB` | `13%~35%` / `7.24 GB` | `65.2%~86.9%` / `15.66 GB` | **`75.6%~81.9%`** (峰值 `100%`) / `16.1~21.7 GB` (**0 OOM**) |
+
 ---
 
 ## 三、关键踩坑与质量门禁闭环记录（工程亮点）
@@ -92,15 +108,21 @@
 | **v0.6.2 (Infra)** | **L4 GPU 利用率仅 `13%~35%`（显存 7.24/22.03 GB）**：逐用户 Trie 解码触发 16,000 次 CUDA 同步；`B=1..10` 串行打分与更新 | `13d16de` / `b6fe896` 落地 GPU 向量化 Trie 解码、批量 rollout/reward、padding-free 多用户 logprob、TF32 + fused AdamW | L4 GPU 利用率跃升至 **`65.2%~86.9%`（峰值 `100%`）**，Simulator 提速 `1.78×`，`arm0` 单次全训+评测仅 `322.8s` |
 | **v0.6.2 (审计)** | **Oracle 极严约束 `lam=0` 静默回退 & W1~W3 缺陷**：二分上界不足致回退 `lam=0`；2D 冒烟缺失；W1 AST 黑名单可绕过；W2 `ddof=0`；W3 盲评口径错位 | `3108e0a` / `6f02d46` 指数倍增二分 + `_assign_min_hate()` 兜底 + W1 严格导入白名单 + W2 `ddof=1`/`None` 掩码 + W3 双口径盲评 | `reports/v06_full_eval_report.md` 终审 **0 Blocker / 0 新增 Warning**，W1 8/8 红队载荷 100% 拦截 |
 | **v0.6.3 (L4 OOM)** | **L4 (22.03 GiB) `item_level` GRPO 差 26 MiB OOM**：`grpo_user_batch_size=16, logprob_batch_size=256` 占满 `22.02/22.03 GiB` OOM；首次续跑因残余显存再报 `20 MiB` OOM | 清理内核并切换等价 16-user 有效批次 `grpo_user_batch_size=8, grad_accum_steps=2, logprob_batch_size=128` 断点续跑，并永久回填 `configs/p1_kuairand_4090.yaml` | 4 次 `item_level` L4 训练峰值稳在 **`15.48~15.66 GB`**（0 OOM），`52/52 pytest` 全绿 |
+| **v0.7 (Track 1 B1)** | **4 层全层 Sinkhorn 碰撞率反弹至 `9.69%`**（`04c966b`）：浅层均匀化破坏层级残差聚类 | `240c0f7` 改为默认 `sinkhorn_last_layer_only=True`（仅 Layer 3 启用 Sinkhorn），并同步闭合 W1 历史对齐与 W2 `user_feat_dim` 截断 | 聚类基准骤降 `147×` 至 `0.0659%`；真实 KuaiRand-Pure L4 实测 **`1.4242%`**（`-69.0%` vs v0.4/v0.6），`62/62` PASS |
+| **v0.7 (Track 2 Bug)** | **`run_p2_ablations.py` 真 LLM 提案 100% 被白名单误拒**（`f5e5e25`）：将 `artifacts/.../cfg_*.yaml` 传给 `OpenAICompatibleLLMClient` 作 `target_config_path` | 线上内存归一化绕过完成实测；`v0.7.1` 永久修复 `orchestrator.py`（`_normalize_target_config_path` + `target_config_path`）与 `run_p2_ablations.py` 并补回归单测 | **`63/63 pytest` 全绿**；真 LLM 提案 `target_file` 自动归一至受控白名单 `configs/...` |
+| **v0.7 (Track 3 诊断)** | **分布漂移恢复 `tail_cov=0.0` 且 `guardrail_recovery_rate=0.00%`** | 纯效用 GRPO 收敛至 Top-18~20 头部物品（100% Head）；且 `eval_shift/shifted_simulator.py` 中 `float32(0.2)=0.20000000298 > 0.2+1e-9` 致全组 `ad_ratio_ok=False` | 精确复现双根因并归档至 `reports/v07_triple_track_report.md`，列为 v0.8 显式长尾配额与 `float64` 容差修复靶点 |
 
 ---
 
-## 四、`v0.5` 与 `v0.6` 迭代追踪记录（`v0.6.3-kuairand-verified` 全闭环 PASS）
+## 四、`v0.5`、`v0.6` 与 `v0.7` 迭代追踪记录（`v0.7.1-triple-track-verified` 全闭环 PASS）
 
-> **当前里程碑状态（`v0.6.3-kuairand-verified`）**：已在 Colab NVIDIA L4 (`22.03 GiB`, `bf16`) 完成真实 KuaiRand-Pure 全链路验证（`v0.5.2` + `v0.6.2` Infra 加速 + Step 0 Oracle + Iter-1/2 A/B + Iter-3 3-Seed + Blind Judge B），`eval_locked/` 零改动，`52/52` pytest 全绿；单 Seed 最高 **`31.6189`**（达 `Oracle-1=32.2218` 的 **98.1%**），3-Seed 配对 **`+1.7030 ± 0.5675`（3/3 全胜，Guardrails 3/3）**，Blind Judge B **Spearman $\rho = 1.0000$**；全程实耗 **`13.65 CU / 100.00 CU`**，科学止损收口（详见 `reports/v06_overnight_summary.md`）。
+> **当前里程碑状态（`v0.7.1-triple-track-verified`）**：已完成 Colab NVIDIA L4 真实 KuaiRand-Pure 三线实测归档、上游 `run_p2_ablations.py` 路径白名单 bug 修复与 `63/63 pytest` 全绿验证（`eval_locked/` 零改动，全仓 `0` 密钥泄漏）。Track 1 达 **3-Seed `32.0710 ± 0.4380`**（最佳 **`32.4705 > Oracle-1=32.3210`**，Blind **$\rho=1.0000$**）；Track 2 真 Gemini 4-Hook 代码演化 **KEEP `32.2349`**（Blind **$\rho=0.9762$**，仅 `125.7k` tokens）；Track 3 三漂移场景均值 **`+21.8535`** 挽回并诚实剖析 `tail_cov=0.0` 局限；v0.7 全程实耗 **`40.71 CU`**，账户结余 **`945.64 CU`**（详见 `reports/v07_triple_track_report.md`）。
 
 | 迭代项 | 目标与关键改动 | 对应 Commit / Tag | 本地 Smoke 与安全/显存验证 | 真实 KuaiRand-Pure L4 实测结论 | 门禁与复验状态 |
 | :--- | :--- | :---: | :--- | :--- | :---: |
 | **`v0.5` 升级包** | Code-Level Patch（`code_edits` AST 沙箱）+ 异构 Blind Judge B + `fair_round` 同预算多 Seed + T4/L4 Colab 适配 | `9c8d087` / `54c8649` (`v0.5.2-colab-t4-fix`) | `35/35` pytest；13/13 AST 拦截；Smoke $\rho=0.7831$ | L4 全流程 `10,274.5s`（`7.24 GB`）：A3 `27.0591` > B2-GRPO `26.7146`，Blind Judge B **$\rho=0.9000$**，2 次 `code_edits` 真实触发 | `[x] L4实测PASS` `[x] ρ=0.9000` |
 | **`v0.6` Step 0 Oracle & Infra** | 30s 只读 Oracle 三级天花板诊断 + 全链路 GPU 向量化 Trie/Rollout/Reward/LogProb + TF32/fused AdamW | `e68a974` / `6f02d46` / `b6fe896` (`v0.6.2-infra-fast`) | `52/52` pytest；Oracle 极严约束修复 PASS；W1 8/8 拦截 | L4 利用率 **`65.2%~86.9%`（峰值 `100%`）**；`Oracle-1=32.2218`, `Oracle-2=36.6598` (`[7,9]`), 槽位空间 `+4.4379` | `[x] 52/52 pytest` `[x] 利用率86%` |
-| **`v0.6` Iter-1/2/3 & 止损归档** | `item_level` GRPO + 推理分布对齐 + `fatigue_aware` 槽位 + `Primal-Dual` + W2/W3 3-Seed 显著性与 Blind Judge B 终验 + 回填 L4 安全参数 | `3108e0a` / `v0.6.3-kuairand-verified` | `52/52` pytest；`eval_locked/` 0 改动；L4 安全参数峰值 `15.5 GB`（0 OOM） | `arm1` s42 **`31.6189`**（`Oracle-1` `98.1%`），3-Seed **`31.0166 ± 0.5236`**（vs `arm0` **`+1.7030 ± 0.5675`, 3/3 全胜**, Guardrails **`3/3` vs `0/3`**），Blind Judge B **$\rho=1.0000$**；实耗 **`13.65 CU / 100 CU`**，科学止损 | `[x] 3/3全胜` `[x] ρ=1.0000` `[x] 13.65 CU止损` |
+| **`v0.6` Iter-1/2/3 & 止损归档** | `item_level` GRPO + 推理分布对齐 + `fatigue_aware` 槽位 + `Primal-Dual` + W2/W3 3-Seed 显著性与 Blind Judge B 终验 + 回填 L4 安全参数 | `3108e0a` / `f4dd969` (`v0.6.3-kuairand-verified`) | `52/52` pytest；`eval_locked/` 0 改动；L4 安全参数峰值 `15.5 GB`（0 OOM） | `arm1` s42 **`31.6189`**（`Oracle-1` `98.1%`），3-Seed **`31.0166 ± 0.5236`**（vs `arm0` **`+1.7030 ± 0.5675`, 3/3 全胜**, Guardrails **`3/3` vs `0/3`**），Blind Judge B **$\rho=1.0000$**；实耗 **`13.65 CU / 100 CU`**，科学止损 | `[x] 3/3全胜` `[x] ρ=1.0000` `[x] 13.65 CU止损` |
+| **`v0.7` Track 1（4L Sinkhorn + 增强 SFT）** | 4 层末层 Sinkhorn RQ-VAE + 用户特征/多目标加权 SFT + 3-Seed GRPO + Oracle-3 + Blind Judge B | `04c966b` / `240c0f7` / `f5e5e25` (`v0.7-ready`) | `62/62` pytest；聚类碰撞 `0.0659%`；W1/W2 闭环 PASS | L4 碰撞 **`1.4242%`**（`-69%`），SFT **`10.4627`**（`+19.9%`），3-Seed GRPO **`32.0710 ± 0.4380`**（s42 **`32.4705 > Oracle-1=32.3210`**，`Oracle-3=36.0348`），Blind **$\rho=1.0000$** | `[x] 超越Oracle-1` `[x] ρ=1.0000` |
+| **`v0.7` Track 2（真 Gemini 4-Hook 演化）** | 4-Hook Gemini 客户端 + 密钥脱敏 + 2-Seed × 8r 四消融 + 上游 `run_p2_ablations.py` 白名单 bug 回填修复 | `37910ed` / `f5e5e25` / `v0.7.1-triple-track-verified` | `63/63` pytest；0 密钥泄漏；W1 AST 沙箱 100% 校验 | 真 `gemini-3.5-flash-lite` 96 请求 0 错误（`125,698` tokens）；4-Hook `code_edits` 1 次 **KEEP `32.2349`**（`+1.6883` vs `B2-GRPO`）；Blind **$\rho=0.9762$**；L4 利用率 `81.9%`（0 OOM） | `[x] 4-Hook KEEP` `[x] ρ=0.9762` `[x] 63/63 pytest` |
+| **`v0.7` Track 3（分布漂移自恢复）** | 只读 `eval_shift/` 三场景（`fatigue_2x`/`hate_spike_1.5x`/`longtail_boost`）+ Head/Mid/Tail 分层 + 在线 4 轮恢复 | `37910ed` / `f5e5e25` / `v0.7.1-triple-track-verified` | `eval_locked/` 0 改动；无漂移误差 `<1e-4`；单调性 PASS | 三场景均值 **`+21.8535`** 挽回（`+24.11/+24.44/+17.01`）；诚实披露头部塌缩（`tail_cov=0.0`）与 `eval_shift` `float32(0.2)` 精度边界，锚定 v0.8 长尾配额改进 | `[x] 均值+21.85` `[x] 局限诚实披露` |

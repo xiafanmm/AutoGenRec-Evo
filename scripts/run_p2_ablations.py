@@ -11,7 +11,6 @@ from typing import Any, Dict, List, Optional, Sequence
 import numpy as np
 import yaml
 
-from agent_harness.llm_client import MockLLMClient
 from agent_harness.orchestrator import AutoResearchOrchestrator
 from eval_judge_b.blind_judge import run_blind_judge_audit, train_blind_judge
 from models.baselines.ple_rerank import train_and_evaluate_ple_baseline
@@ -547,13 +546,10 @@ def run_p2_ablations(
                     config_path=seed_cfg_path,
                     ablation_mode=mode,
                     mock_llm=mock_llm,
-                    llm_client=(
-                        MockLLMClient(seed=int(s), target_config_path=str(config_path))
-                        if mock_llm
-                        else None
-                    ),
+                    llm_client=None,
                     dry_run_git=dry_run_git,
                     runs_dir_override=run_dir,
+                    target_config_path=config_path,
                 )
                 orch_sum = orch.run(num_rounds=n_rounds)
                 traj_p = Path(orch_sum["trajectory_path"])
