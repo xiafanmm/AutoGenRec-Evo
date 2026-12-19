@@ -8,7 +8,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 import torch
 
@@ -30,6 +30,22 @@ def _append_jsonl(path: Path, record: Dict[str, Any]) -> None:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
+def _normalize_target_config_path(
+    raw_path: str | Path, whitelist_prefixes: Sequence[str]
+) -> str:
+    """Resolve a controlled, relative, whitelist-compliant target_config_path for LLM prompts."""
+    p = Path(raw_path)
+    cand = p.as_posix().lstrip("./")
+    if p.is_absolute():
+        try:
+            cand = p.resolve().relative_to(Path.cwd().resolve()).as_posix()
+        except ValueError:
+            cand = ""
+    if cand and ".." not in Path(cand).parts and any(cand.startswith(pref) for pref in whitelist_prefixes):
+        return cand
+    return f"configs/{p.name}"
+
+
 class AutoResearchOrchestrator:
     """Coordinates Brainstorm -> Coding -> Evaluation -> Reflection with safety & budget guards."""
 
@@ -44,6 +60,7 @@ class AutoResearchOrchestrator:
         dry_run_git: bool = False,
         anchor_ref: Optional[str] = None,
         runs_dir_override: Optional[Path] = None,
+        target_config_path: Optional[str | Path] = None,
     ) -> None:
         if ablation_mode not in ("random", "no_reflection", "no_skill", "full"):
             raise ValueError(f"Invalid ablation_mode: {ablation_mode}")
@@ -73,10 +90,17 @@ class AutoResearchOrchestrator:
             float(g_cfg.get("ad_ratio_max", 0.20)),
         )
 
+        whitelist_prefixes = tuple(
+            hcfg.get("whitelist_prefixes", ["configs/", "models/genrec/", "posttrain/"])
+        )
+        self.target_config_path = _normalize_target_config_path(
+            target_config_path if target_config_path is not None else self.config_path,
+            whitelist_prefixes,
+        )
         self.llm = llm_client or (
-            MockLLMClient(seed=int(self.cfg.get("seed", 42)), target_config_path=str(self.config_path))
+            MockLLMClient(seed=int(self.cfg.get("seed", 42)), target_config_path=self.target_config_path)
             if mock_llm
-            else OpenAICompatibleLLMClient(target_config_path=str(self.config_path))
+            else OpenAICompatibleLLMClient(target_config_path=self.target_config_path)
         )
         self.memory = EpisodicMemory(self.runs_dir)
         self.skills = SkillLibrary(
@@ -87,11 +111,7 @@ class AutoResearchOrchestrator:
         self.brainstorm = BrainstormAgent(
             self.llm, top_k_context=int(hcfg.get("top_k_memory_context", 5))
         )
-        self.coding = CodingAgent(
-            whitelist_prefixes=tuple(
-                hcfg.get("whitelist_prefixes", ["configs/", "models/genrec/", "posttrain/"])
-            )
-        )
+        self.coding = CodingAgent(whitelist_prefixes=whitelist_prefixes)
         self.evaluator = EvaluationAgent(anchor_ref=self.anchor_ref)
         self.reflector = ReflectionAgent(self.llm)
 

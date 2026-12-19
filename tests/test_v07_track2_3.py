@@ -179,3 +179,59 @@ def test_p2_kuairand_v07_4090_l4_oom_safe_config() -> None:
     assert pcfg["grpo_credit_mode"] == "item_level"
     assert pcfg["primal_dual_enabled"] is True
     assert cfg["genrec"]["ad_slot_strategy"] == "fatigue_aware"
+
+
+def test_p2_ablations_real_llm_target_config_path_whitelisted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression test: run_p2_ablations per-seed cfg in artifacts/ must not break CodingAgent whitelist."""
+    from agent_harness.orchestrator import AutoResearchOrchestrator
+    from agent_harness.schemas import HypothesisCard
+    from scripts.run_p2_ablations import run_p2_ablations
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-dummy-gemini-key-for-unit-test")
+
+    captured: list[AutoResearchOrchestrator] = []
+
+    def _fake_run(self: AutoResearchOrchestrator, num_rounds: int = 1) -> Dict[str, Any]:
+        captured.append(self)
+        self.trajectory_path.parent.mkdir(parents=True, exist_ok=True)
+        self.trajectory_path.write_text("", encoding="utf-8")
+        return {
+            "trajectory_path": str(self.trajectory_path),
+            "skills_count": 0,
+            "gpu_hours_used": 0.0,
+        }
+
+    monkeypatch.setattr(AutoResearchOrchestrator, "run", _fake_run)
+
+    run_p2_ablations(
+        config_path="configs/p2_kuairand_v07_4090.yaml",
+        stages=["a3"],
+        seeds=[42],
+        ablation_rounds=1,
+        mock_llm=False,
+        dry_run_git=True,
+        output_dir=tmp_path / "artifacts_p2",
+    )
+
+    assert len(captured) == 1
+    orch = captured[0]
+    assert isinstance(orch.llm, OpenAICompatibleLLMClient)
+    assert orch.target_config_path == "configs/p2_kuairand_v07_4090.yaml"
+    assert orch.llm.target_config_path == "configs/p2_kuairand_v07_4090.yaml"
+    assert "configs/p2_kuairand_v07_4090.yaml" in orch.llm.build_system_prompt("full")
+    assert "cfg_a3_seed_42.yaml" not in orch.llm.build_system_prompt("full")
+
+    hyp = HypothesisCard(
+        hypothesis_id="h_regression",
+        title="Whitelisted target_file check",
+        category="posttrain",
+        motivation="Verify real-LLM proposal passes CodingAgent whitelist",
+        target_file=orch.llm.target_config_path,
+        config_overrides={"posttrain.grpo_kl_beta": 0.06},
+    )
+    plan, cand_path = orch.coding.prepare_patch(hyp, orch.cfg, tmp_path / "cand_run")
+    assert plan.validated is True, f"Unexpected validation errors: {plan.validation_errors}"
+    assert cand_path is not None and cand_path.exists()
