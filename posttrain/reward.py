@@ -9,7 +9,7 @@ import torch
 import torch.nn.functional as F
 
 from eval_locked.user_simulator import MultiTaskPLEUserSimulator
-from models.genrec.trie import SemanticIDTrie, _interleave_mix_slate
+from models.genrec.trie import SemanticIDTrie, _decode_learned_dynamic_chunk, _interleave_mix_slate
 from models.rqvae.train_rqvae import AD_TOKEN_ID, ORG_TOKEN_ID
 from models.utils import amp_autocast_context
 from posttrain.interfaces import RewardScorer
@@ -709,7 +709,9 @@ def sample_candidate_slates_batch(
     """Sample `num_candidates` slates per user across multiple users via batched KV-cached GPU rollout."""
     model.eval()
     dev = device or next(model.parameters()).device
-    max_ctx = max(1, model.max_seq_len - tokens_per_item)
+    is_dynamic = str(ad_slot_strategy) == "learned_dynamic"
+    ctx_reserve = top_k * tokens_per_item if is_dynamic else tokens_per_item
+    max_ctx = max(1, model.max_seq_len - ctx_reserve)
     ad_items_per_cand = max(ad_slot_max + 1, 3)
     org_oversample = max(top_k + 4, int(top_k * 1.5))
     streams_per_user = max(1, num_candidates * org_oversample)
@@ -742,13 +744,13 @@ def sample_candidate_slates_batch(
                     batch_uf = torch.from_numpy(
                         np.asarray(user_features[uids_chunk, :uf_dim], dtype=np.float32)
                     ).to(dev)
-                    _, batch_kvs = model.forward_with_cache(
+                    batch_logits, batch_kvs = model.forward_with_cache(
                         batch_inp, past_kvs=None, user_features=batch_uf, feedback_ids=batch_fb
                     )
                 elif batch_fb is not None:
-                    _, batch_kvs = model.forward_with_cache(batch_inp, past_kvs=None, feedback_ids=batch_fb)
+                    batch_logits, batch_kvs = model.forward_with_cache(batch_inp, past_kvs=None, feedback_ids=batch_fb)
                 else:
-                    _, batch_kvs = model.forward_with_cache(batch_inp, past_kvs=None)
+                    batch_logits, batch_kvs = model.forward_with_cache(batch_inp, past_kvs=None)
 
             for r_start in range(0, len(chunk), rollout_chunk):
                 r_end = min(r_start + rollout_chunk, len(chunk))
@@ -756,9 +758,29 @@ def sample_candidate_slates_batch(
                 if r_start == 0 and r_end == len(chunk):
                     sub_kvs = batch_kvs
                     sub_uf = batch_uf
+                    sub_logits = batch_logits
                 else:
                     sub_kvs = [(k[r_start:r_end], v[r_start:r_end]) for k, v in batch_kvs]
                     sub_uf = batch_uf[r_start:r_end] if batch_uf is not None else None
+                    sub_logits = batch_logits[r_start:r_end]
+
+                if is_dynamic:
+                    rep_logits = sub_logits.repeat_interleave(num_candidates, dim=0)
+                    rep_kvs = [
+                        (k.repeat_interleave(num_candidates, dim=0), v.repeat_interleave(num_candidates, dim=0))
+                        for k, v in sub_kvs
+                    ]
+                    rep_uf = sub_uf.repeat_interleave(num_candidates, dim=0) if sub_uf is not None else None
+                    dyn_all = _decode_learned_dynamic_chunk(
+                        model=model, init_logits=rep_logits, init_kvs=rep_kvs, trie=trie,
+                        top_k=top_k, beam_size=max(top_k + 2, 12), tokens_per_item=tokens_per_item,
+                        temperature=temperature, ad_slot_min=ad_slot_min, ad_slot_max=ad_slot_max,
+                        device=dev, stochastic=True, batch_user_features=rep_uf,
+                    )
+                    for u_i, (uid, _ctx) in enumerate(sub_chunk):
+                        u_slates = dyn_all[u_i * num_candidates : (u_i + 1) * num_candidates]
+                        results[uid] = [s for s in u_slates if len(s) == top_k]
+                    continue
 
                 org_batch = _sample_branch_batched_users(
                     model=model,

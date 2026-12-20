@@ -122,23 +122,57 @@ def assign_semantic_ids(
     return sid_payload, stats
 
 
-def train_rqvae_pipeline(cfg: Dict[str, Any]) -> Dict[str, Any]:
+def generate_random_id_codes(
+    num_items: int,
+    num_layers: int,
+    codebook_size: int,
+    seed: int = 42,
+) -> np.ndarray:
+    """Generate deterministic random L-layer codes preserving exact codebook geometry."""
+    rng = np.random.default_rng(int(seed))
+    return rng.integers(
+        0, max(1, int(codebook_size)), size=(int(num_items), int(num_layers)), dtype=np.int64
+    )
+
+
+def train_rqvae_pipeline(
+    cfg: Dict[str, Any],
+    random_id_ablation: bool = False,
+    output_dir: str | Path | None = None,
+) -> Dict[str, Any]:
     seed = int(cfg.get("seed", 42))
     set_seed(seed)
     device = resolve_device(cfg.get("device", "auto"))
     configure_cuda_perf(device)
 
     data_dir = Path(cfg["paths"]["data_dir"])
-    rq_dir = Path(cfg["paths"]["rqvae_dir"])
+    rq_dir = Path(output_dir or cfg["paths"]["rqvae_dir"])
     rq_dir.mkdir(parents=True, exist_ok=True)
 
-    item_features = np.load(data_dir / "item_features.npy").astype(np.float32)
     items_df = pd.read_csv(data_dir / "items.csv")
     video_types = items_df["video_type"].tolist()
 
     rcfg = cfg["rqvae"]
     codebook_size = int(rcfg.get("codebook_size", 16))
     num_layers = int(rcfg.get("num_layers", rcfg.get("num_levels", 3)))
+    use_random_id = bool(random_id_ablation or rcfg.get("random_id_ablation", False))
+
+    if use_random_id:
+        codes = generate_random_id_codes(len(video_types), num_layers, codebook_size, seed=seed)
+        sid_payload, stats = assign_semantic_ids(codes, video_types, codebook_size)
+        sid_payload["id_mode"] = "random_id_ablation"
+        sid_payload["random_id_ablation"] = True
+        stats["id_mode"] = "random_id_ablation"
+        stats["random_id_ablation"] = True
+        stats["device"] = str(device)
+        stats["epochs"] = 0
+        stats["final_loss"] = 0.0
+        stats["final_recon_mse"] = 0.0
+        save_json(sid_payload, rq_dir / "semantic_ids.json")
+        save_json(stats, rq_dir / "rqvae_report.json")
+        return stats
+
+    item_features = np.load(data_dir / "item_features.npy").astype(np.float32)
     use_sinkhorn = bool(rcfg.get("use_sinkhorn", False))
     sinkhorn_eps = float(rcfg.get("sinkhorn_eps", 0.05))
     sinkhorn_iters = int(rcfg.get("sinkhorn_iters", 3))
@@ -197,6 +231,10 @@ def train_rqvae_pipeline(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
     codes = model.encode_codes(x_all)
     sid_payload, stats = assign_semantic_ids(codes, video_types, codebook_size)
+    sid_payload["id_mode"] = "semantic_rqvae"
+    sid_payload["random_id_ablation"] = False
+    stats["id_mode"] = "semantic_rqvae"
+    stats["random_id_ablation"] = False
     stats["use_sinkhorn"] = use_sinkhorn
     stats["sinkhorn_last_layer_only"] = sinkhorn_last_layer_only
     stats["sinkhorn_eps"] = sinkhorn_eps
@@ -215,11 +253,21 @@ def train_rqvae_pipeline(cfg: Dict[str, Any]) -> Dict[str, Any]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train 3-layer RQ-VAE and export Semantic IDs.")
     parser.add_argument("--config", type=str, required=True)
+    parser.add_argument(
+        "--random-id-ablation",
+        action="store_true",
+        help="Replace RQ-VAE semantic IDs with deterministic random IDs of identical vocabulary geometry.",
+    )
+    parser.add_argument("--output-dir", type=str, default=None)
     args = parser.parse_args()
     cfg = load_config(args.config)
-    stats = train_rqvae_pipeline(cfg)
+    stats = train_rqvae_pipeline(
+        cfg,
+        random_id_ablation=bool(args.random_id_ablation),
+        output_dir=args.output_dir,
+    )
     print(
-        f"[rqvae] Done: mean_utilization={stats['mean_codebook_utilization']:.3f}, "
+        f"[rqvae:{stats['id_mode']}] Done: mean_utilization={stats['mean_codebook_utilization']:.3f}, "
         f"raw_collision_rate={stats['raw_collision_rate']:.3f}, "
         f"recon_mse={stats['final_recon_mse']:.4f}"
     )

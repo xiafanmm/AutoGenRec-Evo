@@ -18,6 +18,7 @@ class PostTrainConfig:
     lr: float = 1e-4
     epochs: int = 3
     credit_mode: str = "slate_level"  # "slate_level" | "item_level"
+    lcb_beta: float = 0.0  # Pessimistic ensemble LCB penalty (0.0 = risk-neutral)
 
 
 class RewardScorer(ABC):

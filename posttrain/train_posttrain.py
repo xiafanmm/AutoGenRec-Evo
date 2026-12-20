@@ -24,6 +24,11 @@ from models.genrec.trie import SemanticIDTrie, trie_constrained_mix_decode_batch
 from models.rqvae.train_rqvae import BOS_TOKEN_ID, PAD_TOKEN_ID
 from models.utils import configure_cuda_perf, load_config, load_json, resolve_device, save_json, set_seed
 from posttrain.dpo import DPOTrainer
+from posttrain.ensemble_lcb import (
+    EnsembleLCBRewardScorer,
+    load_ensemble_simulators,
+    train_ensemble_simulators,
+)
 from posttrain.grpo import GRPOTrainer
 from posttrain.interfaces import PostTrainConfig
 from posttrain.reward import SimulatorRewardScorer
@@ -104,15 +109,50 @@ def run_posttrain(
     model.load_state_dict(torch.load(sft_ckpt, map_location=device, weights_only=True))
 
     simulator = load_frozen_simulator(sim_dir / "user_simulator.pt", device=device)
-    scorer = SimulatorRewardScorer(
-        simulator=simulator,
-        user_features=user_features,
-        item_features=item_features,
-        item_is_ad=item_is_ad,
-        sim_cfg=cfg["simulator"],
-        reward_weights=pcfg.get("reward_weights"),
-        device=device,
-    )
+    lcb_beta = float(pcfg.get("lcb_beta", 0.0))
+    use_ensemble_lcb = bool(pcfg.get("use_ensemble_lcb", False)) or lcb_beta > 0.0
+    if use_ensemble_lcb:
+        ens_dir = Path(pcfg.get("ensemble_dir", Path(cfg["paths"].get("posttrain_dir", "artifacts/posttrain")) / "ensemble_sim"))
+        ens_ckpt = ens_dir / "ensemble_simulators.pt"
+        if ens_ckpt.exists():
+            ens_models, _ = load_ensemble_simulators(ens_ckpt, device=device)
+        else:
+            scfg = cfg["simulator"]
+            ens_models, _ = train_ensemble_simulators(
+                train_df=train_df,
+                user_features=user_features,
+                item_features=item_features,
+                device=device,
+                num_members=int(pcfg.get("ensemble_k", 5)),
+                hidden_dim=int(scfg.get("hidden_dim", 64)),
+                num_experts=int(scfg.get("num_experts", 2)),
+                dropout=float(scfg.get("dropout", 0.1)),
+                epochs=int(pcfg.get("ensemble_epochs", scfg.get("epochs", 6))),
+                batch_size=int(scfg.get("batch_size", 128)),
+                lr=float(scfg.get("lr", 2e-3)),
+                seed=seed,
+                output_dir=ens_dir,
+            )
+        scorer = EnsembleLCBRewardScorer(
+            simulators=ens_models,
+            user_features=user_features,
+            item_features=item_features,
+            item_is_ad=item_is_ad,
+            sim_cfg=cfg["simulator"],
+            reward_weights=pcfg.get("reward_weights"),
+            lcb_beta=lcb_beta,
+            device=device,
+        )
+    else:
+        scorer = SimulatorRewardScorer(
+            simulator=simulator,
+            user_features=user_features,
+            item_features=item_features,
+            item_is_ad=item_is_ad,
+            sim_cfg=cfg["simulator"],
+            reward_weights=pcfg.get("reward_weights"),
+            device=device,
+        )
 
     pt_cfg = PostTrainConfig(
         algorithm=algo,
@@ -122,6 +162,7 @@ def run_posttrain(
         lr=float(pcfg.get("lr", 3e-4)),
         epochs=int(pcfg.get("epochs", 2)),
         credit_mode=str(pcfg.get("grpo_credit_mode", "slate_level")),
+        lcb_beta=lcb_beta,
     )
 
     if algo == "dpo":
@@ -173,6 +214,7 @@ def run_posttrain(
         device=device,
         prefill_batch_size=int(gcfg.get("eval_batch_size", 64)),
         ad_slot_strategy=str(gcfg.get("ad_slot_strategy", "fixed_interleave")),
+        slot_mode=gcfg.get("slot_mode"),
         user_features=user_features[:, :user_feat_dim] if user_feat_dim > 0 else None,
         tail_item_mask=(item_tiers == 2) if item_tiers is not None else None,
         tail_boost=tail_boost,
