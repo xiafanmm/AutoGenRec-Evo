@@ -270,6 +270,7 @@ def run_tts_scaling_benchmark(
         ad_slot_strategy=ad_strat,
         lambda_tts=float(verifier_meta["lambda_tts"]),
         tau_hate=float(verifier_meta["tau_hate"]),
+        tau_ratio=float(verifier_meta.get("tau_ratio", 1.0)),
         ad_ratio_bounds=(float(g_cfg.get("ad_ratio_min", 0.10)), float(g_cfg.get("ad_ratio_max", 0.20))),
         device=device,
         include_greedy_anchor=True,
@@ -290,16 +291,17 @@ def run_tts_scaling_benchmark(
         blind_judge, bj_meta = train_blind_judge(cfg, output_dir=bj_dir)
 
     sorted_ns = sorted({max(1, int(n)) for n in n_list})
+    nested_decoded = decoder.decode_nested_scaling_curve(
+        user_contexts=eval_contexts,
+        n_list=sorted_ns,
+        prefill_batch_size=int(gcfg.get("eval_batch_size", 64)),
+        seed=seed,
+    )
     curve: List[Dict[str, Any]] = []
     ref_hate = baseline_hate_rate
 
     for n_val in sorted_ns:
-        recs, decode_stats = decoder.decode_batch(
-            user_contexts=eval_contexts,
-            num_candidates=n_val,
-            prefill_batch_size=int(gcfg.get("eval_batch_size", 64)),
-            seed=seed,
-        )
+        recs, decode_stats = nested_decoded[n_val]
         save_json({str(k): v for k, v in recs.items()}, tts_dir / f"recs_N{n_val}.json")
         off = compute_offline_metrics(recommendations=recs, test_df=test_df, rand_df=rand_df, k=top_k)
         sim_ab = run_simulated_ab(
@@ -337,7 +339,7 @@ def run_tts_scaling_benchmark(
 
     prim_u = [float(row["simulated_ab"]["composite_utility"]) for row in curve]
     blind_u = [float(row["blind_judge_b"]["blind_utility"]) for row in curve]
-    rho = compute_spearman_rank_correlation(prim_u, blind_u) if len(curve) >= 2 else 1.0
+    rho = compute_spearman_rank_correlation(prim_u, blind_u) if len(curve) >= 2 else None
     u_n1 = prim_u[0] if prim_u else 0.0
     best_row = max(curve, key=lambda r: r["simulated_ab"]["composite_utility"]) if curve else {}
     return {
@@ -361,15 +363,17 @@ def run_tts_scaling_benchmark(
 
 def format_tts_markdown(report: Dict[str, Any]) -> str:
     v = report["verifier"]
+    rho = report.get("spearman_rho_primary_vs_blind")
+    rho_str = f"{rho:.4f}" if rho is not None else "N/A"
     lines = [
         "# Pillar B1 — Rec-Test-Time Scaling (Best-of-N) Report",
         "",
         f"- **Policy Checkpoint**: `{report['policy_checkpoint']}`",
         f"- **Eval Users**: `{report['num_eval_users']}` | **Verifier**: `{v['arch']}` (`{v['num_params']:,}` params)",
         f"- **Zero Test Leakage**: `{v['zero_test_leakage']}` (files read: `{', '.join(v['files_read'])}`)",
-        f"- **Val-Calibrated Guardrails**: `lambda_tts={v['lambda_tts']}`, `tau_hate={v['tau_hate']}`",
+        f"- **Val-Calibrated Guardrails**: `lambda_tts={v['lambda_tts']}`, `tau_hate={v['tau_hate']}`, `tau_ratio={v.get('tau_ratio', 1.0)}`",
         f"- **Best Utility**: `{report['best_utility']}` at `N={report['best_n']}` (`{report['utility_gain_vs_n1']:+.4f}` vs `N=1`)",
-        f"- **Blind Judge B Rank Correlation**: `Spearman rho = {report['spearman_rho_primary_vs_blind']:.4f}`",
+        f"- **Blind Judge B Rank Correlation**: `Spearman rho = {rho_str}`",
         "",
         "| N | Utility | WatchTime | eCPM | HateRate | AdRatio | Guardrails | Blind Utility | Mean ms/u | P95 ms/u |",
         "|---:|---:|---:|---:|---:|---:|:---:|---:|---:|---:|",
@@ -435,10 +439,15 @@ def main() -> None:
     json_path.parent.mkdir(parents=True, exist_ok=True)
     save_json(report, json_path)
     md_path.write_text(format_tts_markdown(report), encoding="utf-8")
+    rho_s = (
+        f"{report['spearman_rho_primary_vs_blind']:.4f}"
+        if report["spearman_rho_primary_vs_blind"] is not None
+        else "N/A"
+    )
     print(
         f"[v10_tts_scaling] N={report['n_list']} | N=1 Utility={report['baseline_utility_n1']:.4f} "
         f"-> Best(N={report['best_n']})={report['best_utility']:.4f} ({report['utility_gain_vs_n1']:+.4f}) "
-        f"| Blind rho={report['spearman_rho_primary_vs_blind']:.4f} -> {json_path}"
+        f"| Blind rho={rho_s} -> {json_path}"
     )
 
 

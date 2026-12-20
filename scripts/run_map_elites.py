@@ -37,7 +37,7 @@ from eval_judge_b.blind_judge import (
 )
 from eval_locked.train_simulator import load_frozen_simulator, train_and_freeze_simulator
 from eval_locked.user_simulator import run_simulated_ab
-from eval_shift.shifted_simulator import compute_item_exposure_tiers, compute_tiered_metrics
+from eval_shift.shifted_simulator import ShiftedRewardScorer, compute_item_exposure_tiers, compute_tiered_metrics
 from models.genrec.model import GenRecDecoder
 from models.genrec.train_sft import (
     _build_user_token_histories,
@@ -159,17 +159,18 @@ def _eval_recs_with_tail(
     )
     uids = sorted(recs.keys())
     slates = [recs[u] for u in uids]
-    scorer = SimulatorRewardScorer(
+    scorer = ShiftedRewardScorer(
         simulator=simulator,
         user_features=user_features,
         item_features=item_features,
         item_is_ad=item_is_ad,
         sim_cfg=sim_cfg,
+        scenario="none",
         reward_weights={**sim_cfg.get("utility_weights", {}), "ad_ratio_penalty": 0.0},
         device=device,
     )
-    item_utils, item_hates, _ = scorer.score_slates_per_item(uids, slates)
-    tiered = compute_tiered_metrics(slates, item_utils, item_utils, item_hates, item_tiers)
+    det = scorer.score_slates_detailed(uids, slates)
+    tiered = compute_tiered_metrics(slates, det["item_util"], det["eff_play"], det["eff_hate"], item_tiers)
     return {
         "utility": float(sim_ab["simulated_ab"]["composite_utility"]),
         "watch_time": float(sim_ab["simulated_ab"]["sim_watch_time"]),
@@ -411,7 +412,7 @@ def run_map_elites_benchmark(
             [p["primary_utility"] for p in pareto_blind], [p["blind_utility"] for p in pareto_blind]
         )
         if len(pareto_blind) >= 2
-        else 1.0
+        else None
     )
 
     best_diff = ""
@@ -452,6 +453,8 @@ def run_map_elites_benchmark(
 
 def format_map_elites_markdown(report: Dict[str, Any]) -> str:
     agg = report["aggregate"]
+    bj_rho = report["blind_judge_b_pareto"].get("spearman_rho")
+    bj_rho_str = f"{bj_rho:.4f}" if bj_rho is not None else "N/A"
     lines = [
         "# Pillar A — MAP-Elites 2D Quality-Diversity Evolution Report",
         "",
@@ -459,7 +462,7 @@ def format_map_elites_markdown(report: Dict[str, Any]) -> str:
         f"- **Ref Point**: `{report['ref_point']}` | **SFT Anchor**: `U={report['sft_anchor']['utility']:.4f}, TailCov={report['sft_anchor']['tail_cov']:.4f}`",
         f"- **2D Hypervolume**: Single-Chain=`{agg['single_chain_hv_mean']:.4f}` vs MAP-Elites=`{agg['map_elites_hv_mean']:.4f}`",
         f"- **Max TailCov@10**: Single-Chain=`{agg['single_chain_max_tail_cov_mean']:.4f}` vs MAP-Elites=`{agg['map_elites_max_tail_cov_mean']:.4f}`",
-        f"- **Blind Judge B Pareto Rho**: `{report['blind_judge_b_pareto']['spearman_rho']:.4f}`",
+        f"- **Blind Judge B Pareto Rho**: `{bj_rho_str}`",
         "",
         "## 5x5 MAP-Elites Archive Heatmap (Utility / TailCov@10)",
         "",
