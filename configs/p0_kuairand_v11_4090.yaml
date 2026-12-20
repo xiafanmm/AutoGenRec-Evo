@@ -1,0 +1,86 @@
+seed: 42
+device: "auto" # auto -> cuda on L4 / RTX 4090 (24GB safe)
+
+paths:
+  raw_data_dir: "data/raw/KuaiRand-Pure"
+  data_dir: "data/processed/kuairand_pure"
+  rqvae_dir: "artifacts/kuairand_v07_4090/rqvae" # Reuse frozen 4L Sinkhorn codebook (99.71% util)
+  simulator_dir: "artifacts/kuairand_4090/simulator" # Reuse frozen locked PLE simulator
+  genrec_dir: "artifacts/kuairand_v11_4090/genrec"
+  runs_dir: "artifacts/kuairand_v11_4090/runs"
+
+data:
+  synthetic_smoke: false
+  item_feature_dim: 32
+  max_history_len: 48
+
+rqvae:
+  input_dim: 32
+  hidden_dim: 256
+  latent_dim: 64
+  num_layers: 4
+  codebook_size: 256
+  commitment_cost: 0.25
+  use_sinkhorn: true
+  sinkhorn_last_layer_only: true
+  sinkhorn_eps: 0.05
+  sinkhorn_iters: 3
+  batch_size: 2048
+  epochs: 80
+  lr: 1.0e-3
+  kmeans_init: true
+
+simulator:
+  hidden_dim: 256
+  num_experts: 4
+  dropout: 0.1
+  batch_size: 4096
+  epochs: 15
+  lr: 1.0e-3
+  fatigue_alpha: 0.15
+  consecutive_ad_penalty: 0.20
+  utility_weights:
+    watch_time: 1.0
+    ecpm: 0.8
+    hate_penalty: 4.0
+  guardrails:
+    ad_ratio_min: 0.10
+    ad_ratio_max: 0.20
+    max_hate_rate_delta: 0.0
+  bootstrap_samples: 1000
+
+genrec:
+  # ~19.45M parameters (v1.0 19.41M + <0.3% PEPNet Gate NU + 3-token feedback embedding)
+  d_model: 384
+  n_heads: 6
+  n_layers: 8
+  d_ff: 1536
+  dropout: 0.1
+  max_seq_len: 320
+  use_user_features: true
+  user_feat_dim: 16
+  # v1.1 Pack 2 upgrades (all config-gated, default false in v1.0)
+  use_pepnet_gate: true
+  use_dual_feedback_tokens: true
+  use_d2q_deconfound: true
+  d2q_num_buckets: 8
+  sft_sampling_mode: "multi_objective"
+  batch_size: 128 # L4 24GB safe micro-batch (eff_bs = 512 with grad_accum=4)
+  grad_accum_steps: 4
+  epochs: 12
+  lr: 3.0e-4
+  weight_decay: 0.01
+  top_k: 10
+  beam_size: 24
+  temperature: 1.0
+  window_stride_items: 2
+  eval_batch_size: 128
+  target_ad_slots: 2
+  ad_slot_min: 1
+  ad_slot_max: 2
+  ad_slot_strategy: "fatigue_aware"
+  max_eval_users: 2000
+
+harness:
+  timeout_seconds: 900
+  min_utility_gain: 0.0

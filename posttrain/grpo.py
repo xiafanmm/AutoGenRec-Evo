@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 from typing import Any, Dict, List, Tuple
 
 import torch
@@ -55,6 +56,75 @@ def _apply_tail_diversity_bonus(
     if out.shape != item_tiers_t.shape or not torch.isfinite(out).all():
         raise ValueError("evolvable_strategy.compute_tail_diversity_bonus returned invalid tensor")
     return out
+
+
+class AntiWindupPIDController:
+    """Discrete Anti-Windup PID controller for Lagrangian dual guardrail multiplier (#6)."""
+
+    def __init__(
+        self,
+        kp: float = 5.0,
+        ki: float = 1.5,
+        kd: float = 2.5,
+        init_lam: float = 0.0,
+        min_lam: float = 0.0,
+        max_lam: float = 20.0,
+        integral_min: float = -2.0,
+        integral_max: float | None = None,
+    ) -> None:
+        self.kp = max(0.0, float(kp))
+        self.ki = max(0.0, float(ki))
+        self.kd = max(0.0, float(kd))
+        self.base_lam = max(float(min_lam), min(float(max_lam), float(init_lam)))
+        self.min_lam = float(min_lam)
+        self.max_lam = float(max_lam)
+        self.integral_min = float(integral_min)
+        if integral_max is None:
+            self.integral_max = self.max_lam / max(self.ki, 1e-6) if self.ki > 0.0 else 0.0
+        else:
+            self.integral_max = float(integral_max)
+        self.integral: float = 0.0
+        self.prev_error: float | None = None
+        self.lam: float = self.base_lam
+        self.steps: int = 0
+
+    def update(self, batch_hate: float, target_hate: float) -> float:
+        bh, th = float(batch_hate), float(target_hate)
+        if not (math.isfinite(bh) and math.isfinite(th)):
+            return self.lam
+        err = bh - th
+        deriv = 0.0 if self.prev_error is None else (err - self.prev_error)
+        cand_int = max(self.integral_min, min(self.integral_max, self.integral + err))
+        raw_out = self.base_lam + self.kp * err + self.ki * cand_int + self.kd * deriv
+
+        # Standard conditional integration (Anti-Windup): freeze integrator on same-sign saturation
+        # and clamp output directly to the saturated bound so output stays strictly monotonic.
+        if raw_out >= self.max_lam:
+            if err <= 0.0:
+                self.integral = cand_int
+            self.lam = self.max_lam
+        elif raw_out <= self.min_lam:
+            if err >= 0.0:
+                self.integral = cand_int
+            self.lam = self.min_lam
+        else:
+            self.integral = cand_int
+            self.lam = float(raw_out)
+
+        self.prev_error = err
+        self.steps += 1
+        return self.lam
+
+    def state_dict(self) -> Dict[str, float | int | None]:
+        return {
+            "kp": self.kp,
+            "ki": self.ki,
+            "kd": self.kd,
+            "lam": round(self.lam, 6),
+            "integral": round(self.integral, 6),
+            "prev_error": round(self.prev_error, 6) if self.prev_error is not None else None,
+            "steps": self.steps,
+        }
 
 
 def _update_dual_multiplier(
@@ -146,6 +216,7 @@ class GRPOTrainer(PostTrainerInterface):
         user_histories: Dict[int, List[int]],
         device: torch.device,
         cfg: Dict[str, Any],
+        user_feedback_histories: Dict[int, List[int]] | None = None,
     ) -> None:
         self.policy = policy.to(device)
         self.ref_policy = copy.deepcopy(policy).to(device).eval()
@@ -155,6 +226,7 @@ class GRPOTrainer(PostTrainerInterface):
         self.trie = trie
         self.sid_items = sid_items
         self.user_histories = user_histories
+        self.user_feedback_histories = user_feedback_histories
         self.device = device
         self.cfg = cfg
 
@@ -185,7 +257,27 @@ class GRPOTrainer(PostTrainerInterface):
         )
         dual_lr = float(pcfg.get("dual_lr", 5.0))
         dual_max = float(pcfg.get("dual_max", 20.0))
-        hate_lambda = max(0.0, float(pcfg.get("dual_init", 0.0))) if primal_dual else 0.0
+        dual_init = max(0.0, float(pcfg.get("dual_init", 0.0)))
+        hate_lambda = dual_init if primal_dual else 0.0
+        use_pid_dual = bool(pcfg.get("use_pid_dual", False))
+        pid_ctrl = (
+            AntiWindupPIDController(
+                kp=float(pcfg.get("pid_kp", dual_lr)),
+                ki=float(pcfg.get("pid_ki", max(0.5, dual_lr * 0.35))),
+                kd=float(pcfg.get("pid_kd", max(0.5, dual_lr * 0.5))),
+                init_lam=dual_init,
+                min_lam=0.0,
+                max_lam=dual_max,
+                integral_min=float(pcfg.get("pid_integral_min", -2.0)),
+                integral_max=(
+                    float(pcfg["pid_integral_max"])
+                    if pcfg.get("pid_integral_max") is not None
+                    else None
+                ),
+            )
+            if (primal_dual and use_pid_dual)
+            else None
+        )
         tail_lambda = max(0.0, float(pcfg.get("tail_lambda", 0.0)))
         item_tiers_arr = kwargs.get("item_tiers")
         use_tail_bonus = tail_lambda > 0.0 and item_tiers_arr is not None
@@ -214,6 +306,11 @@ class GRPOTrainer(PostTrainerInterface):
         global_step = 0
         estimated_total_steps = max(1, num_epochs * max(1, len(train_users)))
         train_contexts = {uid: self.user_histories[uid] for uid in train_users}
+        train_fb_contexts = (
+            {uid: self.user_feedback_histories[uid] for uid in train_users if uid in self.user_feedback_histories}
+            if self.user_feedback_histories is not None
+            else None
+        )
         uf_arr = (
             getattr(self.reward_scorer, "user_features", None)
             if int(getattr(self.policy, "user_feat_dim", 0)) > 0
@@ -236,6 +333,7 @@ class GRPOTrainer(PostTrainerInterface):
                 ad_slot_strategy=ad_slot_strategy,
                 prefill_batch_size=rollout_bs,
                 user_features=uf_arr,
+                user_feedback_contexts=train_fb_contexts,
             )
 
             valid_entries: List[Tuple[int, List[List[int]], List[List[int]]]] = []
@@ -289,26 +387,33 @@ class GRPOTrainer(PostTrainerInterface):
             ctxs_list = [self.user_histories[uid] for uid, _, _ in valid_entries]
             toks_list = [st_list for _, _, st_list in valid_entries]
             ufs_list = [uf_arr[uid] for uid, _, _ in valid_entries] if uf_arr is not None else None
+            fbs_list = (
+                [self.user_feedback_histories.get(uid, [0] * len(self.user_histories[uid])) for uid, _, _ in valid_entries]
+                if self.user_feedback_histories is not None
+                else None
+            )
             with torch.no_grad(), amp_autocast_context(self.device):
                 if credit_mode == "item_level":
                     old_lps_list = compute_multi_user_item_logprobs(
                         self.policy, ctxs_list, toks_list, self.device,
                         tokens_per_item=tokens_per_item, max_batch_size=logprob_bs,
-                        user_features_list=ufs_list,
+                        user_features_list=ufs_list, feedback_contexts_list=fbs_list,
                     )
                     ref_lps_list = compute_multi_user_item_logprobs(
                         self.ref_policy, ctxs_list, toks_list, self.device,
                         tokens_per_item=tokens_per_item, max_batch_size=logprob_bs,
-                        user_features_list=ufs_list,
+                        user_features_list=ufs_list, feedback_contexts_list=fbs_list,
                     )
                 else:
                     old_lps_list = compute_multi_user_slate_logprobs(
                         self.policy, ctxs_list, toks_list, self.device,
                         max_batch_size=logprob_bs, user_features_list=ufs_list,
+                        feedback_contexts_list=fbs_list,
                     )
                     ref_lps_list = compute_multi_user_slate_logprobs(
                         self.ref_policy, ctxs_list, toks_list, self.device,
                         max_batch_size=logprob_bs, user_features_list=ufs_list,
+                        feedback_contexts_list=fbs_list,
                     )
 
             rollouts: List[Tuple[int, List[List[int]], torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, float | None]] = []
@@ -341,17 +446,23 @@ class GRPOTrainer(PostTrainerInterface):
                 chunk_ctxs = [self.user_histories[r[0]] for r in chunk]
                 chunk_toks = [r[1] for r in chunk]
                 chunk_ufs = [uf_arr[r[0]] for r in chunk] if uf_arr is not None else None
+                chunk_fbs = (
+                    [self.user_feedback_histories.get(r[0], [0] * len(self.user_histories[r[0]])) for r in chunk]
+                    if self.user_feedback_histories is not None
+                    else None
+                )
                 with amp_autocast_context(self.device):
                     if credit_mode == "item_level":
                         new_lps_chunk = compute_multi_user_item_logprobs(
                             self.policy, chunk_ctxs, chunk_toks, self.device,
                             tokens_per_item=tokens_per_item, max_batch_size=logprob_bs,
-                            user_features_list=chunk_ufs,
+                            user_features_list=chunk_ufs, feedback_contexts_list=chunk_fbs,
                         )
                     else:
                         new_lps_chunk = compute_multi_user_slate_logprobs(
                             self.policy, chunk_ctxs, chunk_toks, self.device,
                             max_batch_size=logprob_bs, user_features_list=chunk_ufs,
+                            feedback_contexts_list=chunk_fbs,
                         )
 
                     chunk_losses: List[torch.Tensor] = []
@@ -386,9 +497,12 @@ class GRPOTrainer(PostTrainerInterface):
                         if mean_hate_val is not None:
                             tot_hate += mean_hate_val
                             if primal_dual:
-                                hate_lambda = _update_dual_multiplier(
-                                    hate_lambda, mean_hate_val, target_hate, lr=dual_lr, max_lam=dual_max
-                                )
+                                if pid_ctrl is not None:
+                                    hate_lambda = pid_ctrl.update(mean_hate_val, target_hate)
+                                else:
+                                    hate_lambda = _update_dual_multiplier(
+                                        hate_lambda, mean_hate_val, target_hate, lr=dual_lr, max_lam=dual_max
+                                    )
 
                     chunk_loss = torch.stack(chunk_losses).mean()
                     scaled_loss = chunk_loss / grad_accum_steps
@@ -412,6 +526,8 @@ class GRPOTrainer(PostTrainerInterface):
             "credit_mode": credit_mode,
             "ad_slot_strategy": ad_slot_strategy,
             "primal_dual_enabled": primal_dual,
+            "use_pid_dual": use_pid_dual,
+            "pid_state": pid_ctrl.state_dict() if pid_ctrl is not None else None,
             "final_hate_lambda": round(hate_lambda, 6),
             "mean_rollout_hate": round(last_mean_hate, 6),
             "group_size": group_size,
