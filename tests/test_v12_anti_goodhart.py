@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -13,12 +16,16 @@ from data.preprocess import generate_synthetic_smoke
 from eval_ope.unbiased_ope import (
     compute_effective_sample_size,
     compute_item_slot_utility,
+    compute_paired_ope_comparison,
     compute_real_test_ranking_metrics,
     evaluate_policy_unbiased_ope,
+    fit_independent_direct_model,
+    select_eval_users,
 )
 from models.genrec.model import GenRecDecoder
 from models.genrec.trie import (
     SemanticIDTrie,
+    analyze_ad_slot_distribution,
     trie_constrained_mix_decode,
     trie_constrained_mix_decode_batch,
 )
@@ -242,37 +249,58 @@ def _build_tiny_trie_and_model(num_items: int = 40, num_ads: int = 10) -> tuple[
 
 
 def test_learned_dynamic_slot_hard_guardrails_and_model_responsiveness() -> None:
-    """Verify learned_dynamic obeys ad_ratio <= 0.20 & 0 consecutive ads even under adversarial AD bias."""
+    """B3: Verify learned_dynamic locks exact ad_ratio==0.20, 0 consec ads, and genuine layout diversity."""
+    torch.manual_seed(42)
     trie, sid, model, is_ad = _build_tiny_trie_and_model(num_items=40, num_ads=12)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.mul_(5.0)  # Trained-scale logits rather than 0.02 near-zero init
     tpi = int(sid["tokens_per_item"])
     dev = torch.device("cpu")
-    ctxs = {u: [BOS_TOKEN_ID] + sid["items"][str(u + 12)]["token_ids"] for u in range(10)}
+    ctxs = {
+        u: [BOS_TOKEN_ID]
+        + sum([sid["items"][str(12 + ((u + j * 3) % 20))]["token_ids"] for j in range(1 + (u % 3))], [])
+        for u in range(24)
+    }
 
-    # Adversarial +15.0 AD bias: model strongly wants <AD> at every slot -> hard guardrails MUST hold!
-    recs_adv = trie_constrained_mix_decode_batch(
+    recs = trie_constrained_mix_decode_batch(
         model=model, user_contexts=ctxs, trie=trie, top_k=10, beam_size=12,
-        tokens_per_item=tpi, ad_slot_min=0, ad_slot_max=2, device=dev,
-        slot_mode="learned_dynamic", ad_ratio_max=0.20, ad_logit_bias=15.0,
+        tokens_per_item=tpi, ad_slot_min=1, ad_slot_max=2, device=dev,
+        slot_mode="learned_dynamic", ad_ratio_max=0.20,
     )
-    for uid, sl in recs_adv.items():
-        assert len(sl) == 10 and len(set(sl)) == 10
-        flags = [int(is_ad[i]) for i in sl]
-        assert sum(flags) / 10.0 <= 0.20 + 1e-9
-        assert sum(flags) == 2  # Maximizes ads up to hard cap when AD strongly preferred
-        for a, b in zip(flags, flags[1:]):
-            assert not (a == 1 and b == 1), f"Consecutive ads found for user {uid}: {flags}"
+    audit = analyze_ad_slot_distribution(recs, is_ad)
+    assert audit["ad_ratio_mean"] == pytest.approx(0.20, abs=1e-6)
+    assert audit["ad_ratio_min"] == pytest.approx(0.20, abs=1e-6)
+    assert audit["ad_ratio_max"] == pytest.approx(0.20, abs=1e-6)
+    assert audit["consecutive_ad_violations"] == 0
+    assert audit["num_unique_layouts"] >= 2, f"Expected cross-user layout diversity, got {audit}"
+    assert audit["layout_entropy"] > 0.0
 
-    # Strong negative AD bias with ad_slot_min=0 -> model dynamically chooses 0 ads!
-    sl_org = trie_constrained_mix_decode(
+    # Changing Decoder <AD> embedding shifts chosen ad slot layouts (proves model-driven decisions)
+    with torch.no_grad():
+        model.token_emb.weight[AD_TOKEN_ID].mul_(-1.0)
+    recs_flipped = trie_constrained_mix_decode_batch(
+        model=model, user_contexts=ctxs, trie=trie, top_k=10, beam_size=12,
+        tokens_per_item=tpi, ad_slot_min=1, ad_slot_max=2, device=dev,
+        slot_mode="learned_dynamic", ad_ratio_max=0.20,
+    )
+    layouts_before = {u: [i for i, it in enumerate(sl) if is_ad[it] == 1] for u, sl in recs.items()}
+    layouts_after = {u: [i for i, it in enumerate(sl) if is_ad[it] == 1] for u, sl in recs_flipped.items()}
+    assert layouts_before != layouts_after
+
+    # Single-user decode matches exact 0.20 budget and 0 consecutive ads
+    sl0 = trie_constrained_mix_decode(
         model=model, context_tokens=ctxs[0], trie=trie, top_k=10, beam_size=12,
-        tokens_per_item=tpi, ad_slot_min=0, ad_slot_max=2, device=dev,
-        slot_mode="learned_dynamic", ad_ratio_max=0.20, ad_logit_bias=-15.0,
+        tokens_per_item=tpi, ad_slot_min=1, ad_slot_max=2, device=dev,
+        slot_mode="learned_dynamic", ad_ratio_max=0.20,
     )
-    assert len(sl_org) == 10 and sum(int(is_ad[i]) for i in sl_org) == 0
+    flags0 = [int(is_ad[i]) for i in sl0]
+    assert len(sl0) == 10 and sum(flags0) == 2
+    assert all(not (a == 1 and b == 1) for a, b in zip(flags0, flags0[1:]))
 
-    # Stochastic GRPO rollout under learned_dynamic also guarantees 0 consecutive ads & ad_ratio <= 0.20
+    # Stochastic GRPO rollout under learned_dynamic also enforces exact ad_ratio==0.20 & 0 consecutive ads
     sampled = sample_candidate_slates_batch(
-        model=model, user_contexts=ctxs, trie=trie, num_candidates=3, top_k=10,
+        model=model, user_contexts=dict(list(ctxs.items())[:8]), trie=trie, num_candidates=3, top_k=10,
         tokens_per_item=tpi, temperature=1.1, ad_slot_min=1, ad_slot_max=2,
         device=dev, ad_slot_strategy="learned_dynamic",
     )
@@ -280,7 +308,7 @@ def test_learned_dynamic_slot_hard_guardrails_and_model_responsiveness() -> None
         assert len(sl_list) == 3
         for sl in sl_list:
             flags = [int(is_ad[i]) for i in sl]
-            assert 1 <= sum(flags) <= 2
+            assert sum(flags) == 2
             assert all(not (a == 1 and b == 1) for a, b in zip(flags, flags[1:]))
 
 
@@ -320,8 +348,74 @@ def test_random_id_ablation_geometry_and_zero_collision(tmp_path: Path) -> None:
     assert diffs > len(sid_sem["items"]) // 2
 
 
+def test_b2_w1_ope_sampling_ess_gate_paired_ci_and_independent_dm() -> None:
+    """B2 + W1/W2: Verify deterministic random user sampling, ESS gate, paired CI, and non-circular DM."""
+    pool = list(range(200))
+    s1 = select_eval_users(pool, max_users=30, seed=42)
+    s2 = select_eval_users(pool, max_users=30, seed=42)
+    s3 = select_eval_users(pool, max_users=30, seed=99)
+    assert s1 == s2 and s1 != s3 and s1 != pool[:30]
+
+    rng = np.random.default_rng(7)
+    n_u, n_i, k = 30, 16, 4
+    uf = rng.normal(0, 1, size=(n_u, 6)).astype(np.float32)
+    itf = rng.normal(0, 1, size=(n_i, 6)).astype(np.float32)
+    is_ad = np.zeros(n_i, dtype=np.int64)
+    true_r = rng.uniform(1.0, 20.0, size=(n_u, n_i))
+
+    def _mk_df(n_rows: int) -> pd.DataFrame:
+        us = rng.integers(0, n_u, size=n_rows)
+        its = rng.integers(0, n_i, size=n_rows)
+        return pd.DataFrame(
+            {
+                "user_id": us, "item_id": its, "click": (true_r[us, its] > 10.0).astype(np.int64),
+                "play_time": true_r[us, its], "hate": np.zeros(n_rows, dtype=np.int64),
+                "ecpm_proxy": np.zeros(n_rows, dtype=np.float64),
+                "is_ad": np.zeros(n_rows, dtype=np.int64), "is_rand": np.ones(n_rows, dtype=np.int64),
+                "propensity": np.full(n_rows, 1.0 / n_i, dtype=np.float64),
+            }
+        )
+
+    cal_df, ope_df = _mk_df(800), _mk_df(3000)
+    dm = fit_independent_direct_model(cal_df, uf, itf, is_ad, top_k=k, source_split="rand_cal")
+    assert dm.provenance["proxy_simulator_reused"] is False
+    assert dm.provenance["source_split"] == "rand_cal"
+    assert dm.provenance["rand_ope_touched"] is False
+
+    best_recs = {u: np.argsort(-true_r[u])[:k].tolist() for u in range(n_u)}
+    worst_recs = {u: np.argsort(true_r[u])[:k].tolist() for u in range(n_u)}
+
+    ope_high = evaluate_policy_unbiased_ope(best_recs, ope_df, direct_model=dm, top_k=k, min_ess=20.0, n_bootstrap=60)
+    assert ope_high["granularity"] == "item_additive"
+    assert "item_ips" in ope_high and "item_snips" in ope_high and "item_dr" in ope_high
+    assert ope_high["ess_valid"] is True and ope_high["low_ess_warning"] is False
+
+    ope_low = evaluate_policy_unbiased_ope(best_recs, ope_df.head(10), direct_model=dm, top_k=k, min_ess=20.0, n_bootstrap=40)
+    assert ope_low["ess_valid"] is False and ope_low["low_ess_warning"] is True
+    assert ope_low["ope_status"] == "inconclusive_low_ess"
+
+    # Paired user-cluster Bootstrap CI: identical policy -> 0 delta; best vs worst -> significant positive gain
+    p_same = compute_paired_ope_comparison(best_recs, best_recs, ope_df, direct_model=dm, top_k=k, min_ess=20.0, n_bootstrap=60)
+    assert p_same["delta_item_dr"] == pytest.approx(0.0, abs=1e-9)
+    assert p_same["delta_item_dr_ci_95"] == [0.0, 0.0]
+
+    p_diff = compute_paired_ope_comparison(best_recs, worst_recs, ope_df, direct_model=dm, top_k=k, min_ess=20.0, n_bootstrap=80)
+    assert p_diff["ess_valid"] is True and p_diff["dr_sig_gain"] is True and p_diff["dr_sig_drop"] is False
+
+
+def test_b4_script_direct_subprocess_entrypoint() -> None:
+    """B4: Direct `python scripts/run_v12_anti_goodhart.py --help` succeeds without PYTHONPATH."""
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    proc = subprocess.run(
+        [sys.executable, "scripts/run_v12_anti_goodhart.py", "--help"],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}"
+    assert "--smoke" in proc.stdout
+
+
 def test_v12_anti_goodhart_smoke_e2e(tmp_path: Path) -> None:
-    """End-to-end smoke test of scripts/run_v12_anti_goodhart.py covering all 8 arms."""
+    """End-to-end smoke test covering all 9 arms and B1-B4 / W1-W3 invariants."""
     base_cfg = load_config("configs/p1_smoke.yaml")
     out_dir = tmp_path / "v12_smoke"
     cfg = _prepare_smoke_cfg(base_cfg, out_dir)
@@ -333,25 +427,29 @@ def test_v12_anti_goodhart_smoke_e2e(tmp_path: Path) -> None:
 
     summary = run_v12_suite(
         cfg=cfg, out_dir=out_dir, smoke=True,
-        lcb_betas=(0.0, 0.5, 1.0, 2.0), ensemble_k=5, n_bootstrap=40,
+        lcb_betas=(0.5, 1.0, 2.0), ensemble_k=5, n_bootstrap=40, min_ess=20.0,
     )
     expected_arms = {
-        "sft", "b0_ple", "grpo_vanilla_beta0.0", "lcb_grpo_beta0.5",
-        "lcb_grpo_beta1.0", "lcb_grpo_beta2.0", "learned_dynamic_slot", "random_id_ablation",
+        "sft", "b0_ple", "vanilla_single_sim_beta0", "ensemble_mean_beta0",
+        "lcb_beta0.5", "lcb_beta1.0", "lcb_beta2.0", "learned_dynamic_slot", "random_id_ablation",
     }
     assert expected_arms == set(summary["policies"].keys())
-    assert summary["ensemble_k"] == 5
-    assert summary["ensemble_provenance"]["test_touched"] is False
-    assert summary["ensemble_provenance"]["rand_ope_touched"] is False
+    assert summary["policies"]["ensemble_mean_beta0"]["extra"]["scorer_kind"] == "ensemble"
+    assert summary["policies"]["ensemble_mean_beta0"]["extra"]["lcb_beta"] == 0.0
+    assert summary["policies"]["vanilla_single_sim_beta0"]["extra"]["scorer_kind"] == "single_sim"
+    assert summary["direct_model_provenance"]["proxy_simulator_reused"] is False
+    assert summary["direct_model_provenance"]["source_split"] == "rand_cal"
+    assert "lcb_beta1.0" in summary["paired_vs_ensemble_mean_beta0"]
+    assert "lcb_beta1.0" in summary["paired_vs_sft"]
 
     dyn = summary["policies"]["learned_dynamic_slot"]
     assert dyn["consecutive_ad_violations"] == 0
-    assert dyn["max_user_ad_ratio"] <= 0.20 + 1e-9
+    assert dyn["ad_slot_audit"]["ad_ratio_min"] == pytest.approx(0.20, abs=1e-6)
+    assert dyn["ad_slot_audit"]["ad_ratio_max"] == pytest.approx(0.20, abs=1e-6)
+    assert dyn["ad_slot_audit"]["num_unique_layouts"] >= 2
 
-    for arm, res in summary["policies"].items():
-        su = res["ope"]["slate_utility"]
-        assert np.isfinite(res["proxy_utility"])
-        assert np.isfinite(su["snips"]) and np.isfinite(su["dr"])
-        assert res["ope"]["ess"] >= 0.0
+    rnd_extra = summary["policies"]["random_id_ablation"]["extra"]
+    assert rnd_extra["random_id_sft_freshly_trained"] is True
+    assert rnd_extra["random_id_sft_ckpt"] != rnd_extra["semantic_sft_ckpt"]
     assert (out_dir / "v12_anti_goodhart_summary.json").exists()
     assert (out_dir / "v12_anti_goodhart_report.md").exists()

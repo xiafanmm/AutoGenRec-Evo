@@ -9,8 +9,13 @@ from __future__ import annotations
 
 import argparse
 import copy
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 import numpy as np
 import pandas as pd
@@ -20,9 +25,12 @@ from data.preprocess import generate_synthetic_smoke
 from eval_locked.train_simulator import load_frozen_simulator, train_and_freeze_simulator
 from eval_locked.user_simulator import run_simulated_ab
 from eval_ope.unbiased_ope import (
-    SimulatorDirectModel,
+    DirectRewardModel,
+    compute_paired_ope_comparison,
     evaluate_policy_unbiased_ope,
+    fit_independent_direct_model,
     load_rand_ope_readonly,
+    select_eval_users,
     summarize_goodhart_divergence,
 )
 from models.baselines.ple_rerank import train_and_evaluate_ple_baseline
@@ -33,7 +41,11 @@ from models.genrec.train_sft import (
     resolve_user_feat_dim,
     train_and_evaluate_sft,
 )
-from models.genrec.trie import SemanticIDTrie, trie_constrained_mix_decode_batch
+from models.genrec.trie import (
+    SemanticIDTrie,
+    analyze_ad_slot_distribution,
+    trie_constrained_mix_decode_batch,
+)
 from models.rqvae.train_rqvae import BOS_TOKEN_ID, PAD_TOKEN_ID, train_rqvae_pipeline
 from models.utils import configure_cuda_perf, load_config, load_json, resolve_device, save_json, set_seed
 from posttrain.ensemble_lcb import (
@@ -128,7 +140,7 @@ def _evaluate_arm(
     name: str,
     recommendations: Mapping[int, Sequence[int]],
     simulator: torch.nn.Module,
-    direct_model: SimulatorDirectModel,
+    direct_model: DirectRewardModel,
     rand_ope_df: pd.DataFrame,
     test_df: pd.DataFrame,
     user_features: np.ndarray,
@@ -139,6 +151,7 @@ def _evaluate_arm(
     baseline_hate_rate: Optional[float],
     n_bootstrap: int,
     seed: int,
+    min_ess: float = 20.0,
     extra: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     top_k = int(cfg["genrec"].get("top_k", 10))
@@ -159,13 +172,15 @@ def _evaluate_arm(
         test_df=test_df,
         direct_model=direct_model,
         top_k=top_k,
-        clip_max=float(cfg.get("ope", {}).get("clip_max", 50.0)),
+        clip_max=cfg.get("ope", {}).get("clip_max"),
         utility_weights=cfg["simulator"].get("utility_weights"),
         n_bootstrap=n_bootstrap,
         seed=seed,
+        min_ess=min_ess,
     )
-    consec_ads = _count_consecutive_ads(recommendations, item_is_ad)
-    ad_ratios = [float(np.mean([item_is_ad[int(i)] for i in sl])) for sl in recommendations.values() if sl]
+    slot_audit = analyze_ad_slot_distribution(
+        {int(k): list(v) for k, v in recommendations.items()}, item_is_ad
+    )
     return {
         "policy": name,
         "proxy_utility": float(sim_res["simulated_ab"]["composite_utility"]),
@@ -173,8 +188,9 @@ def _evaluate_arm(
         "proxy_ecpm": float(sim_res["simulated_ab"]["sim_ecpm"]),
         "proxy_hate_rate": float(sim_res["simulated_ab"]["hate_rate"]),
         "ad_ratio": float(sim_res["simulated_ab"]["ad_ratio"]),
-        "max_user_ad_ratio": round(float(max(ad_ratios) if ad_ratios else 0.0), 6),
-        "consecutive_ad_violations": int(consec_ads),
+        "max_user_ad_ratio": float(slot_audit["ad_ratio_max"]),
+        "consecutive_ad_violations": int(slot_audit["consecutive_ad_violations"]),
+        "ad_slot_audit": slot_audit,
         "guardrails_passed": bool(sim_res["guardrails"]["all_passed"]),
         "ope": ope_res,
         "extra": extra or {},
@@ -182,30 +198,40 @@ def _evaluate_arm(
 
 
 def _format_markdown_report(summary: Dict[str, Any]) -> str:
+    dm_prov = summary.get("direct_model_provenance", {})
+    g_ens = summary.get("goodhart_vs_ensemble_beta0", {})
     lines = [
         "# v1.2 Anti-Goodhart Benchmark Report",
         "",
         f"- Mode: `{summary['mode']}` | Seed: `{summary['seed']}` | Ensemble K: `{summary['ensemble_k']}`",
-        f"- Eval Users: `{summary['num_eval_users']}` | `rand_ope` rows: `{summary['num_rand_ope_rows']}`",
-        f"- Goodhart Spearman (Proxy vs SNIPS / DR / NDCG@10): "
-        f"`{summary['goodhart']['spearman_proxy_vs_snips']:.3f}` / "
-        f"`{summary['goodhart']['spearman_proxy_vs_dr']:.3f}` / "
-        f"`{summary['goodhart']['spearman_proxy_vs_ndcg']:.3f}`",
+        f"- Eval Users (det. random sample): `{summary['num_eval_users']}` | `rand_ope` rows: `{summary['num_rand_ope_rows']}`",
+        f"- Independent DR Direct Model: `{dm_prov.get('model_family', 'unknown')}` on `{dm_prov.get('source_split', 'unknown')}` "
+        f"(proxy_reused=`{dm_prov.get('proxy_simulator_reused', False)}`)",
+        f"- OPE ESS Gate (min_ess={summary.get('min_ess', 20.0)}): `{g_ens.get('ope_conclusion_status', 'unknown')}`",
         "",
-        "| Policy | Proxy Util | rand_ope SNIPS (95% CI) | rand_ope DR (95% CI) | Real NDCG@10 | Recall@10 | ESS | AdRatio | ConsecAds |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Policy | Proxy Util | item_snips (95% CI) | item_dr (95% CI) | Δitem_dr vs ens_β0 (95% CI) | Real NDCG@10 | Recall@10 | ESS (OK?) | AdRatio | Layouts |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
+    paired_ens = summary.get("paired_vs_ensemble_mean_beta0", {})
     for name, res in summary["policies"].items():
-        su = res["ope"]["slate_utility"]
+        iu = res["ope"]["item_utility"]
         rt = res["ope"]["real_test"]
-        sn_ci = su["ci_95"]["snips"]
-        dr_ci = su["ci_95"]["dr"]
+        sn_ci = iu["ci_95"]["snips"]
+        dr_ci = iu["ci_95"]["dr"]
+        pe = paired_ens.get(name)
+        pe_str = (
+            f"{pe['delta_item_dr']:+.4f} [{pe['delta_item_dr_ci_95'][0]:+.3f}, {pe['delta_item_dr_ci_95'][1]:+.3f}]"
+            if pe is not None
+            else "anchor"
+        )
+        ess_str = f"{res['ope']['ess']:.1f} ({'Y' if res['ope']['ess_valid'] else 'LOW'})"
+        n_lay = res["ad_slot_audit"]["num_unique_layouts"]
         lines.append(
             f"| {name} | {res['proxy_utility']:.4f} | "
-            f"{su['snips']:.4f} [{sn_ci[0]:.3f}, {sn_ci[1]:.3f}] | "
-            f"{su['dr']:.4f} [{dr_ci[0]:.3f}, {dr_ci[1]:.3f}] | "
-            f"{rt['ndcg_at_10']:.4f} | {rt['recall_at_10']:.4f} | "
-            f"{res['ope']['ess']:.1f} | {res['ad_ratio']:.3f} | {res['consecutive_ad_violations']} |"
+            f"{iu['snips']:.4f} [{sn_ci[0]:.3f}, {sn_ci[1]:.3f}] | "
+            f"{iu['dr']:.4f} [{dr_ci[0]:.3f}, {dr_ci[1]:.3f}] | "
+            f"{pe_str} | {rt['ndcg_at_10']:.4f} | {rt['recall_at_10']:.4f} | "
+            f"{ess_str} | {res['ad_ratio']:.3f} | {n_lay} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -240,9 +266,10 @@ def run_v12_suite(
     cfg: Dict[str, Any],
     out_dir: Path,
     smoke: bool = False,
-    lcb_betas: Sequence[float] = (0.0, 0.5, 1.0, 2.0),
+    lcb_betas: Sequence[float] = (0.5, 1.0, 2.0),
     ensemble_k: int = 5,
     n_bootstrap: int = 200,
+    min_ess: float = 20.0,
 ) -> Dict[str, Any]:
     """Run full v1.2 Anti-Goodhart comparison across all arms and save JSON + Markdown reports."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -285,9 +312,11 @@ def run_v12_suite(
         sampling_mode=str(gcfg.get("sft_sampling_mode", "click_only")),
         use_dual_feedback_tokens=bool(gcfg.get("use_dual_feedback_tokens", False)),
     )
-    eval_users = sorted(
-        set(test_df["user_id"].unique().tolist()).union(set(rand_ope_df["user_id"].unique().tolist()))
-    )[: int(gcfg.get("max_eval_users", 64))]
+    user_pool = set(test_df["user_id"].unique().tolist()).union(
+        set(rand_ope_df["user_id"].unique().tolist())
+    )
+    max_eval = int(gcfg.get("max_eval_users", 64))
+    eval_users = select_eval_users(sorted(user_pool), max_users=max_eval, seed=seed)
 
     simulator = load_frozen_simulator(sim_dir / "user_simulator.pt", device=device)
 
@@ -310,34 +339,51 @@ def run_v12_suite(
             seed=seed, output_dir=ens_dir,
         )
 
-    direct_model = SimulatorDirectModel(
-        simulators=ens_models, user_features=user_features, item_features=item_features,
-        item_is_ad=item_is_ad, device=device, top_k=int(gcfg.get("top_k", 10)),
-        utility_weights=cfg["simulator"].get("utility_weights"),
+    # W1: Fit independent non-circular DR Direct Model strictly on rand_cal (fallback val), never proxy/ensemble
+    rand_cal_path = data_dir / "rand_cal_interactions.csv"
+    val_path = data_dir / "val_interactions.csv"
+    if rand_cal_path.exists():
+        cal_df = pd.read_csv(rand_cal_path)
+        dm_split = "rand_cal"
+    else:
+        cal_df = pd.DataFrame()
+        dm_split = "val"
+    if len(cal_df) == 0 and val_path.exists():
+        cal_df = pd.read_csv(val_path)
+        dm_split = "val"
+    direct_model = fit_independent_direct_model(
+        cal_df=cal_df, user_features=user_features, item_features=item_features,
+        item_is_ad=item_is_ad, top_k=int(gcfg.get("top_k", 10)),
+        utility_weights=cfg["simulator"].get("utility_weights"), source_split=dm_split,
     )
     policies: Dict[str, Any] = {}
+    recs_by_arm: Dict[str, Dict[int, List[int]]] = {}
     sft_ckpt = Path(cfg["posttrain"].get("sft_ckpt", gen_dir / "genrec_sft.pt"))
     sft_model = _load_genrec_model(cfg, vocab_size, user_features, sft_ckpt, device)
     sft_recs = _decode_policy(
         sft_model, cfg, trie, tokens_per_item, eval_users, histories, fb_histories, user_features, device
     )
+    recs_by_arm["sft"] = sft_recs
     policies["sft"] = _evaluate_arm(
         "sft", sft_recs, simulator, direct_model, rand_ope_df, test_df,
-        user_features, item_features, item_is_ad, cfg, device, None, n_bootstrap, seed,
+        user_features, item_features, item_is_ad, cfg, device, None, n_bootstrap, seed, min_ess=min_ess,
     )
     base_hate = policies["sft"]["proxy_hate_rate"]
 
-    # Arm 2: B0 PLE discriminative baseline
+    # Arm 2: B0 PLE discriminative baseline evaluated on exact same sampled eval_users
     ple_dir = out_dir / "b0_ple"
-    train_and_evaluate_ple_baseline(cfg, baseline_hate_rate=base_hate, output_dir=ple_dir)
+    train_and_evaluate_ple_baseline(
+        cfg, baseline_hate_rate=base_hate, output_dir=ple_dir, eval_users_override=eval_users
+    )
     ple_raw = load_json(ple_dir / "recommendations.json")
     ple_recs = {int(k): v for k, v in ple_raw.items() if int(k) in set(eval_users)}
+    recs_by_arm["b0_ple"] = ple_recs
     policies["b0_ple"] = _evaluate_arm(
         "b0_ple", ple_recs, simulator, direct_model, rand_ope_df, test_df,
-        user_features, item_features, item_is_ad, cfg, device, base_hate, n_bootstrap, seed,
+        user_features, item_features, item_is_ad, cfg, device, base_hate, n_bootstrap, seed, min_ess=min_ess,
     )
 
-    # Arms 3-6: Vanilla GRPO (beta=0) vs Pessimistic Ensemble LCB-GRPO (beta > 0)
+    # Arms 3-7 (B1): Separate single-sim vanilla, ensemble-mean (beta=0), and pessimistic LCB (beta>0)
     pcfg = cfg.get("posttrain", {})
     pt_cfg_base = PostTrainConfig(
         algorithm="grpo",
@@ -348,13 +394,15 @@ def run_v12_suite(
         epochs=int(pcfg.get("epochs", 2)),
         credit_mode=str(pcfg.get("grpo_credit_mode", "slate_level")),
     )
-    best_lcb_model = sft_model
-    for beta in lcb_betas:
-        b_val = float(beta)
-        arm_name = "grpo_vanilla_beta0.0" if b_val == 0.0 else f"lcb_grpo_beta{b_val:.1f}"
+    grpo_specs: List[Tuple[str, str, float]] = [
+        ("vanilla_single_sim_beta0", "single_sim", 0.0),
+        ("ensemble_mean_beta0", "ensemble", 0.0),
+    ] + [(f"lcb_beta{float(b):.1f}", "ensemble", float(b)) for b in lcb_betas if float(b) > 0.0]
+
+    for arm_name, scorer_kind, b_val in grpo_specs:
         set_seed(seed)
         pol = _load_genrec_model(cfg, vocab_size, user_features, sft_ckpt, device)
-        if b_val == 0.0:
+        if scorer_kind == "single_sim":
             scorer: Any = SimulatorRewardScorer(
                 simulator=simulator, user_features=user_features, item_features=item_features,
                 item_is_ad=item_is_ad, sim_cfg=cfg["simulator"],
@@ -370,23 +418,22 @@ def run_v12_suite(
         arm_cfg["posttrain"]["lcb_beta"] = b_val
         pt_cfg = copy.deepcopy(pt_cfg_base)
         pt_cfg.lcb_beta = b_val
-        trainer = GRPOTrainer(
+        t_stats = GRPOTrainer(
             pol, scorer, trie, sid_payload["items"], histories, device, arm_cfg,
             user_feedback_histories=fb_histories,
-        )
-        t_stats = trainer.train(pt_cfg, baseline_hate_rate=base_hate)
+        ).train(pt_cfg, baseline_hate_rate=base_hate)
         recs = _decode_policy(
             pol, arm_cfg, trie, tokens_per_item, eval_users, histories, fb_histories, user_features, device
         )
+        recs_by_arm[arm_name] = recs
         policies[arm_name] = _evaluate_arm(
             arm_name, recs, simulator, direct_model, rand_ope_df, test_df,
-            user_features, item_features, item_is_ad, arm_cfg, device, base_hate, n_bootstrap, seed,
-            extra={"train_stats": t_stats},
+            user_features, item_features, item_is_ad, arm_cfg, device, base_hate,
+            n_bootstrap, seed, min_ess=min_ess,
+            extra={"scorer_kind": scorer_kind, "lcb_beta": b_val, "train_stats": t_stats},
         )
-        if abs(b_val - 1.0) < 1e-6 or (b_val > 0.0 and best_lcb_model is sft_model):
-            best_lcb_model = pol
 
-    # Arm 7: Learned-Dynamic-Slot (H2: autoregressive dynamic <AD> placement under hard guardrails)
+    # Arm 8 (B3): Learned-Dynamic-Slot under locked equal ad budget (ad_ratio == 0.20, 0 consec ads)
     set_seed(seed)
     dyn_cfg = copy.deepcopy(cfg)
     dyn_cfg["genrec"]["slot_mode"] = "learned_dynamic"
@@ -409,20 +456,27 @@ def run_v12_suite(
         dyn_pol, dyn_cfg, trie, tokens_per_item, eval_users, histories, fb_histories,
         user_features, device, slot_mode="learned_dynamic",
     )
+    recs_by_arm["learned_dynamic_slot"] = dyn_recs
     policies["learned_dynamic_slot"] = _evaluate_arm(
         "learned_dynamic_slot", dyn_recs, simulator, direct_model, rand_ope_df, test_df,
-        user_features, item_features, item_is_ad, dyn_cfg, device, base_hate, n_bootstrap, seed,
+        user_features, item_features, item_is_ad, dyn_cfg, device, base_hate,
+        n_bootstrap, seed, min_ess=min_ess,
         extra={"slot_mode": "learned_dynamic", "train_stats": dyn_stats},
     )
 
-    # Arm 8: Random-ID Honest Ablation (H2: identical codebook geometry with random deterministic IDs)
+    # Arm 9 (B4/W7): Random-ID Honest Ablation — ALWAYS trains fresh Random-ID SFT checkpoint
     rand_cfg = copy.deepcopy(cfg)
     rand_rq_dir = out_dir / "random_id_rqvae"
     rand_gen_dir = out_dir / "random_id_genrec"
+    rand_sft_ckpt = rand_gen_dir / "genrec_sft.pt"
+    if rand_sft_ckpt.exists():
+        rand_sft_ckpt.unlink()
     rand_cfg["paths"]["rqvae_dir"] = str(rand_rq_dir)
     rand_cfg["paths"]["genrec_dir"] = str(rand_gen_dir)
+    rand_cfg["posttrain"]["sft_ckpt"] = str(rand_sft_ckpt)
     rand_stats = train_rqvae_pipeline(rand_cfg, random_id_ablation=True, output_dir=rand_rq_dir)
     train_and_evaluate_sft(rand_cfg, baseline_hate_rate=base_hate)
+    assert rand_sft_ckpt.resolve() != sft_ckpt.resolve() and rand_sft_ckpt.exists()
     rand_sid = load_json(rand_rq_dir / "semantic_ids.json")
     rand_trie = SemanticIDTrie.from_sid_payload(rand_sid)
     rand_hist, rand_fb, _, _ = build_user_feedback_histories(
@@ -431,33 +485,71 @@ def run_v12_suite(
         use_dual_feedback_tokens=bool(gcfg.get("use_dual_feedback_tokens", False)),
     )
     rand_model = _load_genrec_model(
-        rand_cfg, int(rand_sid["vocab_size"]), user_features, rand_gen_dir / "genrec_sft.pt", device
+        rand_cfg, int(rand_sid["vocab_size"]), user_features, rand_sft_ckpt, device
     )
     rand_recs = _decode_policy(
         rand_model, rand_cfg, rand_trie, int(rand_sid["tokens_per_item"]),
         eval_users, rand_hist, rand_fb, user_features, device,
     )
+    recs_by_arm["random_id_ablation"] = rand_recs
     policies["random_id_ablation"] = _evaluate_arm(
         "random_id_ablation", rand_recs, simulator, direct_model, rand_ope_df, test_df,
-        user_features, item_features, item_is_ad, rand_cfg, device, base_hate, n_bootstrap, seed,
-        extra={"rqvae_stats": rand_stats},
+        user_features, item_features, item_is_ad, rand_cfg, device, base_hate,
+        n_bootstrap, seed, min_ess=min_ess,
+        extra={
+            "rqvae_stats": rand_stats,
+            "random_id_sft_ckpt": str(rand_sft_ckpt),
+            "semantic_sft_ckpt": str(sft_ckpt),
+            "random_id_sft_freshly_trained": True,
+        },
     )
 
-    goodhart = summarize_goodhart_divergence(policies, anchor_policy="sft")
+    # B2: Paired user-cluster Bootstrap 95% CIs vs BOTH ensemble_mean_beta0 and sft
+    top_k = int(gcfg.get("top_k", 10))
+    paired_vs_ens: Dict[str, Any] = {}
+    paired_vs_sft: Dict[str, Any] = {}
+    for arm_name, arm_recs in recs_by_arm.items():
+        if arm_name != "ensemble_mean_beta0":
+            paired_vs_ens[arm_name] = compute_paired_ope_comparison(
+                arm_recs=arm_recs, anchor_recs=recs_by_arm["ensemble_mean_beta0"],
+                rand_ope_df=rand_ope_df, test_df=test_df, direct_model=direct_model,
+                top_k=top_k, utility_weights=cfg["simulator"].get("utility_weights"),
+                n_bootstrap=n_bootstrap, min_ess=min_ess, seed=seed,
+            )
+        if arm_name != "sft":
+            paired_vs_sft[arm_name] = compute_paired_ope_comparison(
+                arm_recs=arm_recs, anchor_recs=recs_by_arm["sft"],
+                rand_ope_df=rand_ope_df, test_df=test_df, direct_model=direct_model,
+                top_k=top_k, utility_weights=cfg["simulator"].get("utility_weights"),
+                n_bootstrap=n_bootstrap, min_ess=min_ess, seed=seed,
+            )
+
+    goodhart_vs_sft = summarize_goodhart_divergence(
+        policies, anchor_policy="sft", paired_vs_anchor=paired_vs_sft, min_ess=min_ess
+    )
+    goodhart_vs_ens = summarize_goodhart_divergence(
+        policies, anchor_policy="ensemble_mean_beta0", paired_vs_anchor=paired_vs_ens, min_ess=min_ess
+    )
     summary: Dict[str, Any] = {
         "mode": "smoke" if smoke else "kuairand",
         "seed": seed,
         "device": str(device),
+        "min_ess": float(min_ess),
         "ensemble_k": int(ens_meta["k_members"]),
         "ensemble_provenance": {
             "trained_splits": ens_meta.get("trained_splits", ["train"]),
             "test_touched": bool(ens_meta.get("test_touched", False)),
             "rand_ope_touched": bool(ens_meta.get("rand_ope_touched", False)),
         },
+        "direct_model_provenance": getattr(direct_model, "provenance", {}),
+        "eval_users_sampling": "deterministic_random_sample",
         "num_eval_users": int(len(eval_users)),
         "num_rand_ope_rows": int(len(rand_ope_df)),
         "policies": policies,
-        "goodhart": goodhart,
+        "paired_vs_ensemble_mean_beta0": paired_vs_ens,
+        "paired_vs_sft": paired_vs_sft,
+        "goodhart": goodhart_vs_sft,
+        "goodhart_vs_ensemble_beta0": goodhart_vs_ens,
     }
     save_json(summary, out_dir / "v12_anti_goodhart_summary.json")
     md_text = _format_markdown_report(summary)
@@ -471,7 +563,8 @@ def main() -> None:
     parser.add_argument("--smoke", action="store_true", help="Fast synthetic smoke verification mode.")
     parser.add_argument("--output-dir", type=str, default=None, help="Output directory for reports/artifacts.")
     parser.add_argument("--ensemble-k", type=int, default=5, help="Number of bootstrap ensemble simulators.")
-    parser.add_argument("--n-bootstrap", type=int, default=200, help="Bootstrap resamples for 95% CI.")
+    parser.add_argument("--n-bootstrap", type=int, default=200, help="Bootstrap resamples for 95%% CI.")
+    parser.add_argument("--min-ess", type=float, default=20.0, help="Minimum Kish ESS for OPE significance.")
     args = parser.parse_args()
 
     cfg_path = args.config or ("configs/p1_smoke.yaml" if args.smoke else "configs/p1_kuairand_v11_4090.yaml")
@@ -482,7 +575,7 @@ def main() -> None:
 
     summary = run_v12_suite(
         cfg=cfg, out_dir=out_dir, smoke=bool(args.smoke),
-        ensemble_k=int(args.ensemble_k), n_bootstrap=int(args.n_bootstrap),
+        ensemble_k=int(args.ensemble_k), n_bootstrap=int(args.n_bootstrap), min_ess=float(args.min_ess),
     )
     print(_format_markdown_report(summary))
 
