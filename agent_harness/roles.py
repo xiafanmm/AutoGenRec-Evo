@@ -456,6 +456,11 @@ class CodingAgent:
                     "if hasattr(mod, 'update_hate_multiplier'):\n"
                     "    lam = mod.update_hate_multiplier(0.5, 0.01, 0.005)\n"
                     "    assert isinstance(lam, (int, float)) and math.isfinite(lam) and lam >= 0.0\n"
+                    "if hasattr(mod, 'compute_tail_diversity_bonus'):\n"
+                    "    tiers = torch.tensor([[0, 1, 2, 2], [2, 0, 1, 2]], dtype=torch.long)\n"
+                    "    cnts = torch.tensor([[5.0, 2.0, 1.0, 1.0], [1.0, 6.0, 3.0, 1.0]], dtype=torch.float32)\n"
+                    "    tb = mod.compute_tail_diversity_bonus(tiers, cnts, 0.25)\n"
+                    "    assert isinstance(tb, torch.Tensor) and tb.shape == tiers.shape and torch.isfinite(tb).all()\n"
                 )
                 proc = subprocess.run(
                     [sys.executable, "-c", smoke_script, str(target)],

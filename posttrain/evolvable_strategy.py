@@ -67,3 +67,17 @@ def update_hate_multiplier(
     step = float(lr) * (float(batch_hate) - float(target_hate))
     updated = float(lam) + step
     return max(0.0, min(float(max_lam), updated))
+
+
+def compute_tail_diversity_bonus(
+    item_tiers: torch.Tensor,
+    batch_exposure_counts: torch.Tensor,
+    tail_lambda: float = 0.0,
+) -> torch.Tensor:
+    """Compute per-slot inverse-exposure diversity bonus for Tail (tier==2) items."""
+    lam = max(0.0, float(tail_lambda))
+    if lam == 0.0:
+        return torch.zeros_like(item_tiers, dtype=torch.float32)
+    is_tail = (item_tiers == 2).to(dtype=torch.float32)
+    inv_pop = torch.rsqrt(batch_exposure_counts.to(dtype=torch.float32).clamp_min(1.0))
+    return lam * is_tail * inv_pop

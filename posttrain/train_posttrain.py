@@ -124,7 +124,15 @@ def run_posttrain(
     else:
         trainer = GRPOTrainer(model, scorer, trie, sid_payload["items"], histories, device, cfg)
 
-    train_stats = trainer.train(pt_cfg, baseline_hate_rate=baseline_hate_rate)
+    tail_lambda = float(pcfg.get("tail_lambda", 0.0))
+    tail_boost = float(gcfg.get("tail_boost", 0.0))
+    item_tiers = None
+    if tail_lambda > 0.0 or tail_boost > 0.0:
+        from eval_shift.shifted_simulator import compute_item_exposure_tiers
+
+        item_tiers, _ = compute_item_exposure_tiers(train_df, len(item_is_ad))
+
+    train_stats = trainer.train(pt_cfg, baseline_hate_rate=baseline_hate_rate, item_tiers=item_tiers)
     ckpt_path = out_dir / f"genrec_{algo}.pt"
     torch.save(model.state_dict(), ckpt_path)
 
@@ -150,6 +158,8 @@ def run_posttrain(
         prefill_batch_size=int(gcfg.get("eval_batch_size", 64)),
         ad_slot_strategy=str(gcfg.get("ad_slot_strategy", "fixed_interleave")),
         user_features=user_features[:, :user_feat_dim] if user_feat_dim > 0 else None,
+        tail_item_mask=(item_tiers == 2) if item_tiers is not None else None,
+        tail_boost=tail_boost,
     )
     save_json({str(k): v for k, v in recommendations.items()}, out_dir / "recommendations.json")
 

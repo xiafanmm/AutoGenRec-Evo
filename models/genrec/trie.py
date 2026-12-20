@@ -317,10 +317,21 @@ def _interleave_mix_slate(
     ad_slot_max: int,
     ad_slot_strategy: str = "fixed_interleave",
     fatigue_alpha: float = 0.15,
+    tail_item_mask: Optional[np.ndarray] = None,
+    tail_boost: float = 0.0,
 ) -> List[int]:
     n_ads = min(len(ad_cands), max(ad_slot_min, min(ad_slot_max, target_ad_slots)))
     n_org = max(0, top_k - n_ads)
-    selected_org = [iid for iid, _ in org_cands[:n_org]]
+    eff_org_cands = org_cands
+    if float(tail_boost) > 0.0 and tail_item_mask is not None and org_cands:
+        tb = float(tail_boost)
+        n_mask = len(tail_item_mask)
+        eff_org_cands = sorted(
+            org_cands,
+            key=lambda p: float(p[1]) + (tb if (0 <= int(p[0]) < n_mask and bool(tail_item_mask[int(p[0])])) else 0.0),
+            reverse=True,
+        )
+    selected_org = [iid for iid, _ in eff_org_cands[:n_org]]
     selected_ads = [iid for iid, _ in ad_cands[:n_ads]]
 
     if not selected_ads:
@@ -330,7 +341,7 @@ def _interleave_mix_slate(
         top_k=top_k,
         n_ads=len(selected_ads),
         ad_slot_strategy=ad_slot_strategy,
-        org_scores=[sc for _, sc in org_cands[:n_org]],
+        org_scores=[sc for _, sc in eff_org_cands[:n_org]],
         ad_scores=[sc for _, sc in ad_cands[:n_ads]],
         fatigue_alpha=fatigue_alpha,
     )
@@ -437,6 +448,8 @@ def trie_constrained_mix_decode_batch(
     ad_slot_strategy: str = "fixed_interleave",
     max_decode_beams: int = 1024,
     user_features: Optional[np.ndarray] = None,
+    tail_item_mask: Optional[np.ndarray] = None,
+    tail_boost: float = 0.0,
 ) -> Dict[int, List[int]]:
     """Batch-prefill and vectorized multi-user KV-cached Trie beam search grouped by context length."""
     model.eval()
@@ -506,5 +519,7 @@ def trie_constrained_mix_decode_batch(
                         ad_slot_min=ad_slot_min,
                         ad_slot_max=ad_slot_max,
                         ad_slot_strategy=ad_slot_strategy,
+                        tail_item_mask=tail_item_mask,
+                        tail_boost=tail_boost,
                     )
     return results
