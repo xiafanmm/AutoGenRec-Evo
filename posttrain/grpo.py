@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 from typing import Any, Dict, List, Tuple
 
 import torch
@@ -69,7 +70,7 @@ class AntiWindupPIDController:
         min_lam: float = 0.0,
         max_lam: float = 20.0,
         integral_min: float = -2.0,
-        integral_max: float = 5.0,
+        integral_max: float | None = None,
     ) -> None:
         self.kp = max(0.0, float(kp))
         self.ki = max(0.0, float(ki))
@@ -78,26 +79,39 @@ class AntiWindupPIDController:
         self.min_lam = float(min_lam)
         self.max_lam = float(max_lam)
         self.integral_min = float(integral_min)
-        self.integral_max = float(integral_max)
+        if integral_max is None:
+            self.integral_max = self.max_lam / max(self.ki, 1e-6) if self.ki > 0.0 else 0.0
+        else:
+            self.integral_max = float(integral_max)
         self.integral: float = 0.0
         self.prev_error: float | None = None
         self.lam: float = self.base_lam
         self.steps: int = 0
 
     def update(self, batch_hate: float, target_hate: float) -> float:
-        err = float(batch_hate) - float(target_hate)
+        bh, th = float(batch_hate), float(target_hate)
+        if not (math.isfinite(bh) and math.isfinite(th)):
+            return self.lam
+        err = bh - th
         deriv = 0.0 if self.prev_error is None else (err - self.prev_error)
         cand_int = max(self.integral_min, min(self.integral_max, self.integral + err))
         raw_out = self.base_lam + self.kp * err + self.ki * cand_int + self.kd * deriv
 
-        # Conditional Anti-Windup clamping: freeze integrator if saturated in the same direction
-        if (raw_out > self.max_lam and err > 0.0) or (raw_out < self.min_lam and err < 0.0):
-            raw_out = self.base_lam + self.kp * err + self.ki * self.integral + self.kd * deriv
+        # Standard conditional integration (Anti-Windup): freeze integrator on same-sign saturation
+        # and clamp output directly to the saturated bound so output stays strictly monotonic.
+        if raw_out >= self.max_lam:
+            if err <= 0.0:
+                self.integral = cand_int
+            self.lam = self.max_lam
+        elif raw_out <= self.min_lam:
+            if err >= 0.0:
+                self.integral = cand_int
+            self.lam = self.min_lam
         else:
             self.integral = cand_int
+            self.lam = float(raw_out)
 
         self.prev_error = err
-        self.lam = max(self.min_lam, min(self.max_lam, float(raw_out)))
         self.steps += 1
         return self.lam
 
@@ -202,6 +216,7 @@ class GRPOTrainer(PostTrainerInterface):
         user_histories: Dict[int, List[int]],
         device: torch.device,
         cfg: Dict[str, Any],
+        user_feedback_histories: Dict[int, List[int]] | None = None,
     ) -> None:
         self.policy = policy.to(device)
         self.ref_policy = copy.deepcopy(policy).to(device).eval()
@@ -211,6 +226,7 @@ class GRPOTrainer(PostTrainerInterface):
         self.trie = trie
         self.sid_items = sid_items
         self.user_histories = user_histories
+        self.user_feedback_histories = user_feedback_histories
         self.device = device
         self.cfg = cfg
 
@@ -253,7 +269,11 @@ class GRPOTrainer(PostTrainerInterface):
                 min_lam=0.0,
                 max_lam=dual_max,
                 integral_min=float(pcfg.get("pid_integral_min", -2.0)),
-                integral_max=float(pcfg.get("pid_integral_max", 5.0)),
+                integral_max=(
+                    float(pcfg["pid_integral_max"])
+                    if pcfg.get("pid_integral_max") is not None
+                    else None
+                ),
             )
             if (primal_dual and use_pid_dual)
             else None
@@ -286,6 +306,11 @@ class GRPOTrainer(PostTrainerInterface):
         global_step = 0
         estimated_total_steps = max(1, num_epochs * max(1, len(train_users)))
         train_contexts = {uid: self.user_histories[uid] for uid in train_users}
+        train_fb_contexts = (
+            {uid: self.user_feedback_histories[uid] for uid in train_users if uid in self.user_feedback_histories}
+            if self.user_feedback_histories is not None
+            else None
+        )
         uf_arr = (
             getattr(self.reward_scorer, "user_features", None)
             if int(getattr(self.policy, "user_feat_dim", 0)) > 0
@@ -308,6 +333,7 @@ class GRPOTrainer(PostTrainerInterface):
                 ad_slot_strategy=ad_slot_strategy,
                 prefill_batch_size=rollout_bs,
                 user_features=uf_arr,
+                user_feedback_contexts=train_fb_contexts,
             )
 
             valid_entries: List[Tuple[int, List[List[int]], List[List[int]]]] = []
@@ -361,26 +387,33 @@ class GRPOTrainer(PostTrainerInterface):
             ctxs_list = [self.user_histories[uid] for uid, _, _ in valid_entries]
             toks_list = [st_list for _, _, st_list in valid_entries]
             ufs_list = [uf_arr[uid] for uid, _, _ in valid_entries] if uf_arr is not None else None
+            fbs_list = (
+                [self.user_feedback_histories.get(uid, [0] * len(self.user_histories[uid])) for uid, _, _ in valid_entries]
+                if self.user_feedback_histories is not None
+                else None
+            )
             with torch.no_grad(), amp_autocast_context(self.device):
                 if credit_mode == "item_level":
                     old_lps_list = compute_multi_user_item_logprobs(
                         self.policy, ctxs_list, toks_list, self.device,
                         tokens_per_item=tokens_per_item, max_batch_size=logprob_bs,
-                        user_features_list=ufs_list,
+                        user_features_list=ufs_list, feedback_contexts_list=fbs_list,
                     )
                     ref_lps_list = compute_multi_user_item_logprobs(
                         self.ref_policy, ctxs_list, toks_list, self.device,
                         tokens_per_item=tokens_per_item, max_batch_size=logprob_bs,
-                        user_features_list=ufs_list,
+                        user_features_list=ufs_list, feedback_contexts_list=fbs_list,
                     )
                 else:
                     old_lps_list = compute_multi_user_slate_logprobs(
                         self.policy, ctxs_list, toks_list, self.device,
                         max_batch_size=logprob_bs, user_features_list=ufs_list,
+                        feedback_contexts_list=fbs_list,
                     )
                     ref_lps_list = compute_multi_user_slate_logprobs(
                         self.ref_policy, ctxs_list, toks_list, self.device,
                         max_batch_size=logprob_bs, user_features_list=ufs_list,
+                        feedback_contexts_list=fbs_list,
                     )
 
             rollouts: List[Tuple[int, List[List[int]], torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, float | None]] = []
@@ -413,17 +446,23 @@ class GRPOTrainer(PostTrainerInterface):
                 chunk_ctxs = [self.user_histories[r[0]] for r in chunk]
                 chunk_toks = [r[1] for r in chunk]
                 chunk_ufs = [uf_arr[r[0]] for r in chunk] if uf_arr is not None else None
+                chunk_fbs = (
+                    [self.user_feedback_histories.get(r[0], [0] * len(self.user_histories[r[0]])) for r in chunk]
+                    if self.user_feedback_histories is not None
+                    else None
+                )
                 with amp_autocast_context(self.device):
                     if credit_mode == "item_level":
                         new_lps_chunk = compute_multi_user_item_logprobs(
                             self.policy, chunk_ctxs, chunk_toks, self.device,
                             tokens_per_item=tokens_per_item, max_batch_size=logprob_bs,
-                            user_features_list=chunk_ufs,
+                            user_features_list=chunk_ufs, feedback_contexts_list=chunk_fbs,
                         )
                     else:
                         new_lps_chunk = compute_multi_user_slate_logprobs(
                             self.policy, chunk_ctxs, chunk_toks, self.device,
                             max_batch_size=logprob_bs, user_features_list=chunk_ufs,
+                            feedback_contexts_list=chunk_fbs,
                         )
 
                     chunk_losses: List[torch.Tensor] = []

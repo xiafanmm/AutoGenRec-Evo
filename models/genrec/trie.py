@@ -447,7 +447,7 @@ def trie_constrained_mix_decode(
         if uf_t.ndim == 1:
             uf_t = uf_t.unsqueeze(0)
         uf_t = uf_t[:, :uf_dim]
-    decode_uf = uf_t if (uf_t is not None and bool(getattr(model, "use_pepnet_gate", False))) else None
+    decode_uf = uf_t
     with amp_autocast_context(dev):
         if uf_t is not None or fb_t is not None:
             _, ctx_kvs = model.forward_with_cache(
@@ -561,10 +561,10 @@ def trie_constrained_mix_decode_batch(
                 sub_chunk = chunk[d_start:d_end]
                 if d_start == 0 and d_end == len(chunk):
                     sub_kvs = batch_kvs
-                    sub_uf = batch_uf if use_gate else None
+                    sub_uf = batch_uf
                 else:
                     sub_kvs = [(k[d_start:d_end], v[d_start:d_end]) for k, v in batch_kvs]
-                    sub_uf = batch_uf[d_start:d_end] if (use_gate and batch_uf is not None) else None
+                    sub_uf = batch_uf[d_start:d_end] if batch_uf is not None else None
 
                 org_cands_batch = _decode_branch_batched_users(
                     model=model,

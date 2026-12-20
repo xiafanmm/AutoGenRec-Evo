@@ -244,16 +244,28 @@ def slate_to_token_ids(
     return toks
 
 
+def _align_ctx_feedback(
+    fb_raw: Sequence[int] | None, ctx_len: int, suffix_len: int
+) -> List[int]:
+    if fb_raw is not None and len(fb_raw) >= ctx_len:
+        base = [int(x) for x in list(fb_raw)[-ctx_len:]]
+    else:
+        base = [0] * ctx_len
+    return base + [0] * max(0, int(suffix_len))
+
+
 def compute_slate_logprob(
     model: torch.nn.Module,
     context_tokens: Sequence[int],
     slate_tokens: Sequence[int],
     device: torch.device,
     user_feature: Any = None,
+    feedback_tokens: Sequence[int] | None = None,
 ) -> torch.Tensor:
     """Compute differentiable average log-prob of `slate_tokens` conditioned on `context_tokens`."""
     return compute_slate_logprobs_batch(
-        model, context_tokens, [slate_tokens], device, user_feature=user_feature
+        model, context_tokens, [slate_tokens], device,
+        user_feature=user_feature, feedback_tokens=feedback_tokens,
     )[0]
 
 
@@ -263,6 +275,7 @@ def compute_slate_logprobs_batch(
     slate_tokens_list: Sequence[Sequence[int]],
     device: torch.device,
     user_feature: Any = None,
+    feedback_tokens: Sequence[int] | None = None,
 ) -> torch.Tensor:
     """Compute differentiable average log-probs for G equal-length slates in a single batched forward."""
     if not slate_tokens_list:
@@ -278,6 +291,10 @@ def compute_slate_logprobs_batch(
 
     inp_t = torch.tensor(inps, dtype=torch.long, device=device)
     tgt_t = torch.tensor(tgts, dtype=torch.long, device=device)
+    fb_t = None
+    if feedback_tokens is not None and bool(getattr(model, "use_dual_feedback_tokens", False)):
+        fb_row = _align_ctx_feedback(feedback_tokens, len(ctx), n_slate - 1)
+        fb_t = torch.tensor([fb_row] * len(inps), dtype=torch.long, device=device)
 
     uf_dim = int(getattr(model, "user_feat_dim", 0))
     if user_feature is not None and uf_dim > 0:
@@ -285,7 +302,9 @@ def compute_slate_logprobs_batch(
         if uf_t.ndim == 1:
             uf_t = uf_t.unsqueeze(0)
         uf_t = uf_t[:, :uf_dim].expand(inp_t.shape[0], -1)
-        logits, _ = model(inp_t, user_features=uf_t)
+        logits, _ = model(inp_t, user_features=uf_t, feedback_ids=fb_t)
+    elif fb_t is not None:
+        logits, _ = model(inp_t, feedback_ids=fb_t)
     else:
         logits, _ = model(inp_t)
     log_probs = F.log_softmax(logits.float(), dim=-1)
@@ -304,6 +323,7 @@ def compute_item_logprobs_batch(
     tokens_per_item: int = 5,
     max_batch_size: int = 64,
     user_feature: Any = None,
+    feedback_tokens: Sequence[int] | None = None,
 ) -> torch.Tensor:
     """Compute per-item average log-probs (G, K) conditioned independently on `context_tokens`.
 
@@ -355,12 +375,20 @@ def compute_item_logprobs_batch(
         if uf_base.ndim == 1:
             uf_base = uf_base.unsqueeze(0)
         uf_base = uf_base[:, :uf_dim]
+    fb_row = (
+        _align_ctx_feedback(feedback_tokens, ctx_len, tokens_per_item - 1)
+        if (feedback_tokens is not None and bool(getattr(model, "use_dual_feedback_tokens", False)))
+        else None
+    )
     for start in range(0, len(unique_items), step_bs):
         end = min(start + step_bs, len(unique_items))
         inp_t = torch.tensor(inps[start:end], dtype=torch.long, device=device)
         tgt_t = torch.tensor(tgts[start:end], dtype=torch.long, device=device)
+        fb_t = torch.tensor([fb_row] * inp_t.shape[0], dtype=torch.long, device=device) if fb_row is not None else None
         if uf_base is not None:
-            logits, _ = model(inp_t, user_features=uf_base.expand(inp_t.shape[0], -1))
+            logits, _ = model(inp_t, user_features=uf_base.expand(inp_t.shape[0], -1), feedback_ids=fb_t)
+        elif fb_t is not None:
+            logits, _ = model(inp_t, feedback_ids=fb_t)
         else:
             logits, _ = model(inp_t)
         log_probs = F.log_softmax(logits.float(), dim=-1)
@@ -380,6 +408,7 @@ def compute_multi_user_slate_logprobs(
     device: torch.device,
     max_batch_size: int = 128,
     user_features_list: Sequence[Any] | None = None,
+    feedback_contexts_list: Sequence[Sequence[int]] | None = None,
 ) -> List[torch.Tensor]:
     """Batch slate-level log-probs across multiple users grouped by clipped context length."""
     n_users = len(contexts)
@@ -388,6 +417,7 @@ def compute_multi_user_slate_logprobs(
 
     uf_dim = int(getattr(model, "user_feat_dim", 0))
     use_uf = user_features_list is not None and uf_dim > 0
+    use_fb = feedback_contexts_list is not None and bool(getattr(model, "use_dual_feedback_tokens", False))
     results: List[torch.Tensor | None] = [None] * n_users
     buckets: Dict[Tuple[int, int], List[Tuple[int, List[int], Sequence[Sequence[int]]]]] = {}
     for u_idx, (ctx_raw, slates) in enumerate(zip(contexts, slates_per_user)):
@@ -407,6 +437,7 @@ def compute_multi_user_slate_logprobs(
         all_inps: List[List[int]] = []
         all_tgts: List[List[int]] = []
         all_ufs: List[np.ndarray] = []
+        all_fbs: List[List[int]] = []
         slices: List[Tuple[int, int, int]] = []
         for u_idx, ctx, slates in entries:
             s_start = len(all_inps)
@@ -415,11 +446,18 @@ def compute_multi_user_slate_logprobs(
                 if (use_uf and user_features_list is not None)
                 else None
             )
+            u_fb = (
+                _align_ctx_feedback(feedback_contexts_list[u_idx], ctx_len, n_slate - 1)
+                if (use_fb and feedback_contexts_list is not None)
+                else None
+            )
             for st in slates:
                 all_inps.append(ctx + list(st)[:-1])
                 all_tgts.append(list(st))
                 if u_feat is not None:
                     all_ufs.append(u_feat)
+                if u_fb is not None:
+                    all_fbs.append(u_fb)
             slices.append((u_idx, s_start, len(all_inps)))
 
         chunk_lps: List[torch.Tensor] = []
@@ -427,9 +465,12 @@ def compute_multi_user_slate_logprobs(
             end = min(start + step_bs, len(all_inps))
             inp_t = torch.tensor(all_inps[start:end], dtype=torch.long, device=device)
             tgt_t = torch.tensor(all_tgts[start:end], dtype=torch.long, device=device)
+            fb_t = torch.tensor(all_fbs[start:end], dtype=torch.long, device=device) if use_fb else None
             if use_uf:
                 uf_t = torch.from_numpy(np.stack(all_ufs[start:end], axis=0)).to(device)
-                logits, _ = model(inp_t, user_features=uf_t)
+                logits, _ = model(inp_t, user_features=uf_t, feedback_ids=fb_t)
+            elif fb_t is not None:
+                logits, _ = model(inp_t, feedback_ids=fb_t)
             else:
                 logits, _ = model(inp_t)
             log_probs = F.log_softmax(logits.float(), dim=-1)
@@ -452,6 +493,7 @@ def compute_multi_user_item_logprobs(
     tokens_per_item: int = 5,
     max_batch_size: int = 256,
     user_features_list: Sequence[Any] | None = None,
+    feedback_contexts_list: Sequence[Sequence[int]] | None = None,
 ) -> List[torch.Tensor]:
     """Batch item-level log-probs across multiple users grouped by clipped context length with deduplication."""
     n_users = len(contexts)
@@ -460,6 +502,7 @@ def compute_multi_user_item_logprobs(
 
     uf_dim = int(getattr(model, "user_feat_dim", 0))
     use_uf = user_features_list is not None and uf_dim > 0
+    use_fb = feedback_contexts_list is not None and bool(getattr(model, "use_dual_feedback_tokens", False))
     results: List[torch.Tensor | None] = [None] * n_users
     max_ctx = max(1, model.max_seq_len - tokens_per_item)
     buckets: Dict[int, List[Tuple[int, List[int], Sequence[Sequence[int]]]]] = {}
@@ -478,6 +521,7 @@ def compute_multi_user_item_logprobs(
         all_inps: List[List[int]] = []
         all_tgts: List[List[int]] = []
         all_ufs: List[np.ndarray] = []
+        all_fbs: List[List[int]] = []
         user_maps: List[Tuple[int, int, List[List[int]]]] = []
 
         for u_idx, ctx, slates in entries:
@@ -495,6 +539,11 @@ def compute_multi_user_item_logprobs(
                 if (use_uf and user_features_list is not None)
                 else None
             )
+            u_fb = (
+                _align_ctx_feedback(feedback_contexts_list[u_idx], ctx_len, tokens_per_item - 1)
+                if (use_fb and feedback_contexts_list is not None)
+                else None
+            )
             for st in slates:
                 row_idx: List[int] = []
                 for k in range(k_items):
@@ -507,6 +556,8 @@ def compute_multi_user_item_logprobs(
                         all_tgts.append(list(toks))
                         if u_feat is not None:
                             all_ufs.append(u_feat)
+                        if u_fb is not None:
+                            all_fbs.append(u_fb)
                     row_idx.append(loc)
                 inv_indices.append(row_idx)
             user_maps.append((u_idx, base_offset, inv_indices))
@@ -516,9 +567,12 @@ def compute_multi_user_item_logprobs(
             end = min(start + step_bs, len(all_inps))
             inp_t = torch.tensor(all_inps[start:end], dtype=torch.long, device=device)
             tgt_t = torch.tensor(all_tgts[start:end], dtype=torch.long, device=device)
+            fb_t = torch.tensor(all_fbs[start:end], dtype=torch.long, device=device) if use_fb else None
             if use_uf:
                 uf_t = torch.from_numpy(np.stack(all_ufs[start:end], axis=0)).to(device)
-                logits, _ = model(inp_t, user_features=uf_t)
+                logits, _ = model(inp_t, user_features=uf_t, feedback_ids=fb_t)
+            elif fb_t is not None:
+                logits, _ = model(inp_t, feedback_ids=fb_t)
             else:
                 logits, _ = model(inp_t)
             log_probs = F.log_softmax(logits.float(), dim=-1)
@@ -545,6 +599,7 @@ def _sample_branch_batched_users(
     items_per_candidate: int,
     temperature: float,
     device: torch.device,
+    batch_user_features: torch.Tensor | None = None,
 ) -> List[List[List[Tuple[int, float]]]]:
     """Vectorized GPU-side Trie sampling across B users x num_candidates x oversample streams."""
     bsz = batch_kvs[0][0].shape[0]
@@ -564,6 +619,11 @@ def _sample_branch_batched_users(
         )
         for k, v in batch_kvs
     ]
+    cur_uf = (
+        batch_user_features.repeat_interleave(streams_per_user, dim=0)
+        if batch_user_features is not None
+        else None
+    )
     cur_toks = torch.full((total_streams, 1), first_token, dtype=torch.long, device=device)
     scores = torch.zeros(total_streams, dtype=torch.float32, device=device)
     cur_nodes: torch.Tensor | None = None
@@ -573,7 +633,10 @@ def _sample_branch_batched_users(
 
     with amp_autocast_context(device):
         for step in range(1, tokens_per_item):
-            logits, cur_kvs = model.forward_with_cache(cur_toks, past_kvs=cur_kvs)
+            if cur_uf is not None:
+                logits, cur_kvs = model.forward_with_cache(cur_toks, past_kvs=cur_kvs, user_features=cur_uf)
+            else:
+                logits, cur_kvs = model.forward_with_cache(cur_toks, past_kvs=cur_kvs)
             step_logits = logits[:, -1, :].float() * inv_temp
             vocab_size = step_logits.shape[-1]
 
@@ -641,6 +704,7 @@ def sample_candidate_slates_batch(
     prefill_batch_size: int = 64,
     max_rollout_streams: int = 1024,
     user_features: np.ndarray | None = None,
+    user_feedback_contexts: Dict[int, List[int]] | None = None,
 ) -> Dict[int, List[List[int]]]:
     """Sample `num_candidates` slates per user across multiple users via batched KV-cached GPU rollout."""
     model.eval()
@@ -652,6 +716,7 @@ def sample_candidate_slates_batch(
     rollout_chunk = max(1, min(prefill_batch_size, max_rollout_streams // streams_per_user))
     uf_dim = int(getattr(model, "user_feat_dim", 0))
     use_uf = user_features is not None and uf_dim > 0
+    use_fb = user_feedback_contexts is not None and bool(getattr(model, "use_dual_feedback_tokens", False))
 
     by_len: Dict[int, List[Tuple[int, List[int]]]] = {}
     for uid, ctx in user_contexts.items():
@@ -663,13 +728,25 @@ def sample_candidate_slates_batch(
         for start in range(0, len(entries), prefill_batch_size):
             chunk = entries[start : start + prefill_batch_size]
             batch_inp = torch.tensor([c for _, c in chunk], dtype=torch.long, device=dev)
+            batch_uf: torch.Tensor | None = None
+            batch_fb: torch.Tensor | None = None
+            if use_fb and user_feedback_contexts is not None:
+                fb_rows = [
+                    _align_ctx_feedback(user_feedback_contexts.get(uid), len(c), 0)
+                    for uid, c in chunk
+                ]
+                batch_fb = torch.tensor(fb_rows, dtype=torch.long, device=dev)
             with amp_autocast_context(dev):
                 if use_uf and user_features is not None:
                     uids_chunk = [uid for uid, _ in chunk]
                     batch_uf = torch.from_numpy(
                         np.asarray(user_features[uids_chunk, :uf_dim], dtype=np.float32)
                     ).to(dev)
-                    _, batch_kvs = model.forward_with_cache(batch_inp, past_kvs=None, user_features=batch_uf)
+                    _, batch_kvs = model.forward_with_cache(
+                        batch_inp, past_kvs=None, user_features=batch_uf, feedback_ids=batch_fb
+                    )
+                elif batch_fb is not None:
+                    _, batch_kvs = model.forward_with_cache(batch_inp, past_kvs=None, feedback_ids=batch_fb)
                 else:
                     _, batch_kvs = model.forward_with_cache(batch_inp, past_kvs=None)
 
@@ -678,8 +755,10 @@ def sample_candidate_slates_batch(
                 sub_chunk = chunk[r_start:r_end]
                 if r_start == 0 and r_end == len(chunk):
                     sub_kvs = batch_kvs
+                    sub_uf = batch_uf
                 else:
                     sub_kvs = [(k[r_start:r_end], v[r_start:r_end]) for k, v in batch_kvs]
+                    sub_uf = batch_uf[r_start:r_end] if batch_uf is not None else None
 
                 org_batch = _sample_branch_batched_users(
                     model=model,
@@ -691,6 +770,7 @@ def sample_candidate_slates_batch(
                     items_per_candidate=top_k,
                     temperature=temperature,
                     device=dev,
+                    batch_user_features=sub_uf,
                 )
                 ad_batch = _sample_branch_batched_users(
                     model=model,
@@ -702,6 +782,7 @@ def sample_candidate_slates_batch(
                     items_per_candidate=ad_items_per_cand,
                     temperature=temperature,
                     device=dev,
+                    batch_user_features=sub_uf,
                 )
                 for (uid, _ctx), org_groups, ad_groups in zip(sub_chunk, org_batch, ad_batch):
                     slates: List[List[int]] = []

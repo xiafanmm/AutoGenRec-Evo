@@ -98,11 +98,11 @@ posttrain:
   weight_decay: 0.01
   epochs: 4
   batch_size: 64
-  # L4 22.03 GiB proven OOM-safe micro-batch (peak < 18 GiB)
+  # L4 22.03 GiB proven OOM-safe micro-batch (16-user effective batch, peak < 16 GiB)
   grpo_user_batch_size: 4
   grad_accum_steps: 4
-  rollout_batch_size: 128
-  logprob_batch_size: 128
+  rollout_batch_size: 64
+  logprob_batch_size: 64
   max_train_users: 2000
   dpo_beta: 0.1
   dpo_candidates_per_user: 6
@@ -116,7 +116,7 @@ posttrain:
   pid_ki: 2.0
   pid_kd: 3.0
   pid_integral_min: -1.0
-  pid_integral_max: 4.0
+  pid_integral_max: 10.0 # Steady-state ki * integral_max = 20.0 == dual_max
   dual_lr: 5.0
   dual_max: 20.0
   sampling_temperature: 1.15
