@@ -458,6 +458,21 @@ def _sample_candidates_from_kvs(
     return out
 
 
+def _build_feedback_tensor(
+    chunk: Sequence[Tuple[int, List[int]]],
+    user_feedback_contexts: Optional[Dict[int, List[int]]],
+    model: torch.nn.Module,
+    device: torch.device,
+) -> Optional[torch.Tensor]:
+    if user_feedback_contexts is None or not bool(getattr(model, "use_dual_feedback_tokens", False)):
+        return None
+    rows: List[List[int]] = []
+    for uid, c in chunk:
+        fb = user_feedback_contexts.get(uid)
+        rows.append(list(fb[-len(c) :]) if (fb is not None and len(fb) >= len(c)) else [0] * len(c))
+    return torch.tensor(rows, dtype=torch.long, device=device)
+
+
 @torch.no_grad()
 def sample_tts_candidates_batch(
     model: torch.nn.Module,
@@ -486,6 +501,7 @@ def sample_tts_candidates_batch(
     tail_branch_boost: Optional[float] = None,
     item_features: Optional[np.ndarray] = None,
     item_sid_tokens: Optional[Dict[int, Tuple[int, ...]]] = None,
+    user_feedback_contexts: Optional[Dict[int, List[int]]] = None,
 ) -> Dict[int, List[List[int]]]:
     """Sample N legal, diverse mix-ranked candidate slates per user sharing one KV-cache prefill."""
     model.eval()
@@ -509,13 +525,19 @@ def sample_tts_candidates_batch(
         for start in range(0, len(entries), prefill_batch_size):
             chunk = entries[start : start + prefill_batch_size]
             batch_inp = torch.tensor([c for _, c in chunk], dtype=torch.long, device=dev)
+            batch_uf: Optional[torch.Tensor] = None
+            batch_fb = _build_feedback_tensor(chunk, user_feedback_contexts, model, dev)
             with amp_autocast_context(dev):
                 if use_uf and user_features is not None:
                     uids_c = [uid for uid, _ in chunk]
                     batch_uf = torch.from_numpy(
                         np.asarray(user_features[uids_c, :uf_dim], dtype=np.float32)
                     ).to(dev)
-                    _, batch_kvs = model.forward_with_cache(batch_inp, past_kvs=None, user_features=batch_uf)
+                    _, batch_kvs = model.forward_with_cache(
+                        batch_inp, past_kvs=None, user_features=batch_uf, feedback_ids=batch_fb
+                    )
+                elif batch_fb is not None:
+                    _, batch_kvs = model.forward_with_cache(batch_inp, past_kvs=None, feedback_ids=batch_fb)
                 else:
                     _, batch_kvs = model.forward_with_cache(batch_inp, past_kvs=None)
 
@@ -527,6 +549,11 @@ def sample_tts_candidates_batch(
                     if (r_start == 0 and r_end == len(chunk))
                     else [(k[r_start:r_end], v[r_start:r_end]) for k, v in batch_kvs]
                 )
+                sub_uf = (
+                    batch_uf
+                    if (batch_uf is not None and r_start == 0 and r_end == len(chunk))
+                    else (batch_uf[r_start:r_end] if batch_uf is not None else None)
+                )
                 sub_res = _sample_candidates_from_kvs(
                     model=model, sub_kvs=sub_kvs, sub_uids=sub_uids, trie=trie, item_is_ad=item_is_ad,
                     n_stoch=n_stoch, include_greedy_anchor=include_greedy_anchor, top_k=top_k,
@@ -536,6 +563,7 @@ def sample_tts_candidates_batch(
                     mmr_lambda=mmr_lambda, tail_item_mask=tail_item_mask, tail_bonus=tail_bonus,
                     min_tail_quota=min_tail_quota, tail_branch_boost=tail_branch_boost,
                     item_features=item_features, item_sid_tokens=item_sid_tokens,
+                    sub_user_features=sub_uf,
                 )
                 results.update(sub_res)
     return results
@@ -670,6 +698,7 @@ def score_and_select_best_slate(
                 others = [i for i in range(len(adj_u)) if i != best_local]
             second_best = float(np.max(adj_u[others])) if others else float(adj_u[best_local])
             per_user_details[uid] = {
+                "best_util": float(pu[best_local]),
                 "best_score": float(adj_u[best_local]),
                 "margin": float(adj_u[best_local]) - second_best,
                 "best_hate": float(ph[best_local]),
@@ -733,6 +762,7 @@ class TTSBestOfNDecoder:
         early_stop_margin: float = 0.15,
         early_stop_hate_ratio: float = 0.98,
         latency_budget_ms_per_user: Optional[float] = None,
+        user_feedback_contexts: Optional[Dict[int, List[int]]] = None,
     ) -> None:
         self.model = model.eval()
         self.trie = trie
@@ -771,6 +801,7 @@ class TTSBestOfNDecoder:
         self.latency_budget_ms_per_user = (
             float(latency_budget_ms_per_user) if latency_budget_ms_per_user is not None else None
         )
+        self.user_feedback_contexts = user_feedback_contexts
         self._item_sid_tokens = self.trie.item_tokens or None
 
     @torch.no_grad()
@@ -833,6 +864,7 @@ class TTSBestOfNDecoder:
                 tail_branch_boost=self.tail_branch_boost,
                 item_features=self.item_features,
                 item_sid_tokens=self._item_sid_tokens,
+                user_feedback_contexts=self.user_feedback_contexts,
             )
             sel, st = score_and_select_best_slate(
                 verifier=self.verifier,
@@ -927,7 +959,7 @@ class TTSBestOfNDecoder:
                 mmr_lambda=self.mmr_lambda, tail_item_mask=self.tail_item_mask,
                 tail_bonus=self.tail_bonus, min_tail_quota=self.min_tail_quota,
                 tail_branch_boost=self.tail_branch_boost, item_features=self.item_features,
-                item_sid_tokens=self._item_sid_tokens,
+                item_sid_tokens=self._item_sid_tokens, user_feedback_contexts=self.user_feedback_contexts,
             )
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)
@@ -1028,10 +1060,16 @@ class TTSBestOfNDecoder:
                     torch.cuda.synchronize(self.device)
                 t_c0 = time.perf_counter()
                 batch_inp = torch.tensor([c for _, c in chunk], dtype=torch.long, device=self.device)
+                b_uf: Optional[torch.Tensor] = None
+                b_fb = _build_feedback_tensor(chunk, self.user_feedback_contexts, self.model, self.device)
                 with amp_autocast_context(self.device):
                     if model_uf is not None:
                         b_uf = torch.from_numpy(np.asarray(model_uf[[u for u, _ in chunk]], dtype=np.float32)).to(self.device)
-                        _, batch_kvs = self.model.forward_with_cache(batch_inp, past_kvs=None, user_features=b_uf)
+                        _, batch_kvs = self.model.forward_with_cache(
+                            batch_inp, past_kvs=None, user_features=b_uf, feedback_ids=b_fb
+                        )
+                    elif b_fb is not None:
+                        _, batch_kvs = self.model.forward_with_cache(batch_inp, past_kvs=None, feedback_ids=b_fb)
                     else:
                         _, batch_kvs = self.model.forward_with_cache(batch_inp, past_kvs=None)
 
@@ -1050,12 +1088,22 @@ class TTSBestOfNDecoder:
                     act_kvs = batch_kvs if len(active_pos) == len(chunk) else [
                         (k.index_select(0, idx_t), v.index_select(0, idx_t)) for k, v in batch_kvs
                     ]
+                    act_uf = (
+                        b_uf
+                        if (b_uf is not None and len(active_pos) == len(chunk))
+                        else (b_uf.index_select(0, idx_t) if b_uf is not None else None)
+                    )
                     streams_u = max(1, max(1, n_stoch) * max(self.top_k + 4, int(self.top_k * 1.6)))
                     r_chunk = max(1, min(len(active_pos), max_rollout_streams // streams_u))
                     cand_off = max(0, prev_n - (1 if self.include_greedy_anchor else 0))
                     for r0 in range(0, len(active_pos), r_chunk):
                         r1 = min(r0 + r_chunk, len(active_pos))
                         sub_kvs = act_kvs if (r0 == 0 and r1 == len(active_pos)) else [(k[r0:r1], v[r0:r1]) for k, v in act_kvs]
+                        sub_uf = (
+                            act_uf
+                            if (act_uf is not None and r0 == 0 and r1 == len(active_pos))
+                            else (act_uf[r0:r1] if act_uf is not None else None)
+                        )
                         new_cands = _sample_candidates_from_kvs(
                             model=self.model, sub_kvs=sub_kvs, sub_uids=active_uids[r0:r1], trie=self.trie,
                             item_is_ad=self.item_is_ad, n_stoch=n_stoch, include_greedy_anchor=inc_anchor,
@@ -1066,6 +1114,7 @@ class TTSBestOfNDecoder:
                             tail_bonus=self.tail_bonus, min_tail_quota=self.min_tail_quota,
                             tail_branch_boost=self.tail_branch_boost, item_features=self.item_features,
                             item_sid_tokens=self._item_sid_tokens, candidate_offset=cand_off,
+                            sub_user_features=sub_uf,
                         )
                         for u, sls in new_cands.items():
                             cands_pool[u].extend(sls)
@@ -1112,7 +1161,7 @@ class TTSBestOfNDecoder:
                         if stage_n >= max_n or over_budget or confident:
                             recommendations[uid] = sel[uid]
                             used_n[uid] = int(stage_n)
-                            ver_scores.append(float(det.get("best_score", 0.0)))
+                            ver_scores.append(float(det.get("best_util", det.get("best_score", 0.0))))
                             ver_hates.append(float(det.get("best_hate", 0.0)))
                             red_vals.append(float(det.get("redundancy", 0.0)))
                             tail_vals.append(float(det.get("tail_count", 0)))

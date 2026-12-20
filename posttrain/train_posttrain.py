@@ -15,7 +15,8 @@ from eval_locked.train_simulator import load_frozen_simulator
 from eval_locked.user_simulator import run_simulated_ab
 from models.genrec.model import GenRecDecoder
 from models.genrec.train_sft import (
-    _build_user_token_histories,
+    FEEDBACK_NEUTRAL,
+    build_user_feedback_histories,
     resolve_user_feat_dim,
     train_and_evaluate_sft,
 )
@@ -76,12 +77,14 @@ def run_posttrain(
     gcfg = cfg["genrec"]
     max_hist_items = int(cfg["data"].get("max_history_len", 16))
     sampling_mode = str(gcfg.get("sft_sampling_mode", "click_only"))
-    histories = _build_user_token_histories(
+    use_dual_fb = bool(gcfg.get("use_dual_feedback_tokens", False))
+    histories, fb_histories, _, _ = build_user_feedback_histories(
         train_df,
         sid_payload["items"],
         max_history_items=max_hist_items,
-        positive_only=True,
         sampling_mode=sampling_mode,
+        use_dual_feedback_tokens=use_dual_fb,
+        use_d2q_deconfound=False,
     )
 
     user_feat_dim = resolve_user_feat_dim(gcfg, user_features)
@@ -122,9 +125,15 @@ def run_posttrain(
     )
 
     if algo == "dpo":
-        trainer = DPOTrainer(model, scorer, trie, sid_payload["items"], histories, device, cfg)
+        trainer = DPOTrainer(
+            model, scorer, trie, sid_payload["items"], histories, device, cfg,
+            user_feedback_histories=fb_histories,
+        )
     else:
-        trainer = GRPOTrainer(model, scorer, trie, sid_payload["items"], histories, device, cfg)
+        trainer = GRPOTrainer(
+            model, scorer, trie, sid_payload["items"], histories, device, cfg,
+            user_feedback_histories=fb_histories,
+        )
 
     tail_lambda = float(pcfg.get("tail_lambda", 0.0))
     tail_boost = float(gcfg.get("tail_boost", 0.0))
@@ -145,6 +154,11 @@ def run_posttrain(
 
     top_k = int(gcfg.get("top_k", 10))
     user_contexts = {uid: histories.get(uid, [BOS_TOKEN_ID]) for uid in eval_users}
+    fb_contexts = (
+        {uid: fb_histories.get(uid, [FEEDBACK_NEUTRAL]) for uid in eval_users}
+        if fb_histories is not None
+        else None
+    )
     recommendations = trie_constrained_mix_decode_batch(
         model=model,
         user_contexts=user_contexts,
@@ -162,6 +176,7 @@ def run_posttrain(
         user_features=user_features[:, :user_feat_dim] if user_feat_dim > 0 else None,
         tail_item_mask=(item_tiers == 2) if item_tiers is not None else None,
         tail_boost=tail_boost,
+        user_feedback_contexts=fb_contexts,
     )
     save_json({str(k): v for k, v in recommendations.items()}, out_dir / "recommendations.json")
 

@@ -323,3 +323,184 @@ def test_v11_pack2_configs_and_end_to_end_sft_grpo_smoke(tmp_path: Path) -> None
     assert grpo_report["meta"]["posttrain_stats"]["pid_state"] is not None
     assert np.isfinite(grpo_report["simulated_ab"]["composite_utility"])
     assert grpo_report["guardrails"]["ad_ratio_ok"] is True
+
+
+def test_v11_b1_regression_tts_n1_and_grpo_rollout_exact_alignment() -> None:
+    """B1 regression: PEPNet + DualFeedback must align TTS N=1, Trie decode, GRPO rollout, and logprobs (<1e-5)."""
+    from models.tts.search import TTSBestOfNDecoder, sample_tts_candidates_batch
+    from models.tts.verifier import SlateProcessVerifier
+    from posttrain.reward import (
+        compute_item_logprobs_batch,
+        compute_multi_user_item_logprobs,
+        compute_multi_user_slate_logprobs,
+        compute_slate_logprobs_batch,
+        sample_candidate_slates_batch,
+    )
+
+    torch.manual_seed(17)
+    num_users, num_items, tokens_per_item = 8, 40, 4
+    item_is_ad = np.zeros(num_items, dtype=np.int64)
+    item_is_ad[30:] = 1
+    trie = SemanticIDTrie()
+    for i in range(30):
+        trie.insert([ORG_TOKEN_ID, 4 + (i // 6), 10 + (i % 6), 20 + i], i)
+    for i in range(30, 40):
+        trie.insert([AD_TOKEN_ID, 4 + ((i - 30) // 5), 10 + ((i - 30) % 5), 20 + i], i)
+
+    model = GenRecDecoder(
+        vocab_size=64, d_model=32, n_heads=4, n_layers=2, d_ff=64,
+        max_seq_len=64, dropout=0.0, pad_token_id=PAD_TOKEN_ID,
+        user_feat_dim=8, use_pepnet_gate=True, use_dual_feedback_tokens=True,
+    )
+    with torch.no_grad():
+        for p in model.pepnet_gate.parameters():
+            p.normal_(0.0, 0.5)
+        model.feedback_emb.weight[1:].normal_(0.0, 0.5)
+    model.eval()
+
+    rng = np.random.default_rng(17)
+    user_features = rng.normal(0.0, 1.0, size=(num_users, 8)).astype(np.float32)
+    item_features = rng.normal(0.0, 1.0, size=(num_items, 6)).astype(np.float32)
+    user_contexts = {
+        u: [BOS_TOKEN_ID] + list(trie.item_tokens[u]) + list(trie.item_tokens[(u + 5) % 30])
+        for u in range(num_users)
+    }
+    fb_contexts = {
+        u: [FEEDBACK_NEUTRAL] + [FEEDBACK_POS] * tokens_per_item + [FEEDBACK_NEG] * tokens_per_item
+        for u in range(num_users)
+    }
+
+    # 1. Exact slate alignment across trie_batch, sample_tts_candidates(N=1), decode_batch(N=1), decode_dynamic_n(1)
+    trie_recs = trie_constrained_mix_decode_batch(
+        model, user_contexts, trie, top_k=10, beam_size=12, tokens_per_item=tokens_per_item,
+        temperature=1.0, target_ad_slots=2, ad_slot_min=1, ad_slot_max=2,
+        ad_slot_strategy="fatigue_aware", user_features=user_features, user_feedback_contexts=fb_contexts,
+    )
+    tts_cands = sample_tts_candidates_batch(
+        model, user_contexts, trie, item_is_ad, num_candidates=1, top_k=10, beam_size=12,
+        tokens_per_item=tokens_per_item, target_ad_slots=2, ad_slot_min=1, ad_slot_max=2,
+        ad_slot_strategy="fatigue_aware", user_features=user_features,
+        include_greedy_anchor=True, user_feedback_contexts=fb_contexts,
+    )
+    verifier = SlateProcessVerifier(in_dim=8 + 6 + 5, d_model=16, n_heads=2, d_ff=32, n_layers=1).eval()
+    decoder = TTSBestOfNDecoder(
+        model=model, trie=trie, verifier=verifier, user_features=user_features,
+        item_features=item_features, item_is_ad=item_is_ad, tokens_per_item=tokens_per_item,
+        top_k=10, beam_size=12, target_ad_slots=2, ad_slot_min=1, ad_slot_max=2,
+        ad_slot_strategy="fatigue_aware", device=torch.device("cpu"),
+        include_greedy_anchor=True, user_feedback_contexts=fb_contexts,
+    )
+    dec_n1, _ = decoder.decode_batch(user_contexts, num_candidates=1, seed=42)
+    dyn_n1, _ = decoder.decode_dynamic_n(user_contexts, max_candidates=1, seed=42)
+
+    for u in range(num_users):
+        assert tts_cands[u][0] == trie_recs[u], f"TTS N=1 anchor drifted on user {u}"
+        assert dec_n1[u] == trie_recs[u], f"TTSBestOfNDecoder N=1 drifted on user {u}"
+        assert dyn_n1[u] == trie_recs[u], f"decode_dynamic_n(1) drifted on user {u}"
+
+    # 2. GRPO rollout _sample_branch_batched_users vs _decode_branch_batched_users (beam_size=1) + logprob (<1e-5)
+    from models.genrec.trie import _decode_branch_batched_users
+    from posttrain.reward import _sample_branch_batched_users
+
+    dev = torch.device("cpu")
+    b_inp = torch.tensor([user_contexts[u] for u in range(num_users)], dtype=torch.long, device=dev)
+    b_fb = torch.tensor([fb_contexts[u] for u in range(num_users)], dtype=torch.long, device=dev)
+    b_uf = torch.from_numpy(user_features).to(dev)
+    with torch.no_grad():
+        _, b_kvs = model.forward_with_cache(b_inp, past_kvs=None, user_features=b_uf, feedback_ids=b_fb)
+    for first_tok in (ORG_TOKEN_ID, AD_TOKEN_ID):
+        greedy_beam = _decode_branch_batched_users(
+            model, b_kvs, trie, first_tok, tokens_per_item, beam_size=1, temperature=1.0,
+            device=dev, batch_user_features=b_uf,
+        )
+        greedy_roll = _sample_branch_batched_users(
+            model, b_kvs, trie, first_tok, tokens_per_item, num_candidates=1, items_per_candidate=1,
+            temperature=1e-4, device=dev, batch_user_features=b_uf,
+        )
+        for u in range(num_users):
+            assert greedy_roll[u][0][0][0] == greedy_beam[u][0][0]
+
+    ctxs = [user_contexts[u] for u in range(num_users)]
+    fbs = [fb_contexts[u] for u in range(num_users)]
+    ufs = [user_features[u] for u in range(num_users)]
+    sl_toks = [[[t for iid in trie_recs[u] for t in trie.item_tokens[iid]]] for u in range(num_users)]
+    with torch.no_grad():
+        mu_item = compute_multi_user_item_logprobs(
+            model, ctxs, sl_toks, dev, tokens_per_item=tokens_per_item,
+            user_features_list=ufs, feedback_contexts_list=fbs,
+        )
+        mu_slate = compute_multi_user_slate_logprobs(
+            model, ctxs, sl_toks, dev, user_features_list=ufs, feedback_contexts_list=fbs,
+        )
+        mu_item_nofb = compute_multi_user_item_logprobs(
+            model, ctxs, sl_toks, dev, tokens_per_item=tokens_per_item, user_features_list=ufs,
+        )
+        for u in range(num_users):
+            ref_item = compute_item_logprobs_batch(
+                model, ctxs[u], sl_toks[u], dev, tokens_per_item=tokens_per_item,
+                user_feature=ufs[u], feedback_tokens=fbs[u],
+            )
+            ref_slate = compute_slate_logprobs_batch(
+                model, ctxs[u], sl_toks[u], dev, user_feature=ufs[u], feedback_tokens=fbs[u],
+            )
+            assert float((mu_item[u] - ref_item).abs().max().item()) < 1e-5
+            assert float((mu_slate[u] - ref_slate).abs().max().item()) < 1e-5
+        assert float(max((a - b).abs().max().item() for a, b in zip(mu_item, mu_item_nofb))) > 1e-2
+
+
+def test_v11_b2_w1_w2_regression_pid_nan_monotonic_steady_state_and_l4_config() -> None:
+    """B2/W1/W2 regression: NaN/Inf immunity, strict boundary monotonicity, steady-state dual_max, L4 config."""
+    # 1. NaN / +Inf / -Inf immunity: zero state corruption
+    pid = AntiWindupPIDController(kp=6.0, ki=2.0, kd=3.0, init_lam=1.0, min_lam=0.0, max_lam=20.0, integral_min=-1.0, integral_max=10.0)
+    lam_before = pid.update(0.05, 0.02)
+    snap = dict(pid.state_dict())
+    for bad_bh, bad_th in (
+        (float("nan"), 0.02),
+        (float("inf"), 0.02),
+        (float("-inf"), 0.02),
+        (0.05, float("nan")),
+        (0.05, float("inf")),
+    ):
+        assert pid.update(bad_bh, bad_th) == pytest.approx(lam_before, abs=1e-12)
+        assert pid.state_dict() == snap
+    # Next valid step stays clean and finite
+    lam_after = pid.update(0.03, 0.02)
+    assert np.isfinite(lam_after) and 0.0 <= lam_after <= 20.0
+
+    # 2. Strict monotonicity across UPPER saturation boundary (exact audit repro: init_int=-0.5, prev_e=-0.5)
+    prev_lam = -1.0
+    for bh in np.linspace(0.0, 4.0, 401):
+        c = AntiWindupPIDController(kp=6.0, ki=2.0, kd=3.0, min_lam=0.0, max_lam=20.0, integral_min=-1.0, integral_max=10.0)
+        c.integral = -0.5
+        c.prev_error = -0.5
+        cur = c.update(float(bh), 0.02)
+        assert cur >= prev_lam - 1e-12, f"Upper boundary non-monotonicity at bh={bh}: {cur} < {prev_lam}"
+        prev_lam = cur
+
+    # 3. Strict monotonicity across LOWER KuaiRand boundary (exact audit repro: target=0.02, init_int=-0.01, prev_e=-0.01)
+    prev_lam = -1.0
+    for bh in np.linspace(0.0, 0.04, 401):
+        c = AntiWindupPIDController(kp=6.0, ki=2.0, kd=3.0, min_lam=0.0, max_lam=20.0, integral_min=-1.0, integral_max=10.0)
+        c.integral = -0.01
+        c.prev_error = -0.01
+        cur = c.update(float(bh), 0.02)
+        assert cur >= prev_lam - 1e-12, f"Lower boundary non-monotonicity at bh={bh}: {cur} < {prev_lam}"
+        prev_lam = cur
+
+    # 4. W1 & W2: p1_kuairand_v11_4090.yaml steady-state reaches dual_max=20.0 & L4 24GB safe micro-batch
+    p1_cfg = load_config("configs/p1_kuairand_v11_4090.yaml")
+    pc = p1_cfg["posttrain"]
+    assert int(pc["grpo_user_batch_size"]) == 4
+    assert int(pc["grad_accum_steps"]) == 4
+    assert int(pc["logprob_batch_size"]) <= 64
+    assert int(pc["rollout_batch_size"]) <= 64
+
+    cfg_pid = AntiWindupPIDController(
+        kp=float(pc["pid_kp"]), ki=float(pc["pid_ki"]), kd=float(pc["pid_kd"]),
+        init_lam=0.0, min_lam=0.0, max_lam=float(pc["dual_max"]),
+        integral_min=float(pc["pid_integral_min"]), integral_max=float(pc["pid_integral_max"]),
+    )
+    out_lam = 0.0
+    for _ in range(2000):
+        out_lam = cfg_pid.update(0.05, 0.0014)
+    assert out_lam == pytest.approx(float(pc["dual_max"]), abs=1e-6)

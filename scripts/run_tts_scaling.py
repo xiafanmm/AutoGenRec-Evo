@@ -29,7 +29,8 @@ from eval_locked.user_simulator import run_simulated_ab
 from eval_shift.shifted_simulator import compute_item_exposure_tiers, run_shifted_ab
 from models.genrec.model import GenRecDecoder
 from models.genrec.train_sft import (
-    _build_user_token_histories,
+    FEEDBACK_NEUTRAL,
+    build_user_feedback_histories,
     resolve_user_feat_dim,
     train_and_evaluate_sft,
 )
@@ -251,12 +252,14 @@ def run_tts_scaling_benchmark(
 
     gcfg = cfg["genrec"]
     max_hist = int(cfg["data"].get("max_history_len", 16))
-    histories = _build_user_token_histories(
+    use_dual_fb = bool(gcfg.get("use_dual_feedback_tokens", False))
+    histories, fb_histories, _, _ = build_user_feedback_histories(
         train_df,
         sid_payload["items"],
         max_history_items=max_hist,
-        positive_only=True,
         sampling_mode=str(gcfg.get("sft_sampling_mode", "click_only")),
+        use_dual_feedback_tokens=use_dual_fb,
+        use_d2q_deconfound=False,
     )
     user_feat_dim = resolve_user_feat_dim(gcfg, user_features)
     policy = GenRecDecoder(
@@ -282,6 +285,16 @@ def run_tts_scaling_benchmark(
     va_users = sorted(int(u) for u in val_df["user_id"].unique().tolist())[: (16 if smoke else 80)]
     model_uf = user_features[:, :user_feat_dim] if user_feat_dim > 0 else None
 
+    tr_fb = (
+        {u: fb_histories.get(u, [FEEDBACK_NEUTRAL]) for u in tr_users}
+        if fb_histories is not None
+        else None
+    )
+    va_fb = (
+        {u: fb_histories.get(u, [FEEDBACK_NEUTRAL]) for u in va_users}
+        if fb_histories is not None
+        else None
+    )
     policy_tr_slates = sample_tts_candidates_batch(
         policy, {u: histories.get(u, [BOS_TOKEN_ID]) for u in tr_users}, trie, item_is_ad,
         num_candidates=4, top_k=top_k, beam_size=int(gcfg.get("beam_size", 16)),
@@ -289,6 +302,7 @@ def run_tts_scaling_benchmark(
         target_ad_slots=int(gcfg.get("target_ad_slots", 2)), ad_slot_min=int(gcfg.get("ad_slot_min", 1)),
         ad_slot_max=int(gcfg.get("ad_slot_max", 2)), ad_slot_strategy=ad_strat,
         device=device, prefill_batch_size=int(gcfg.get("eval_batch_size", 32)), user_features=model_uf,
+        user_feedback_contexts=tr_fb,
     )
     policy_va_slates = sample_tts_candidates_batch(
         policy, {u: histories.get(u, [BOS_TOKEN_ID]) for u in va_users}, trie, item_is_ad,
@@ -297,6 +311,7 @@ def run_tts_scaling_benchmark(
         target_ad_slots=int(gcfg.get("target_ad_slots", 2)), ad_slot_min=int(gcfg.get("ad_slot_min", 1)),
         ad_slot_max=int(gcfg.get("ad_slot_max", 2)), ad_slot_strategy=ad_strat,
         device=device, prefill_batch_size=int(gcfg.get("eval_batch_size", 32)), user_features=model_uf,
+        user_feedback_contexts=va_fb,
     )
 
     v_trainer = VerifierTrainer(cfg=cfg, device=device)
@@ -309,6 +324,16 @@ def run_tts_scaling_benchmark(
         max_val_users=32 if smoke else 150,
         policy_train_slates=policy_tr_slates,
         policy_val_slates=policy_va_slates,
+    )
+
+    eval_users = sorted(
+        set(test_df["user_id"].unique().tolist()).union(set(rand_df["user_id"].unique().tolist()))
+    )[: int(gcfg.get("max_eval_users", 64))]
+    eval_contexts = {uid: histories.get(uid, [BOS_TOKEN_ID]) for uid in eval_users}
+    eval_fb_contexts = (
+        {uid: fb_histories.get(uid, [FEEDBACK_NEUTRAL]) for uid in eval_users}
+        if fb_histories is not None
+        else None
     )
 
     g_cfg = cfg["simulator"].get("guardrails", {})
@@ -334,12 +359,8 @@ def run_tts_scaling_benchmark(
         ad_ratio_bounds=(float(g_cfg.get("ad_ratio_min", 0.10)), float(g_cfg.get("ad_ratio_max", 0.20))),
         device=device,
         include_greedy_anchor=True,
+        user_feedback_contexts=eval_fb_contexts,
     )
-
-    eval_users = sorted(
-        set(test_df["user_id"].unique().tolist()).union(set(rand_df["user_id"].unique().tolist()))
-    )[: int(gcfg.get("max_eval_users", 64))]
-    eval_contexts = {uid: histories.get(uid, [BOS_TOKEN_ID]) for uid in eval_users}
 
     simulator = load_frozen_simulator(sim_dir / "user_simulator.pt", device=device)
     bj_dir = Path(cfg["paths"].get("blind_judge_dir", tts_dir / "blind_judge_b"))
@@ -427,6 +448,7 @@ def run_tts_scaling_benchmark(
             pcoc_calibrator=pcoc_cal, user_activity_buckets=user_buckets,
             value_rank_alpha=float(value_rank_alpha), dynamic_n_stages=dynamic_stages,
             early_stop_margin=float(early_stop_margin), early_stop_hate_ratio=float(early_stop_hate_ratio),
+            user_feedback_contexts=eval_fb_contexts,
         )
         eval_bs = int(gcfg.get("eval_batch_size", 64))
         recs_n1, st_n1 = decoder.decode_batch(eval_contexts, num_candidates=1, prefill_batch_size=eval_bs, seed=seed)

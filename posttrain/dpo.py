@@ -49,6 +49,7 @@ class DPOTrainer(PostTrainerInterface):
         user_histories: Dict[int, List[int]],
         device: torch.device,
         cfg: Dict[str, Any],
+        user_feedback_histories: Dict[int, List[int]] | None = None,
     ) -> None:
         self.policy = policy.to(device)
         self.ref_policy = copy.deepcopy(policy).to(device).eval()
@@ -58,6 +59,7 @@ class DPOTrainer(PostTrainerInterface):
         self.trie = trie
         self.sid_items = sid_items
         self.user_histories = user_histories
+        self.user_feedback_histories = user_feedback_histories
         self.device = device
         self.cfg = cfg
 
@@ -80,6 +82,11 @@ class DPOTrainer(PostTrainerInterface):
         )
 
         user_contexts = {uid: self.user_histories[uid] for uid in user_ids}
+        fb_contexts = (
+            {uid: self.user_feedback_histories[uid] for uid in user_ids if uid in self.user_feedback_histories}
+            if self.user_feedback_histories is not None
+            else None
+        )
         slates_by_user = sample_candidate_slates_batch(
             model=self.policy,
             user_contexts=user_contexts,
@@ -95,6 +102,7 @@ class DPOTrainer(PostTrainerInterface):
             ad_slot_strategy=ad_slot_strategy,
             prefill_batch_size=rollout_bs,
             user_features=uf_arr,
+            user_feedback_contexts=fb_contexts,
         )
 
         flat_uids: List[int] = []
@@ -153,6 +161,11 @@ class DPOTrainer(PostTrainerInterface):
         all_ctxs = [self.user_histories[uid] for uid, _, _, _ in pairs]
         all_pair_toks = [[c_toks, r_toks] for _, c_toks, r_toks, _ in pairs]
         all_ufs = [uf_arr[uid] for uid, _, _, _ in pairs] if uf_arr is not None else None
+        all_fbs = (
+            [self.user_feedback_histories.get(uid, [0] * len(self.user_histories[uid])) for uid, _, _, _ in pairs]
+            if self.user_feedback_histories is not None
+            else None
+        )
         with torch.no_grad(), amp_autocast_context(self.device):
             ref_lps_list = compute_multi_user_slate_logprobs(
                 self.ref_policy,
@@ -161,6 +174,7 @@ class DPOTrainer(PostTrainerInterface):
                 self.device,
                 max_batch_size=logprob_bs,
                 user_features_list=all_ufs,
+                feedback_contexts_list=all_fbs,
             )
         ref_cache: List[Tuple[torch.Tensor, torch.Tensor]] = [
             (lp[0], lp[1]) for lp in ref_lps_list
@@ -188,6 +202,11 @@ class DPOTrainer(PostTrainerInterface):
                 chunk_ctxs = [self.user_histories[uid] for uid, _, _, _ in chunk]
                 chunk_toks = [[c_toks, r_toks] for _, c_toks, r_toks, _ in chunk]
                 chunk_ufs = [uf_arr[uid] for uid, _, _, _ in chunk] if uf_arr is not None else None
+                chunk_fbs = (
+                    [self.user_feedback_histories.get(uid, [0] * len(self.user_histories[uid])) for uid, _, _, _ in chunk]
+                    if self.user_feedback_histories is not None
+                    else None
+                )
 
                 with amp_autocast_context(self.device):
                     policy_lps_list = compute_multi_user_slate_logprobs(
@@ -197,6 +216,7 @@ class DPOTrainer(PostTrainerInterface):
                         self.device,
                         max_batch_size=logprob_bs,
                         user_features_list=chunk_ufs,
+                        feedback_contexts_list=chunk_fbs,
                     )
                     p_chosen = torch.stack([lp[0] for lp in policy_lps_list])
                     p_rej = torch.stack([lp[1] for lp in policy_lps_list])
