@@ -418,7 +418,11 @@ class IndependentPointwiseTeacher(nn.Module):
 
 
 def _build_pointwise_dataset(
-    df: pd.DataFrame, user_features: np.ndarray, item_features: np.ndarray
+    df: pd.DataFrame,
+    user_features: np.ndarray,
+    item_features: np.ndarray,
+    play_weights: Optional[np.ndarray] = None,
+    play_override: Optional[np.ndarray] = None,
 ) -> TensorDataset:
     u_ids = df["user_id"].to_numpy(dtype=np.int64)
     i_ids = df["item_id"].to_numpy(dtype=np.int64)
@@ -429,13 +433,24 @@ def _build_pointwise_dataset(
         axis=1,
     )
     x = np.concatenate([user_features[u_ids], item_features[i_ids], ctx], axis=1).astype(np.float32)
+    play_arr = (
+        np.asarray(play_override, dtype=np.float32)
+        if play_override is not None
+        else df["play_time"].to_numpy(dtype=np.float32)
+    )
+    pw_arr = (
+        np.asarray(play_weights, dtype=np.float32)
+        if play_weights is not None
+        else np.ones(n, dtype=np.float32)
+    )
     return TensorDataset(
         torch.from_numpy(x),
         torch.from_numpy(is_ad),
         torch.from_numpy(df["click"].to_numpy(dtype=np.float32)),
-        torch.from_numpy(df["play_time"].to_numpy(dtype=np.float32)),
+        torch.from_numpy(play_arr),
         torch.from_numpy(df["hate"].to_numpy(dtype=np.float32)),
         torch.from_numpy(df["ecpm_proxy"].to_numpy(dtype=np.float32)),
+        torch.from_numpy(pw_arr),
     )
 
 
@@ -449,11 +464,29 @@ def _train_pointwise_teacher(
     batch_size: int = 256,
     lr: float = 2e-3,
     hidden_dim: int = 96,
-) -> Tuple[IndependentPointwiseTeacher, Dict[str, float]]:
+    use_d2q_deconfound: bool = False,
+    item_durations_ms: Optional[np.ndarray] = None,
+) -> Tuple[IndependentPointwiseTeacher, Dict[str, Any]]:
     in_dim = int(user_features.shape[1]) + int(item_features.shape[1]) + 4
     model = IndependentPointwiseTeacher(in_dim=in_dim, hidden_dim=hidden_dim).to(device)
+    tr_pw: Optional[np.ndarray] = None
+    tr_play_ov: Optional[np.ndarray] = None
+    d2q_meta: Dict[str, Any] = {"use_d2q_deconfound": bool(use_d2q_deconfound)}
+    if use_d2q_deconfound and len(train_df) > 0:
+        from models.genrec.train_sft import D2QDurationDeconfounder
+
+        deconf = D2QDurationDeconfounder()
+        d2q_meta.update(deconf.fit(train_df, item_durations_ms=item_durations_ms))
+        iids = train_df["item_id"].to_numpy(dtype=np.int64)
+        plays = train_df["play_time"].to_numpy(dtype=np.float64)
+        dur_sec = deconf._resolve_durations(iids, item_durations_ms, deconf.default_duration_sec)
+        tr_play_ov = deconf.clip_play_d2co(plays, dur_sec).astype(np.float32)
+        d2q_scores = deconf.transform(iids, plays, item_durations_ms=item_durations_ms)
+        raw_w = 0.5 + d2q_scores
+        tr_pw = (raw_w / max(1e-6, float(np.mean(raw_w)))).astype(np.float32)
+
     train_loader = DataLoader(
-        _build_pointwise_dataset(train_df, user_features, item_features),
+        _build_pointwise_dataset(train_df, user_features, item_features, play_weights=tr_pw, play_override=tr_play_ov),
         batch_size=max(32, int(batch_size)),
         shuffle=True,
     )
@@ -470,14 +503,15 @@ def _train_pointwise_teacher(
     for _ in range(max(1, int(epochs))):
         model.train()
         tot, nb = 0.0, 0
-        for x, is_ad, yc, yp, yh, ye in train_loader:
+        for x, is_ad, yc, yp, yh, ye, pw in train_loader:
             x, is_ad = x.to(device), is_ad.to(device)
-            yc, yp, yh, ye = yc.to(device), yp.to(device), yh.to(device), ye.to(device)
+            yc, yp, yh, ye, pw = yc.to(device), yp.to(device), yh.to(device), ye.to(device), pw.to(device)
             with amp_autocast_context(device):
                 out = model(x, is_ad)
+                play_l = (F.smooth_l1_loss(out["play_time"], yp, reduction="none") * pw).mean()
                 loss = (
                     F.binary_cross_entropy_with_logits(out["click_logit"], yc)
-                    + 0.1 * F.smooth_l1_loss(out["play_time"], yp)
+                    + 0.1 * play_l
                     + 2.0 * F.binary_cross_entropy_with_logits(out["hate_logit"], yh)
                     + 0.5 * F.smooth_l1_loss(out["ecpm_proxy"], ye)
                 )
@@ -492,7 +526,7 @@ def _train_pointwise_teacher(
         model.eval()
         vtot, vnb = 0.0, 0
         with torch.no_grad():
-            for x, is_ad, yc, yp, yh, ye in val_loader:
+            for x, is_ad, yc, yp, yh, ye, _pw in val_loader:
                 x, is_ad = x.to(device), is_ad.to(device)
                 yc, yp, yh, ye = yc.to(device), yp.to(device), yh.to(device), ye.to(device)
                 out = model(x, is_ad)
@@ -513,7 +547,11 @@ def _train_pointwise_teacher(
     model.eval()
     for p in model.parameters():
         p.requires_grad_(False)
-    return model, {"teacher_train_loss": round(last_train, 6), "teacher_best_val_loss": round(best_val, 6)}
+    return model, {
+        "teacher_train_loss": round(last_train, 6),
+        "teacher_best_val_loss": round(best_val, 6),
+        "teacher_d2q": d2q_meta,
+    }
 
 
 @torch.no_grad()
@@ -833,6 +871,9 @@ class VerifierTrainer:
 
         vcfg = self.cfg.get("tts_verifier", {})
         top_k = int(self.cfg.get("genrec", {}).get("top_k", 10))
+        item_durations_ms = (
+            items_df["duration_ms"].to_numpy(dtype=np.float64) if "duration_ms" in items_df.columns else None
+        )
         teacher, teacher_meta = _train_pointwise_teacher(
             train_df=cal_df,
             val_df=val_df,
@@ -843,6 +884,8 @@ class VerifierTrainer:
             batch_size=int(vcfg.get("teacher_batch_size", 256)),
             lr=float(vcfg.get("teacher_lr", 3e-3)),
             hidden_dim=int(vcfg.get("teacher_hidden_dim", 96)),
+            use_d2q_deconfound=bool(vcfg.get("use_d2q_deconfound", False)),
+            item_durations_ms=item_durations_ms,
         )
 
         tr_uids, tr_slates = _collect_split_slates(

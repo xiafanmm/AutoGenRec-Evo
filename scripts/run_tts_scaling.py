@@ -269,6 +269,8 @@ def run_tts_scaling_benchmark(
         dropout=float(gcfg.get("dropout", 0.1)),
         pad_token_id=PAD_TOKEN_ID,
         user_feat_dim=user_feat_dim,
+        use_pepnet_gate=bool(gcfg.get("use_pepnet_gate", False)),
+        use_dual_feedback_tokens=bool(gcfg.get("use_dual_feedback_tokens", False)),
     ).to(device)
     resolved_ckpt = _resolve_policy_ckpt(cfg, ckpt_path)
     policy.load_state_dict(torch.load(resolved_ckpt, map_location=device, weights_only=True))

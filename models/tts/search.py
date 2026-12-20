@@ -230,6 +230,7 @@ def _sample_tts_branch_batched_users(
     tail_item_mask: Optional[np.ndarray] = None,
     tail_branch_boost: float = 0.0,
     pool_size: Optional[int] = None,
+    batch_user_features: Optional[torch.Tensor] = None,
 ) -> List[List[List[Tuple[int, float]]]]:
     """Vectorized GPU/CPU Trie-constrained temperature + top-p sampling sharing KV-cache."""
     bsz = batch_kvs[0][0].shape[0]
@@ -246,6 +247,11 @@ def _sample_tts_branch_batched_users(
         (k.repeat_interleave(streams_per_user, dim=0), v.repeat_interleave(streams_per_user, dim=0))
         for k, v in batch_kvs
     ]
+    cur_uf = (
+        batch_user_features.repeat_interleave(streams_per_user, dim=0)
+        if batch_user_features is not None
+        else None
+    )
     cur_toks = torch.full((total_streams, 1), first_token, dtype=torch.long, device=device)
     scores = torch.zeros(total_streams, dtype=torch.float32, device=device)
     cur_nodes: Optional[torch.Tensor] = None
@@ -265,7 +271,10 @@ def _sample_tts_branch_batched_users(
 
     with amp_autocast_context(device):
         for step in range(1, tokens_per_item):
-            logits, cur_kvs = model.forward_with_cache(cur_toks, past_kvs=cur_kvs)
+            if cur_uf is not None:
+                logits, cur_kvs = model.forward_with_cache(cur_toks, past_kvs=cur_kvs, user_features=cur_uf)
+            else:
+                logits, cur_kvs = model.forward_with_cache(cur_toks, past_kvs=cur_kvs)
             step_logits = logits[:, -1, :].float() * inv_temp
             vocab_size = step_logits.shape[-1]
 
@@ -366,6 +375,7 @@ def _sample_candidates_from_kvs(
     item_features: Optional[np.ndarray] = None,
     item_sid_tokens: Optional[Dict[int, Tuple[int, ...]]] = None,
     candidate_offset: int = 0,
+    sub_user_features: Optional[torch.Tensor] = None,
 ) -> Dict[int, List[List[int]]]:
     """Roll out anchor + stochastic legal slates directly from prefilled KV-caches."""
     ad_bounds = (ad_slot_min / float(max(1, top_k)), ad_slot_max / float(max(1, top_k)))
@@ -377,14 +387,16 @@ def _sample_candidates_from_kvs(
 
     anchors_org = (
         _decode_branch_batched_users(
-            model, sub_kvs, trie, ORG_TOKEN_ID, tokens_per_item, max(beam_size, top_k), 1.0, device
+            model, sub_kvs, trie, ORG_TOKEN_ID, tokens_per_item, max(beam_size, top_k), 1.0, device,
+            batch_user_features=sub_user_features,
         )
         if include_greedy_anchor
         else None
     )
     anchors_ad = (
         _decode_branch_batched_users(
-            model, sub_kvs, trie, AD_TOKEN_ID, tokens_per_item, max(beam_size, target_ad_slots + 2), 1.0, device
+            model, sub_kvs, trie, AD_TOKEN_ID, tokens_per_item, max(beam_size, target_ad_slots + 2), 1.0, device,
+            batch_user_features=sub_user_features,
         )
         if include_greedy_anchor
         else None
@@ -392,14 +404,15 @@ def _sample_candidates_from_kvs(
     org_s = (
         _sample_tts_branch_batched_users(
             model, sub_kvs, trie, ORG_TOKEN_ID, tokens_per_item, n_stoch, top_k, temperature, top_p, device,
-            tail_item_mask=tail_item_mask, tail_branch_boost=eff_boost,
+            tail_item_mask=tail_item_mask, tail_branch_boost=eff_boost, batch_user_features=sub_user_features,
         )
         if n_stoch > 0
         else [[] for _ in sub_uids]
     )
     ad_s = (
         _sample_tts_branch_batched_users(
-            model, sub_kvs, trie, AD_TOKEN_ID, tokens_per_item, n_stoch, max(ad_slot_max + 2, 4), temperature, top_p, device
+            model, sub_kvs, trie, AD_TOKEN_ID, tokens_per_item, n_stoch, max(ad_slot_max + 2, 4), temperature, top_p, device,
+            batch_user_features=sub_user_features,
         )
         if n_stoch > 0
         else [[] for _ in sub_uids]

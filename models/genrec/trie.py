@@ -167,6 +167,7 @@ def _decode_branch_batched_users(
     beam_size: int,
     temperature: float,
     device: torch.device,
+    batch_user_features: Optional[torch.Tensor] = None,
 ) -> List[List[Tuple[int, float]]]:
     """Vectorized multi-user KV-cached Trie beam search with GPU-side masking and zero inner syncs."""
     bsz = batch_kvs[0][0].shape[0]
@@ -175,6 +176,7 @@ def _decode_branch_batched_users(
 
     inv_temp = 1.0 / max(temperature, 1e-5)
     cur_kvs = batch_kvs
+    cur_uf = batch_user_features
     cur_k = 1
     cur_toks = torch.full((bsz, 1), first_token, dtype=torch.long, device=device)
     cur_scores = torch.zeros((bsz, 1), dtype=torch.float32, device=device)
@@ -185,7 +187,10 @@ def _decode_branch_batched_users(
 
     with amp_autocast_context(device):
         for step in range(1, tokens_per_item):
-            logits, cur_kvs = model.forward_with_cache(cur_toks, past_kvs=cur_kvs)
+            if cur_uf is not None:
+                logits, cur_kvs = model.forward_with_cache(cur_toks, past_kvs=cur_kvs, user_features=cur_uf)
+            else:
+                logits, cur_kvs = model.forward_with_cache(cur_toks, past_kvs=cur_kvs)
             next_logits = logits[:, -1, :].float() * inv_temp
             vocab_size = next_logits.shape[-1]
 
@@ -211,6 +216,8 @@ def _decode_branch_batched_users(
                 user_offsets = (torch.arange(bsz, device=device) * cur_k).unsqueeze(1)
                 global_parent = (user_offsets + parent_beam).reshape(-1)
                 cur_kvs = _gather_kv_cache(cur_kvs, global_parent)
+                if cur_uf is not None:
+                    cur_uf = cur_uf.index_select(0, global_parent)
                 cur_toks = chosen_tok.reshape(bsz * next_k, 1)
             cur_k = next_k
 
@@ -421,6 +428,7 @@ def trie_constrained_mix_decode(
     device: torch.device | None = None,
     ad_slot_strategy: str = "fixed_interleave",
     user_feature: Optional[Any] = None,
+    feedback_tokens: Optional[Sequence[int]] = None,
 ) -> List[int]:
     """Decode Top-K mix-ranked slate (organic + ad) using shared KV-cache prefill."""
     model.eval()
@@ -429,6 +437,9 @@ def trie_constrained_mix_decode(
     max_ctx = max(1, model.max_seq_len - tokens_per_item)
     base_ctx = context_tokens[-max_ctx:]
     ctx_inp = torch.tensor([base_ctx], dtype=torch.long, device=dev)
+    fb_t = None
+    if feedback_tokens is not None and bool(getattr(model, "use_dual_feedback_tokens", False)):
+        fb_t = torch.tensor([list(feedback_tokens)[-len(base_ctx) :]], dtype=torch.long, device=dev)
     uf_dim = int(getattr(model, "user_feat_dim", 0))
     uf_t = None
     if user_feature is not None and uf_dim > 0:
@@ -436,32 +447,37 @@ def trie_constrained_mix_decode(
         if uf_t.ndim == 1:
             uf_t = uf_t.unsqueeze(0)
         uf_t = uf_t[:, :uf_dim]
+    decode_uf = uf_t if (uf_t is not None and bool(getattr(model, "use_pepnet_gate", False))) else None
     with amp_autocast_context(dev):
-        if uf_t is not None:
-            _, ctx_kvs = model.forward_with_cache(ctx_inp, past_kvs=None, user_features=uf_t)
+        if uf_t is not None or fb_t is not None:
+            _, ctx_kvs = model.forward_with_cache(
+                ctx_inp, past_kvs=None, user_features=uf_t, feedback_ids=fb_t
+            )
         else:
             _, ctx_kvs = model.forward_with_cache(ctx_inp, past_kvs=None)
 
-    org_cands = _decode_branch_cached(
+    org_cands = _decode_branch_batched_users(
         model=model,
-        ctx_kvs=ctx_kvs,
+        batch_kvs=ctx_kvs,
         trie=trie,
         first_token=ORG_TOKEN_ID,
         tokens_per_item=tokens_per_item,
         beam_size=max(beam_size, top_k),
         temperature=temperature,
         device=dev,
-    )
-    ad_cands = _decode_branch_cached(
+        batch_user_features=decode_uf,
+    )[0]
+    ad_cands = _decode_branch_batched_users(
         model=model,
-        ctx_kvs=ctx_kvs,
+        batch_kvs=ctx_kvs,
         trie=trie,
         first_token=AD_TOKEN_ID,
         tokens_per_item=tokens_per_item,
         beam_size=max(beam_size, target_ad_slots + 2),
         temperature=temperature,
         device=dev,
-    )
+        batch_user_features=decode_uf,
+    )[0]
 
     return _interleave_mix_slate(
         org_cands=org_cands,
@@ -493,6 +509,7 @@ def trie_constrained_mix_decode_batch(
     user_features: Optional[np.ndarray] = None,
     tail_item_mask: Optional[np.ndarray] = None,
     tail_boost: float = 0.0,
+    user_feedback_contexts: Optional[Dict[int, List[int]]] = None,
 ) -> Dict[int, List[int]]:
     """Batch-prefill and vectorized multi-user KV-cached Trie beam search grouped by context length."""
     model.eval()
@@ -503,6 +520,8 @@ def trie_constrained_mix_decode_batch(
     decode_chunk_size = max(1, min(prefill_batch_size, max_decode_beams // max(1, max(org_beam, ad_beam))))
     uf_dim = int(getattr(model, "user_feat_dim", 0))
     use_uf = user_features is not None and uf_dim > 0
+    use_gate = use_uf and bool(getattr(model, "use_pepnet_gate", False))
+    use_fb = user_feedback_contexts is not None and bool(getattr(model, "use_dual_feedback_tokens", False))
 
     # Group users by clipped context length for padding-free exact batched prefill + decode
     by_len: Dict[int, List[Tuple[int, List[int]]]] = {}
@@ -515,13 +534,25 @@ def trie_constrained_mix_decode_batch(
         for start in range(0, len(entries), prefill_batch_size):
             chunk = entries[start : start + prefill_batch_size]
             batch_inp = torch.tensor([c for _, c in chunk], dtype=torch.long, device=dev)
+            batch_uf: Optional[torch.Tensor] = None
+            batch_fb: Optional[torch.Tensor] = None
+            if use_fb and user_feedback_contexts is not None:
+                fb_rows = [
+                    (user_feedback_contexts.get(uid, [0] * len(c))[-len(c) :] if len(user_feedback_contexts.get(uid, [])) >= len(c) else [0] * len(c))
+                    for uid, c in chunk
+                ]
+                batch_fb = torch.tensor(fb_rows, dtype=torch.long, device=dev)
             with amp_autocast_context(dev):
                 if use_uf and user_features is not None:
                     uids_chunk = [uid for uid, _ in chunk]
                     batch_uf = torch.from_numpy(
                         np.asarray(user_features[uids_chunk, :uf_dim], dtype=np.float32)
                     ).to(dev)
-                    _, batch_kvs = model.forward_with_cache(batch_inp, past_kvs=None, user_features=batch_uf)
+                    _, batch_kvs = model.forward_with_cache(
+                        batch_inp, past_kvs=None, user_features=batch_uf, feedback_ids=batch_fb
+                    )
+                elif batch_fb is not None:
+                    _, batch_kvs = model.forward_with_cache(batch_inp, past_kvs=None, feedback_ids=batch_fb)
                 else:
                     _, batch_kvs = model.forward_with_cache(batch_inp, past_kvs=None)
 
@@ -530,8 +561,10 @@ def trie_constrained_mix_decode_batch(
                 sub_chunk = chunk[d_start:d_end]
                 if d_start == 0 and d_end == len(chunk):
                     sub_kvs = batch_kvs
+                    sub_uf = batch_uf if use_gate else None
                 else:
                     sub_kvs = [(k[d_start:d_end], v[d_start:d_end]) for k, v in batch_kvs]
+                    sub_uf = batch_uf[d_start:d_end] if (use_gate and batch_uf is not None) else None
 
                 org_cands_batch = _decode_branch_batched_users(
                     model=model,
@@ -542,6 +575,7 @@ def trie_constrained_mix_decode_batch(
                     beam_size=org_beam,
                     temperature=temperature,
                     device=dev,
+                    batch_user_features=sub_uf,
                 )
                 ad_cands_batch = _decode_branch_batched_users(
                     model=model,
@@ -552,6 +586,7 @@ def trie_constrained_mix_decode_batch(
                     beam_size=ad_beam,
                     temperature=temperature,
                     device=dev,
+                    batch_user_features=sub_uf,
                 )
                 for (uid, _ctx), org_cands, ad_cands in zip(sub_chunk, org_cands_batch, ad_cands_batch):
                     results[uid] = _interleave_mix_slate(

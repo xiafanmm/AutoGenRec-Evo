@@ -57,6 +57,62 @@ def _apply_tail_diversity_bonus(
     return out
 
 
+class AntiWindupPIDController:
+    """Discrete Anti-Windup PID controller for Lagrangian dual guardrail multiplier (#6)."""
+
+    def __init__(
+        self,
+        kp: float = 5.0,
+        ki: float = 1.5,
+        kd: float = 2.5,
+        init_lam: float = 0.0,
+        min_lam: float = 0.0,
+        max_lam: float = 20.0,
+        integral_min: float = -2.0,
+        integral_max: float = 5.0,
+    ) -> None:
+        self.kp = max(0.0, float(kp))
+        self.ki = max(0.0, float(ki))
+        self.kd = max(0.0, float(kd))
+        self.base_lam = max(float(min_lam), min(float(max_lam), float(init_lam)))
+        self.min_lam = float(min_lam)
+        self.max_lam = float(max_lam)
+        self.integral_min = float(integral_min)
+        self.integral_max = float(integral_max)
+        self.integral: float = 0.0
+        self.prev_error: float | None = None
+        self.lam: float = self.base_lam
+        self.steps: int = 0
+
+    def update(self, batch_hate: float, target_hate: float) -> float:
+        err = float(batch_hate) - float(target_hate)
+        deriv = 0.0 if self.prev_error is None else (err - self.prev_error)
+        cand_int = max(self.integral_min, min(self.integral_max, self.integral + err))
+        raw_out = self.base_lam + self.kp * err + self.ki * cand_int + self.kd * deriv
+
+        # Conditional Anti-Windup clamping: freeze integrator if saturated in the same direction
+        if (raw_out > self.max_lam and err > 0.0) or (raw_out < self.min_lam and err < 0.0):
+            raw_out = self.base_lam + self.kp * err + self.ki * self.integral + self.kd * deriv
+        else:
+            self.integral = cand_int
+
+        self.prev_error = err
+        self.lam = max(self.min_lam, min(self.max_lam, float(raw_out)))
+        self.steps += 1
+        return self.lam
+
+    def state_dict(self) -> Dict[str, float | int | None]:
+        return {
+            "kp": self.kp,
+            "ki": self.ki,
+            "kd": self.kd,
+            "lam": round(self.lam, 6),
+            "integral": round(self.integral, 6),
+            "prev_error": round(self.prev_error, 6) if self.prev_error is not None else None,
+            "steps": self.steps,
+        }
+
+
 def _update_dual_multiplier(
     lam: float, batch_hate: float, target_hate: float, lr: float, max_lam: float
 ) -> float:
@@ -185,7 +241,23 @@ class GRPOTrainer(PostTrainerInterface):
         )
         dual_lr = float(pcfg.get("dual_lr", 5.0))
         dual_max = float(pcfg.get("dual_max", 20.0))
-        hate_lambda = max(0.0, float(pcfg.get("dual_init", 0.0))) if primal_dual else 0.0
+        dual_init = max(0.0, float(pcfg.get("dual_init", 0.0)))
+        hate_lambda = dual_init if primal_dual else 0.0
+        use_pid_dual = bool(pcfg.get("use_pid_dual", False))
+        pid_ctrl = (
+            AntiWindupPIDController(
+                kp=float(pcfg.get("pid_kp", dual_lr)),
+                ki=float(pcfg.get("pid_ki", max(0.5, dual_lr * 0.35))),
+                kd=float(pcfg.get("pid_kd", max(0.5, dual_lr * 0.5))),
+                init_lam=dual_init,
+                min_lam=0.0,
+                max_lam=dual_max,
+                integral_min=float(pcfg.get("pid_integral_min", -2.0)),
+                integral_max=float(pcfg.get("pid_integral_max", 5.0)),
+            )
+            if (primal_dual and use_pid_dual)
+            else None
+        )
         tail_lambda = max(0.0, float(pcfg.get("tail_lambda", 0.0)))
         item_tiers_arr = kwargs.get("item_tiers")
         use_tail_bonus = tail_lambda > 0.0 and item_tiers_arr is not None
@@ -386,9 +458,12 @@ class GRPOTrainer(PostTrainerInterface):
                         if mean_hate_val is not None:
                             tot_hate += mean_hate_val
                             if primal_dual:
-                                hate_lambda = _update_dual_multiplier(
-                                    hate_lambda, mean_hate_val, target_hate, lr=dual_lr, max_lam=dual_max
-                                )
+                                if pid_ctrl is not None:
+                                    hate_lambda = pid_ctrl.update(mean_hate_val, target_hate)
+                                else:
+                                    hate_lambda = _update_dual_multiplier(
+                                        hate_lambda, mean_hate_val, target_hate, lr=dual_lr, max_lam=dual_max
+                                    )
 
                     chunk_loss = torch.stack(chunk_losses).mean()
                     scaled_loss = chunk_loss / grad_accum_steps
@@ -412,6 +487,8 @@ class GRPOTrainer(PostTrainerInterface):
             "credit_mode": credit_mode,
             "ad_slot_strategy": ad_slot_strategy,
             "primal_dual_enabled": primal_dual,
+            "use_pid_dual": use_pid_dual,
+            "pid_state": pid_ctrl.state_dict() if pid_ctrl is not None else None,
             "final_hate_lambda": round(hate_lambda, 6),
             "mean_rollout_hate": round(last_mean_hate, 6),
             "group_size": group_size,
