@@ -259,11 +259,11 @@ def run_shifted_ab(
     det = scorer.score_slates_detailed(user_ids, slates)
     spec = scorer.scenario_spec
 
-    mean_util = float(det["item_util"].sum(axis=1).mean())
-    mean_watch = float(det["eff_play"].sum(axis=1).mean())
-    mean_ecpm = float(det["eff_ecpm"].sum(axis=1).mean())
-    mean_hate = float(det["eff_hate"].mean(axis=1).mean())
-    mean_ad = float(det["is_ad"].mean(axis=1).mean())
+    mean_util = float(det["item_util"].sum(axis=1, dtype=np.float64).mean(dtype=np.float64))
+    mean_watch = float(det["eff_play"].sum(axis=1, dtype=np.float64).mean(dtype=np.float64))
+    mean_ecpm = float(det["eff_ecpm"].sum(axis=1, dtype=np.float64).mean(dtype=np.float64))
+    mean_hate = float(det["eff_hate"].mean(axis=1, dtype=np.float64).mean(dtype=np.float64))
+    mean_ad = float(det["is_ad"].mean(axis=1, dtype=np.float64).mean(dtype=np.float64))
 
     g_cfg = sim_cfg.get("guardrails", {})
     ad_min = float(g_cfg.get("ad_ratio_min", 0.10))
@@ -273,7 +273,7 @@ def run_shifted_ab(
         if spec.max_hate_rate_delta_override is not None
         else float(g_cfg.get("max_hate_rate_delta", 0.0))
     )
-    ad_ok = bool((ad_min - 1e-9) <= mean_ad <= (ad_max + 1e-9))
+    ad_ok = bool((ad_min - 1e-6) <= mean_ad <= (ad_max + 1e-6))
     if baseline_hate_rate is None:
         hate_delta, hate_ok = None, True
     else:

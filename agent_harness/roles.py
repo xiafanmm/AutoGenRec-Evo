@@ -41,6 +41,7 @@ from models.utils import load_json, save_json
 DEFAULT_WHITELIST_PREFIXES = ("configs/", "models/genrec/", "posttrain/")
 CODE_EDIT_WHITELIST = ("posttrain/evolvable_strategy.py",)
 ALLOWED_IMPORT_ROOTS = frozenset({"__future__", "math", "torch", "typing"})
+ALLOWED_BARE_IMPORTS = frozenset({"math", "torch"})
 FORBIDDEN_IMPORT_ROOTS = frozenset(
     {
         "os",
@@ -88,15 +89,77 @@ FORBIDDEN_DUNDER_ATTRS = frozenset(
     {
         "__class__",
         "__bases__",
+        "__mro__",
         "__subclasses__",
         "__builtins__",
         "__globals__",
         "__import__",
         "__code__",
+        "__closure__",
         "__dict__",
         "__loader__",
         "__spec__",
+        "__traceback__",
     }
+)
+FORBIDDEN_FRAME_ATTRS = frozenset(
+    {
+        "gi_frame",
+        "cr_frame",
+        "ag_frame",
+        "tb_frame",
+        "f_builtins",
+        "f_globals",
+        "f_locals",
+        "f_back",
+        "f_code",
+        "gi_code",
+        "cr_code",
+        "ag_code",
+        "tb_next",
+        "func_globals",
+        "func_code",
+    }
+)
+FORBIDDEN_IO_EXEC_ATTRS = frozenset(
+    {
+        "modules",
+        "system",
+        "popen",
+        "spawn",
+        "execv",
+        "execl",
+        "fork",
+        "kill",
+        "save",
+        "load",
+        "hub",
+        "serialization",
+        "jit",
+        "package",
+        "deploy",
+        "distributed",
+        "compiler",
+        "utils",
+        "cuda_load",
+        "storage",
+        "from_file",
+        "cpp_extension",
+        "library",
+        "onnx",
+        "export",
+        "fx",
+        "dynamo",
+        "inductor",
+        "profiler",
+    }
+)
+FORBIDDEN_ATTR_NAMES = (
+    FORBIDDEN_DUNDER_ATTRS
+    | FORBIDDEN_FRAME_ATTRS
+    | FORBIDDEN_IMPORT_ROOTS
+    | FORBIDDEN_CALL_NAMES
+    | FORBIDDEN_IO_EXEC_ATTRS
 )
 ALLOWED_CONFIG_KEY_PREFIXES = ("posttrain.", "genrec.")
 FORBIDDEN_CONFIG_KEY_FRAGMENTS = (
@@ -290,28 +353,32 @@ class CodingAgent:
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    root = alias.name.split(".")[0]
-                    if root not in ALLOWED_IMPORT_ROOTS or "eval_locked" in alias.name:
+                    if alias.name not in ALLOWED_BARE_IMPORTS or "eval_locked" in alias.name:
                         errors.append(
                             f"Forbidden import '{alias.name}' in {filename} "
-                            f"(allowed roots: {sorted(ALLOWED_IMPORT_ROOTS)})"
+                            f"(allowed bare imports: {sorted(ALLOWED_BARE_IMPORTS)})"
                         )
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
-                root = mod.split(".")[0] if mod else ""
-                if node.level > 0 or root not in ALLOWED_IMPORT_ROOTS or "eval_locked" in mod:
+                if node.level > 0 or mod not in ALLOWED_IMPORT_ROOTS or "eval_locked" in mod:
                     errors.append(
                         f"Forbidden import-from '{mod}' in {filename} "
-                        f"(allowed roots: {sorted(ALLOWED_IMPORT_ROOTS)})"
+                        f"(allowed modules: {sorted(ALLOWED_IMPORT_ROOTS)})"
                     )
                 for alias in node.names:
-                    if alias.name in FORBIDDEN_IMPORT_ROOTS or "eval_locked" in alias.name:
-                        errors.append(f"Forbidden imported symbol '{alias.name}' in {filename}")
+                    aname = alias.name
+                    if (
+                        aname == "*"
+                        or aname.startswith("_")
+                        or aname in FORBIDDEN_ATTR_NAMES
+                        or "eval_locked" in aname
+                    ):
+                        errors.append(f"Forbidden imported symbol '{aname}' in {filename}")
             elif isinstance(node, ast.Call):
                 fn = node.func
                 if isinstance(fn, ast.Name) and fn.id in FORBIDDEN_CALL_NAMES:
                     errors.append(f"Forbidden builtin call '{fn.id}()' in {filename}")
-                elif isinstance(fn, ast.Attribute) and fn.attr in FORBIDDEN_CALL_NAMES:
+                elif isinstance(fn, ast.Attribute) and fn.attr in FORBIDDEN_ATTR_NAMES:
                     errors.append(f"Forbidden attribute call '.{fn.attr}()' in {filename}")
             elif isinstance(node, ast.Name):
                 if node.id in FORBIDDEN_CALL_NAMES:
@@ -319,7 +386,7 @@ class CodingAgent:
                 if "eval_locked" in node.id:
                     errors.append(f"Forbidden eval_locked reference '{node.id}' in {filename}")
             elif isinstance(node, ast.Attribute):
-                if node.attr in FORBIDDEN_DUNDER_ATTRS or node.attr in FORBIDDEN_CALL_NAMES:
+                if node.attr.startswith("_") or node.attr in FORBIDDEN_ATTR_NAMES:
                     errors.append(f"Forbidden attribute access '.{node.attr}' in {filename}")
                 if "eval_locked" in node.attr:
                     errors.append(f"Forbidden eval_locked attribute '.{node.attr}' in {filename}")
@@ -456,6 +523,11 @@ class CodingAgent:
                     "if hasattr(mod, 'update_hate_multiplier'):\n"
                     "    lam = mod.update_hate_multiplier(0.5, 0.01, 0.005)\n"
                     "    assert isinstance(lam, (int, float)) and math.isfinite(lam) and lam >= 0.0\n"
+                    "if hasattr(mod, 'compute_tail_diversity_bonus'):\n"
+                    "    tiers = torch.tensor([[0, 1, 2, 2], [2, 0, 1, 2]], dtype=torch.long)\n"
+                    "    cnts = torch.tensor([[5.0, 2.0, 1.0, 1.0], [1.0, 6.0, 3.0, 1.0]], dtype=torch.float32)\n"
+                    "    tb = mod.compute_tail_diversity_bonus(tiers, cnts, 0.25)\n"
+                    "    assert isinstance(tb, torch.Tensor) and tb.shape == tiers.shape and torch.isfinite(tb).all()\n"
                 )
                 proc = subprocess.run(
                     [sys.executable, "-c", smoke_script, str(target)],

@@ -39,6 +39,24 @@ def _apply_item_advantage_weights(
     return out
 
 
+def _apply_tail_diversity_bonus(
+    item_tiers_t: torch.Tensor,
+    exposure_counts_t: torch.Tensor,
+    tail_lambda: float,
+) -> torch.Tensor:
+    lam = max(0.0, float(tail_lambda))
+    if lam == 0.0:
+        return torch.zeros_like(item_tiers_t, dtype=torch.float32)
+    fn = getattr(evolvable_strategy, "compute_tail_diversity_bonus", None)
+    if fn is None:
+        is_tail = (item_tiers_t == 2).to(dtype=torch.float32)
+        return lam * is_tail * torch.rsqrt(exposure_counts_t.to(dtype=torch.float32).clamp_min(1.0))
+    out = fn(item_tiers_t, exposure_counts_t, tail_lambda=lam)
+    if out.shape != item_tiers_t.shape or not torch.isfinite(out).all():
+        raise ValueError("evolvable_strategy.compute_tail_diversity_bonus returned invalid tensor")
+    return out
+
+
 def _update_dual_multiplier(
     lam: float, batch_hate: float, target_hate: float, lr: float, max_lam: float
 ) -> float:
@@ -168,6 +186,9 @@ class GRPOTrainer(PostTrainerInterface):
         dual_lr = float(pcfg.get("dual_lr", 5.0))
         dual_max = float(pcfg.get("dual_max", 20.0))
         hate_lambda = max(0.0, float(pcfg.get("dual_init", 0.0))) if primal_dual else 0.0
+        tail_lambda = max(0.0, float(pcfg.get("tail_lambda", 0.0)))
+        item_tiers_arr = kwargs.get("item_tiers")
+        use_tail_bonus = tail_lambda > 0.0 and item_tiers_arr is not None
 
         train_users = sorted(self.user_histories.keys())[:max_users]
         grad_accum_steps = max(1, int(pcfg.get("grad_accum_steps", 1)))
@@ -243,6 +264,26 @@ class GRPOTrainer(PostTrainerInterface):
                 )
             else:
                 all_slate_rewards = self.reward_scorer.score_slates(flat_uids, flat_slates)
+
+            if use_tail_bonus and item_tiers_arr is not None and flat_slates:
+                import numpy as _np
+
+                sl_np = _np.asarray(flat_slates, dtype=_np.int64)
+                tiers_np = _np.asarray(item_tiers_arr, dtype=_np.int64)[sl_np]
+                n_cat = int(len(item_tiers_arr))
+                bc = _np.bincount(sl_np.reshape(-1), minlength=n_cat).astype(_np.float32)
+                exp_np = bc[sl_np]
+                t_bonus = _apply_tail_diversity_bonus(
+                    torch.from_numpy(tiers_np).to(self.device),
+                    torch.from_numpy(exp_np).to(self.device),
+                    tail_lambda=tail_lambda,
+                ).cpu().numpy()
+                if need_per_item:
+                    all_item_utils = all_item_utils + t_bonus.astype(_np.float32)
+                else:
+                    all_slate_rewards = [
+                        float(r + b) for r, b in zip(all_slate_rewards, t_bonus.sum(axis=-1).tolist())
+                    ]
 
             # Batched old_logps & ref_logps across all valid users
             ctxs_list = [self.user_histories[uid] for uid, _, _ in valid_entries]
