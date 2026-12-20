@@ -242,6 +242,13 @@ class GRPOTrainer(PostTrainerInterface):
         ad_min = int(gcfg.get("ad_slot_min", 1))
         ad_max = int(gcfg.get("ad_slot_max", 2))
         ad_slot_strategy = str(gcfg.get("ad_slot_strategy", "fixed_interleave"))
+        slot_mode = str(gcfg.get("slot_mode", ad_slot_strategy))
+        lcb_beta = float(pcfg.get("lcb_beta", config.lcb_beta))
+        if lcb_beta < 0.0:
+            raise ValueError(f"lcb_beta must be >= 0.0, got {lcb_beta}")
+        if hasattr(self.reward_scorer, "lcb_beta"):
+            self.reward_scorer.lcb_beta = lcb_beta
+        ensemble_size = len(getattr(self.reward_scorer, "simulators", [])) or 1
         credit_mode = str(pcfg.get("grpo_credit_mode", config.credit_mode)).lower()
         if credit_mode not in VALID_GRPO_CREDIT_MODES:
             raise ValueError(
@@ -301,6 +308,7 @@ class GRPOTrainer(PostTrainerInterface):
         last_reward = 0.0
         last_eff_kl_beta = float(config.kl_beta)
         last_mean_hate = 0.0
+        last_epistemic_std = 0.0
         total_groups = 0
         num_epochs = max(1, int(config.epochs))
         global_step = 0
@@ -330,7 +338,7 @@ class GRPOTrainer(PostTrainerInterface):
                 ad_slot_min=ad_min,
                 ad_slot_max=ad_max,
                 device=self.device,
-                ad_slot_strategy=ad_slot_strategy,
+                ad_slot_strategy=slot_mode,
                 prefill_batch_size=rollout_bs,
                 user_features=uf_arr,
                 user_feedback_contexts=train_fb_contexts,
@@ -362,6 +370,7 @@ class GRPOTrainer(PostTrainerInterface):
                 )
             else:
                 all_slate_rewards = self.reward_scorer.score_slates(flat_uids, flat_slates)
+            last_epistemic_std = float(getattr(self.reward_scorer, "last_mean_epistemic_std", 0.0))
 
             if use_tail_bonus and item_tiers_arr is not None and flat_slates:
                 import numpy as _np
@@ -525,6 +534,10 @@ class GRPOTrainer(PostTrainerInterface):
             "method": "grpo",
             "credit_mode": credit_mode,
             "ad_slot_strategy": ad_slot_strategy,
+            "slot_mode": slot_mode,
+            "lcb_beta": round(lcb_beta, 6),
+            "ensemble_size": int(ensemble_size),
+            "mean_epistemic_std": round(last_epistemic_std, 6),
             "primal_dual_enabled": primal_dual,
             "use_pid_dual": use_pid_dual,
             "pid_state": pid_ctrl.state_dict() if pid_ctrl is not None else None,

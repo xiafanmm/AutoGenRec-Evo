@@ -266,6 +266,7 @@ def _decode_branch_cached(
 
 
 VALID_AD_SLOT_STRATEGIES = ("fixed_interleave", "late_nonconsec", "fatigue_aware")
+VALID_SLOT_MODES = ("fixed_interleave", "late_nonconsec", "fatigue_aware", "learned_dynamic")
 
 
 def _select_ad_positions(
@@ -413,6 +414,244 @@ def _interleave_mix_slate(
     return slate[:top_k]
 
 
+def _trim_kv_cache(kvs: KVCache, max_len: int) -> KVCache:
+    cur_len = kvs[0][0].shape[2]
+    if cur_len <= max_len:
+        return kvs
+    keep = max(1, int(max_len))
+    return [(k[:, :, -keep:, :].contiguous(), v[:, :, -keep:, :].contiguous()) for k, v in kvs]
+
+
+def _pick_unused_candidate(
+    cands: Sequence[Tuple[int, float]],
+    used: set[int],
+    tail_item_mask: Optional[np.ndarray] = None,
+    tail_boost: float = 0.0,
+    stochastic: bool = False,
+    temperature: float = 1.0,
+) -> Optional[int]:
+    ordered = cands
+    if float(tail_boost) > 0.0 and tail_item_mask is not None and cands:
+        tb = float(tail_boost)
+        n_m = len(tail_item_mask)
+        ordered = sorted(
+            cands,
+            key=lambda p: float(p[1]) + (tb if (0 <= int(p[0]) < n_m and bool(tail_item_mask[int(p[0])])) else 0.0),
+            reverse=True,
+        )
+    avail = [(int(iid), float(sc)) for iid, sc in ordered if int(iid) not in used]
+    if not avail:
+        return None
+    if stochastic and len(avail) > 1:
+        sc_t = torch.tensor([s for _, s in avail], dtype=torch.float32) / max(float(temperature), 1e-4)
+        probs = F.softmax(sc_t - sc_t.max(), dim=0)
+        idx = int(torch.multinomial(probs, num_samples=1).item())
+        return avail[idx][0]
+    return avail[0][0]
+
+
+def _valid_nonconsec_layouts(top_k: int, n_ads: int) -> List[Tuple[int, ...]]:
+    if n_ads <= 0 or top_k <= 0:
+        return [()]
+    return [
+        comb
+        for comb in combinations(range(top_k), n_ads)
+        if all(comb[i + 1] - comb[i] >= 2 for i in range(len(comb) - 1))
+    ]
+
+
+def analyze_ad_slot_distribution(
+    recommendations: Dict[int, List[int]],
+    item_is_ad: np.ndarray,
+) -> Dict[str, Any]:
+    """Audit ad-ratio equality, consecutive-ad violations, layout entropy, and position histogram."""
+    layouts: Dict[Tuple[int, ...], int] = {}
+    pos_hist: Dict[int, int] = {}
+    ad_ratios: List[float] = []
+    consec_violations = 0
+    for slate in recommendations.values():
+        if not slate:
+            continue
+        ad_pos = tuple(idx for idx, iid in enumerate(slate) if int(item_is_ad[int(iid)]) == 1)
+        layouts[ad_pos] = layouts.get(ad_pos, 0) + 1
+        ad_ratios.append(len(ad_pos) / float(len(slate)))
+        for p in ad_pos:
+            pos_hist[p] = pos_hist.get(p, 0) + 1
+        for a, b in zip(ad_pos, ad_pos[1:]):
+            if b - a == 1:
+                consec_violations += 1
+    total = max(1, sum(layouts.values()))
+    entropy = -sum((c / total) * math.log(c / total) for c in layouts.values() if c > 0)
+    return {
+        "num_users": int(len(ad_ratios)),
+        "ad_ratio_mean": round(float(np.mean(ad_ratios)) if ad_ratios else 0.0, 6),
+        "ad_ratio_min": round(float(np.min(ad_ratios)) if ad_ratios else 0.0, 6),
+        "ad_ratio_max": round(float(np.max(ad_ratios)) if ad_ratios else 0.0, 6),
+        "consecutive_ad_violations": int(consec_violations),
+        "num_unique_layouts": int(len(layouts)),
+        "layout_entropy": round(float(entropy), 6),
+        "position_histogram": {str(k): int(v) for k, v in sorted(pos_hist.items())},
+        "top_layouts": [
+            {"positions": list(k), "count": int(v)}
+            for k, v in sorted(layouts.items(), key=lambda kv: kv[1], reverse=True)[:5]
+        ],
+    }
+
+
+@torch.no_grad()
+def _decode_learned_dynamic_chunk(
+    model: torch.nn.Module,
+    init_logits: torch.Tensor,
+    init_kvs: KVCache,
+    trie: SemanticIDTrie,
+    top_k: int,
+    beam_size: int,
+    tokens_per_item: int,
+    temperature: float,
+    ad_slot_min: int,
+    ad_slot_max: int,
+    device: torch.device,
+    ad_ratio_max: float = 0.20,
+    ad_logit_bias: float = 0.0,
+    stochastic: bool = False,
+    batch_user_features: Optional[torch.Tensor] = None,
+    tail_item_mask: Optional[np.ndarray] = None,
+    tail_boost: float = 0.0,
+) -> List[List[int]]:
+    """Equal-budget autoregressive dynamic ad-slot decoder driven by model <AD>/<ORG> log-odds.
+
+    Hard guardrails enforced for every user:
+      1) Exact ad budget matching baseline: exact_num_ads = min(ad_slot_max, round(top_k * ad_ratio_max))
+         (e.g. K=10, ad_ratio_max=0.20 -> exactly 2 non-consecutive ads, eliminating ad-reduction bias)
+      2) Zero consecutive ads across all valid layouts L in combinations(range(K), exact_num_ads)
+      3) Model-driven selection: argmax / Softmax over layout log-odds sum_{s in L} (logit(<AD>|h_s) - logit(<ORG>|h_s))
+    """
+    bsz = init_kvs[0][0].shape[0]
+    exact_ads = min(
+        int(ad_slot_max),
+        int(round(float(ad_ratio_max) * top_k)),
+        int(math.floor(float(ad_ratio_max) * top_k + 1e-9)),
+        (top_k + 1) // 2,
+    )
+    exact_ads = max(0, exact_ads)
+    org_beam = max(int(beam_size), top_k + 4)
+    ad_beam = max(int(beam_size), exact_ads + 4)
+
+    org_batch = _decode_branch_batched_users(
+        model=model, batch_kvs=init_kvs, trie=trie, first_token=ORG_TOKEN_ID,
+        tokens_per_item=tokens_per_item, beam_size=org_beam, temperature=temperature,
+        device=device, batch_user_features=batch_user_features,
+    )
+    ad_batch = (
+        _decode_branch_batched_users(
+            model=model, batch_kvs=init_kvs, trie=trie, first_token=AD_TOKEN_ID,
+            tokens_per_item=tokens_per_item, beam_size=ad_beam, temperature=temperature,
+            device=device, batch_user_features=batch_user_features,
+        )
+        if exact_ads > 0 and AD_TOKEN_ID in trie.root.children
+        else [[] for _ in range(bsz)]
+    )
+
+    all_org_items = [iid for iid, toks in trie.item_tokens.items() if toks[0] == ORG_TOKEN_ID]
+    all_ad_items = [iid for iid, toks in trie.item_tokens.items() if toks[0] == AD_TOKEN_ID]
+
+    org_seqs: List[List[int]] = []
+    ad_seqs: List[List[int]] = []
+    for u in range(bsz):
+        used_o: set[int] = set()
+        o_list: List[int] = []
+        while len(o_list) < top_k:
+            pick = _pick_unused_candidate(
+                org_batch[u], used_o, tail_item_mask=tail_item_mask, tail_boost=tail_boost,
+                stochastic=stochastic, temperature=temperature,
+            )
+            if pick is None:
+                rem = [i for i in all_org_items if i not in used_o]
+                if not rem:
+                    break
+                pick = rem[0]
+            used_o.add(pick)
+            o_list.append(pick)
+        org_seqs.append(o_list)
+
+        used_a: set[int] = set()
+        a_list: List[int] = []
+        while len(a_list) < exact_ads:
+            pick = _pick_unused_candidate(
+                ad_batch[u], used_a, stochastic=stochastic, temperature=temperature,
+            )
+            if pick is None:
+                rem = [i for i in all_ad_items if i not in used_a]
+                if not rem:
+                    break
+                pick = rem[0]
+            used_a.add(pick)
+            a_list.append(pick)
+        ad_seqs.append(a_list)
+
+    # Probe autoregressive per-slot log-odds delta[u, s] = logit(<AD>|h_{u,s}) - logit(<ORG>|h_{u,s})
+    slot_deltas = torch.zeros((bsz, top_k), dtype=torch.float32, device=device)
+    init_step = init_logits[:, -1, :].float()
+    slot_deltas[:, 0] = (init_step[:, AD_TOKEN_ID] + float(ad_logit_bias)) - init_step[:, ORG_TOKEN_ID]
+
+    if top_k > 1:
+        probe_rows: List[List[int]] = []
+        for u in range(bsz):
+            toks_row: List[int] = []
+            for s in range(top_k - 1):
+                iid = org_seqs[u][s] if s < len(org_seqs[u]) else (org_seqs[u][-1] if org_seqs[u] else None)
+                toks_row.extend(trie.item_tokens[iid] if iid is not None else (ORG_TOKEN_ID,) * tokens_per_item)
+            probe_rows.append(toks_row)
+        probe_t = torch.tensor(probe_rows, dtype=torch.long, device=device)
+        probe_len = probe_t.shape[1]
+        trimmed_kvs = _trim_kv_cache(init_kvs, max(1, model.max_seq_len - probe_len))
+        if trimmed_kvs[0][0].shape[2] + probe_len <= model.max_seq_len:
+            with amp_autocast_context(device):
+                if batch_user_features is not None:
+                    p_logits, _ = model.forward_with_cache(
+                        probe_t, past_kvs=trimmed_kvs, user_features=batch_user_features
+                    )
+                else:
+                    p_logits, _ = model.forward_with_cache(probe_t, past_kvs=trimmed_kvs)
+            slot_pos = torch.tensor(
+                [(s * tokens_per_item) - 1 for s in range(1, top_k)], dtype=torch.long, device=device
+            )
+            step_l = p_logits.index_select(1, slot_pos).float()  # (B, K-1, V)
+            slot_deltas[:, 1:] = (
+                (step_l[:, :, AD_TOKEN_ID] + float(ad_logit_bias)) - step_l[:, :, ORG_TOKEN_ID]
+            )
+
+    deltas_cpu = slot_deltas.cpu().tolist()
+    inv_temp = 1.0 / max(float(temperature), 1e-4)
+    slates: List[List[int]] = []
+    for u in range(bsz):
+        n_a = min(exact_ads, len(ad_seqs[u]))
+        layouts = _valid_nonconsec_layouts(top_k, n_a)
+        scores = [sum(deltas_cpu[u][pos] for pos in lay) for lay in layouts]
+        if stochastic and len(layouts) > 1:
+            sc_t = torch.tensor(scores, dtype=torch.float32) * inv_temp
+            probs = F.softmax(sc_t - sc_t.max(), dim=0)
+            chosen_lay = set(layouts[int(torch.multinomial(probs, num_samples=1).item())])
+        else:
+            best_idx = int(max(range(len(scores)), key=lambda i: scores[i]))
+            chosen_lay = set(layouts[best_idx])
+
+        slate: List[int] = []
+        oi, ai = 0, 0
+        for s in range(top_k):
+            if s in chosen_lay and ai < len(ad_seqs[u]):
+                slate.append(ad_seqs[u][ai])
+                ai += 1
+            elif oi < len(org_seqs[u]):
+                slate.append(org_seqs[u][oi])
+                oi += 1
+            elif ai < len(ad_seqs[u]):
+                slate.append(ad_seqs[u][ai])
+                ai += 1
+        slates.append(slate[:top_k])
+    return slates
+
+
 @torch.no_grad()
 def trie_constrained_mix_decode(
     model: torch.nn.Module,
@@ -429,12 +668,19 @@ def trie_constrained_mix_decode(
     ad_slot_strategy: str = "fixed_interleave",
     user_feature: Optional[Any] = None,
     feedback_tokens: Optional[Sequence[int]] = None,
+    slot_mode: Optional[str] = None,
+    ad_ratio_max: float = 0.20,
+    ad_logit_bias: float = 0.0,
 ) -> List[int]:
     """Decode Top-K mix-ranked slate (organic + ad) using shared KV-cache prefill."""
     model.eval()
     dev = device or next(model.parameters()).device
+    eff_mode = str(slot_mode or ad_slot_strategy)
+    if eff_mode not in VALID_SLOT_MODES:
+        raise ValueError(f"Unsupported slot_mode={eff_mode!r}; expected one of {VALID_SLOT_MODES}")
 
-    max_ctx = max(1, model.max_seq_len - tokens_per_item)
+    ctx_reserve = top_k * tokens_per_item if eff_mode == "learned_dynamic" else tokens_per_item
+    max_ctx = max(1, model.max_seq_len - ctx_reserve)
     base_ctx = context_tokens[-max_ctx:]
     ctx_inp = torch.tensor([base_ctx], dtype=torch.long, device=dev)
     fb_t = None
@@ -450,11 +696,20 @@ def trie_constrained_mix_decode(
     decode_uf = uf_t
     with amp_autocast_context(dev):
         if uf_t is not None or fb_t is not None:
-            _, ctx_kvs = model.forward_with_cache(
+            init_logits, ctx_kvs = model.forward_with_cache(
                 ctx_inp, past_kvs=None, user_features=uf_t, feedback_ids=fb_t
             )
         else:
-            _, ctx_kvs = model.forward_with_cache(ctx_inp, past_kvs=None)
+            init_logits, ctx_kvs = model.forward_with_cache(ctx_inp, past_kvs=None)
+
+    if eff_mode == "learned_dynamic":
+        return _decode_learned_dynamic_chunk(
+            model=model, init_logits=init_logits, init_kvs=ctx_kvs, trie=trie,
+            top_k=top_k, beam_size=beam_size, tokens_per_item=tokens_per_item,
+            temperature=temperature, ad_slot_min=ad_slot_min, ad_slot_max=ad_slot_max,
+            device=dev, ad_ratio_max=ad_ratio_max, ad_logit_bias=ad_logit_bias,
+            stochastic=False, batch_user_features=decode_uf,
+        )[0]
 
     org_cands = _decode_branch_batched_users(
         model=model,
@@ -510,11 +765,18 @@ def trie_constrained_mix_decode_batch(
     tail_item_mask: Optional[np.ndarray] = None,
     tail_boost: float = 0.0,
     user_feedback_contexts: Optional[Dict[int, List[int]]] = None,
+    slot_mode: Optional[str] = None,
+    ad_ratio_max: float = 0.20,
+    ad_logit_bias: float = 0.0,
 ) -> Dict[int, List[int]]:
     """Batch-prefill and vectorized multi-user KV-cached Trie beam search grouped by context length."""
     model.eval()
     dev = device or next(model.parameters()).device
-    max_ctx = max(1, model.max_seq_len - tokens_per_item)
+    eff_mode = str(slot_mode or ad_slot_strategy)
+    if eff_mode not in VALID_SLOT_MODES:
+        raise ValueError(f"Unsupported slot_mode={eff_mode!r}; expected one of {VALID_SLOT_MODES}")
+    ctx_reserve = top_k * tokens_per_item if eff_mode == "learned_dynamic" else tokens_per_item
+    max_ctx = max(1, model.max_seq_len - ctx_reserve)
     org_beam = max(beam_size, top_k)
     ad_beam = max(beam_size, target_ad_slots + 2)
     decode_chunk_size = max(1, min(prefill_batch_size, max_decode_beams // max(1, max(org_beam, ad_beam))))
@@ -548,13 +810,13 @@ def trie_constrained_mix_decode_batch(
                     batch_uf = torch.from_numpy(
                         np.asarray(user_features[uids_chunk, :uf_dim], dtype=np.float32)
                     ).to(dev)
-                    _, batch_kvs = model.forward_with_cache(
+                    batch_logits, batch_kvs = model.forward_with_cache(
                         batch_inp, past_kvs=None, user_features=batch_uf, feedback_ids=batch_fb
                     )
                 elif batch_fb is not None:
-                    _, batch_kvs = model.forward_with_cache(batch_inp, past_kvs=None, feedback_ids=batch_fb)
+                    batch_logits, batch_kvs = model.forward_with_cache(batch_inp, past_kvs=None, feedback_ids=batch_fb)
                 else:
-                    _, batch_kvs = model.forward_with_cache(batch_inp, past_kvs=None)
+                    batch_logits, batch_kvs = model.forward_with_cache(batch_inp, past_kvs=None)
 
             for d_start in range(0, len(chunk), decode_chunk_size):
                 d_end = min(d_start + decode_chunk_size, len(chunk))
@@ -562,9 +824,24 @@ def trie_constrained_mix_decode_batch(
                 if d_start == 0 and d_end == len(chunk):
                     sub_kvs = batch_kvs
                     sub_uf = batch_uf
+                    sub_logits = batch_logits
                 else:
                     sub_kvs = [(k[d_start:d_end], v[d_start:d_end]) for k, v in batch_kvs]
                     sub_uf = batch_uf[d_start:d_end] if batch_uf is not None else None
+                    sub_logits = batch_logits[d_start:d_end]
+
+                if eff_mode == "learned_dynamic":
+                    dyn_slates = _decode_learned_dynamic_chunk(
+                        model=model, init_logits=sub_logits, init_kvs=sub_kvs, trie=trie,
+                        top_k=top_k, beam_size=beam_size, tokens_per_item=tokens_per_item,
+                        temperature=temperature, ad_slot_min=ad_slot_min, ad_slot_max=ad_slot_max,
+                        device=dev, ad_ratio_max=ad_ratio_max, ad_logit_bias=ad_logit_bias,
+                        stochastic=False, batch_user_features=sub_uf,
+                        tail_item_mask=tail_item_mask, tail_boost=tail_boost,
+                    )
+                    for (uid, _ctx), sl in zip(sub_chunk, dyn_slates):
+                        results[uid] = sl
+                    continue
 
                 org_cands_batch = _decode_branch_batched_users(
                     model=model,

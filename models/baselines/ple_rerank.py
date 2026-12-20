@@ -167,6 +167,7 @@ def train_and_evaluate_ple_baseline(
     cfg: Dict[str, Any],
     baseline_hate_rate: float | None = None,
     output_dir: Path | None = None,
+    eval_users_override: Sequence[int] | None = None,
 ) -> Dict[str, Any]:
     seed = int(cfg.get("seed", 42))
     set_seed(seed)
@@ -257,9 +258,12 @@ def train_and_evaluate_ple_baseline(
     else:
         cand_items = np.arange(num_items, dtype=np.int64)
 
-    eval_users = sorted(
-        set(test_df["user_id"].unique().tolist()).union(set(rand_df["user_id"].unique().tolist()))
-    )[: int(bcfg.get("max_eval_users", 64))]
+    if eval_users_override is not None:
+        eval_users = sorted({int(u) for u in eval_users_override})
+    else:
+        eval_users = sorted(
+            set(test_df["user_id"].unique().tolist()).union(set(rand_df["user_id"].unique().tolist()))
+        )[: int(bcfg.get("max_eval_users", 64))]
 
     sw = bcfg.get("score_weights", {})
     w_c = float(sw.get("click", 1.0))
