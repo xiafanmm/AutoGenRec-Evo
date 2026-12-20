@@ -1,7 +1,7 @@
-# AutoGenRec-Evo 演进账本（v0.1-p0 → v0.7.1-triple-track-verified）
+# AutoGenRec-Evo 演进账本（v0.1-p0 → v1.0.0-frontier-verified）
 
-> 维护分支：`xiafanmm/迭代记录` ｜ 锚定基线：`v0.7.1-triple-track-verified`（Colab L4 真实 KuaiRand-Pure 三线实测全闭环 PASS） ｜ 评测完整性：`eval_locked/` 相对 `v0.1-p0` **零改动**。
-> 所有量化指标均严格摘自仓库实测报告（`reports/p{0,1,2}_eval_report.md`、`reports/v05_eval_report.md`、`reports/v06_full_eval_report.md`、`reports/v06_overnight_summary.md`、`reports/v07_full_eval_report.md`、`reports/v07_triple_track_report.md`、`reports/win_5060ti_{kuairand,real_llm}_results.md`、`deploy/vram_budget_audit.md`）及 L4 实测原始 JSON。
+> 维护分支：`xiafanmm/迭代记录` ｜ 锚定基线：`v1.0.0-frontier-verified`（Colab T4 Smoke + L4 真实 KuaiRand-Pure 四柱前沿实测全闭环 PASS） ｜ 评测完整性：`eval_locked/` 相对 `v0.1-p0` **零改动**。
+> 所有量化指标均严格摘自仓库实测报告（`reports/p{0,1,2}_eval_report.md`、`reports/v05_eval_report.md`、`reports/v06_full_eval_report.md`、`reports/v06_overnight_summary.md`、`reports/v07_full_eval_report.md`、`reports/v07_triple_track_report.md`、`reports/v10_full_eval_report.md`、`reports/v10_four_pillar_report.md`、`reports/win_5060ti_{kuairand,real_llm}_results.md`、`deploy/vram_budget_audit.md`）及 L4 实测原始 JSON。
 
 ---
 
@@ -19,7 +19,9 @@
 | **`v0.6.2-infra-fast`** | `86aea06` / `2484169` / `13d16de` / `b6fe896` | 落地 v0.6 Step 0 Oracle + Iter-1 (`item_level` GRPO + `fatigue_aware` 槽位) + Iter-2 (`Primal-Dual` + W1~W3 闭环) + `tests/__init__.py` 防遮蔽 + 全链路 GPU 向量化 Trie/Rollout/Reward/LogProb + TF32/fused AdamW | `52/52` | L4 GPU 利用率飙升至 **`65.2%~86.9%`（峰值 `100%`）**；P0 压至 `953.7s`（Simulator `1.78×` 提速） |
 | **`v0.6.3-kuairand-verified`** | `f4dd969` | 完成 L4 真实 KuaiRand-Pure Step 0 Oracle（`Oracle-1=32.2218`, `Oracle-2=36.6598`）+ Iter-1/2 A/B + Iter-3 3-Seed（`arm1` **`31.0166 ± 0.5236`**, `3/3` 全胜, Guardrails `3/3`）+ Blind Judge B（**$\rho=1.0000$**）+ 回填 `p1_kuairand_4090.yaml` L4 防 OOM 安全参数并科学止损 | `52/52` | L4 `item_level` 峰值稳控 **`15.48~15.66 GB`**（0 OOM）；全程实耗 **`13.65 CU / 100.00 CU`**（节余 `86.35 CU`） |
 | **`v0.7-ready`** | `f5e5e25` | 三线架构落地与独立终审 PASS（0 Blocker / 0 新增 Warning）：Track 1（4 层末层 Sinkhorn RQ-VAE + 用户特征/多目标 SFT 基座 + B1/W1/W2 闭环）、Track 2（4-Hook Gemini 客户端 + 密钥脱敏 + L4 安全 `p2_kuairand_v07_4090.yaml`）、Track 3（只读 `eval_shift/` 三场景漂移 + Head/Mid/Tail 分层与 `run_shift_recovery.py`） | `62/62` | Mac 侧审计 + 聚类 `N=7,583` 碰撞 `0.0659%`；全仓 `0` 密钥泄漏 |
-| **`v0.7.1-triple-track-verified`** | 见本分支提交 | Colab L4 真实 KuaiRand-Pure 三线实测归档：Track 1（碰撞 **`1.42%`**、SFT **`10.46`**、3-Seed **`32.07 ± 0.44`** / 最佳 **`32.47 > Oracle-1`**、Blind **$\rho=1.0000$**）、Track 2（真 Gemini 4-Hook KEEP **`32.2349`**、Blind **$\rho=0.9762$**、仅 `125.7k` tokens）、Track 3（3 漂移均值 **`+21.85`** 自恢复 + 诚实剖析 `tail_cov=0.0`）；上游回填修复 `run_p2_ablations.py` / `orchestrator.py` 白名单路径 bug + 补单测 | `63/63` | L4 全程峰值 `16.1~21.7 GB`（0 OOM，GPU 利用率 `75.6%~81.9%` / 峰值 `100%`）；三线实耗 **`40.71 CU`**，余额 **`945.64 CU`** |
+| **`v0.7.1-triple-track-verified`** | `7f50315` | Colab L4 真实 KuaiRand-Pure 三线实测归档：Track 1（碰撞 **`1.42%`**、SFT **`10.46`**、3-Seed **`32.07 ± 0.44`** / 最佳 **`32.47 > Oracle-1`**、Blind **$\rho=1.0000$**）、Track 2（真 Gemini 4-Hook KEEP **`32.2349`**、Blind **$\rho=0.9762$**、仅 `125.7k` tokens）、Track 3（3 漂移均值 **`+21.85`** 自恢复 + 诚实剖析 `tail_cov=0.0`）；上游回填修复 `run_p2_ablations.py` / `orchestrator.py` 白名单路径 bug + 补单测 | `63/63` | L4 全程峰值 `16.1~21.7 GB`（0 OOM，GPU 利用率 `75.6%~81.9%` / 峰值 `100%`）；三线实耗 **`40.71 CU`**，余额 **`945.64 CU`** |
+| **`v1.0-ready`** | `d5941cb` | 四柱前沿架构落地与独立终审 PASS（0 Blocker，Wave 1 B1/B2 与 W1–W4 全闭环）：Pillar B1 Rec-Test-Time Scaling + 无泄漏 `SlateProcessVerifier`、Pillar A MAP-Elites 2D 演化与强化 AST 沙箱（9/9 逃逸拦截）、Pillar C 5-Turn Session MDP + Horizon-Aware GRPO、Pillar D `3×3` Scaling Law + `3l/4l` 对照 | `75/75` | Mac 终审 0 Blocker（`eval_locked/` 0 差异）；T4 Smoke 75/75 + 四柱 CUDA `--smoke` 全过（`0.09 CU`） |
+| **`v1.0.0-frontier-verified`** | 见本分支提交 | Colab L4 真实 KuaiRand-Pure 四柱前沿全量实测归档：Pillar B1 `N=1→32` 严格单调（`31.60→32.23`, Blind **$\rho=1.0$**）、Pillar A MAP-Elites **`HV=0.0808 vs 0.0000`** 打破 `tail_cov=0.0`、Pillar C 3-Seed **`LTV=70.82±1.38` (`+52.84%`)** / Blind **$\rho=1.0$**、Pillar D Loss **$R^2=0.9872$** + Cold `NDCG@10` **`+231%`**；归档 3 项 L4 工程洞见并回填简历指南 | `75/75` | L4 全程峰值 `9.97~17.88 GB`（0 OOM，Pillar D 均值利用率 **`94.8%`** / 峰值 `100%`）；四柱全量实耗仅 **`10.27 CU`**，结余 **`935.14 CU`**（`0.00/hr`） |
 
 ---
 
@@ -90,6 +92,15 @@
 | 分布漂移自恢复（Track 3） | — | — | — | 3 场景均值 **`+21.8535`**（`+24.11 / +24.44 / +17.01`）；诚实暴露 `tail_cov=0.0` 局限 |
 | L4 GPU 平均利用率 / 峰值显存 | 8G `4.4~7.8 GB` | `13%~35%` / `7.24 GB` | `65.2%~86.9%` / `15.66 GB` | **`75.6%~81.9%`** (峰值 `100%`) / `16.1~21.7 GB` (**0 OOM**) |
 
+### 2.5 `v1.0.0` 四柱前沿实测汇总（`d5941cb`, Colab NVIDIA L4 真实 KuaiRand-Pure, 实耗 `10.27 CU`）
+
+| 前沿支柱 | 评测规模与基线 | 核心突破指标（100% 原始 JSON 核验） | 独立 Blind Judge B / 零泄漏 | 耗时 / Peak VRAM / GPU 利用率 |
+| :--- | :--- | :--- | :--- | :---: |
+| **Pillar B1 (Rec-TTS)** | `2,000u`, `N=1→32`, `SlateProcessVerifier-Transformer2L` (`283.8K`) | Utility 严格单调 **`31.5981 → 32.2284` (`+0.6303`)**，WatchTime `287.87→296.53`，Hate **`-13.2%`** (`0.00144→0.00125`)，**`5/5` 护栏 PASS** | **`Spearman ρ = 1.0000`**；`zero_test_leakage=True` | `953.1s` / `10.34 GB` / `27.8%` |
+| **Pillar A (MAP-Elites 2D)** | `500u`, `budget=12`, `seed=42`, `--no-llm` AST 引擎 | **打破 `tail_cov=0.0` 塌缩**：2D HV **`0.0808 vs 0.0000`**，Max TailCov **`0.0069 vs 0.0000`**，可行解 `10/12 vs 6/12`，**4 非支配 Pareto 精英** | Blind Pareto **$\rho = 0.6000$**；9/9 AST 逃逸拦截 | `1,903.1s` / `10.05 GB` / `56.3%` |
+| **Pillar C (5-Turn LTV)** | `500u`, `T=5, γ=0.90`, `3 seeds [42,1024,2025]` | 3-Seed **`LTV=70.82±1.38` (`+52.84%`** vs `Myopic_GRPO` `46.34`)，**`Ret_5=0.5884±0.0062` (`+52.28 pp`)**，AvgLen `4.31±0.01`，Hate `-50.6%` (`0.00072`) | 4 系统 **`Spearman ρ = 1.0000`**（Blind `71.33±1.02`） | `791.4s` / `9.97 GB` / `69.2%` |
+| **Pillar D (Scaling Law)** | `1,000u`, `3×3` (`10/33/100% × 3.96/19.41/44.69M`) + `3l/4l` (`12` 模型) | Loss 幂律 **$R^2 = \mathbf{0.9872}$** (`α=0.1783, β=0.1584`)；Cold-User **`NDCG@10 +231%`** (`base: 0.0171→0.0566`)；`4l_sinkhorn` 3 档 Test CE 全胜 `3l` | 10% 子集逐位零泄漏；12 格 SFT `TailCov=0.0` 反向证 A | `5,642.4s` / `17.87 GB` / **`94.8%`** |
+
 ---
 
 ## 三、关键踩坑与质量门禁闭环记录（工程亮点）
@@ -111,12 +122,14 @@
 | **v0.7 (Track 1 B1)** | **4 层全层 Sinkhorn 碰撞率反弹至 `9.69%`**（`04c966b`）：浅层均匀化破坏层级残差聚类 | `240c0f7` 改为默认 `sinkhorn_last_layer_only=True`（仅 Layer 3 启用 Sinkhorn），并同步闭合 W1 历史对齐与 W2 `user_feat_dim` 截断 | 聚类基准骤降 `147×` 至 `0.0659%`；真实 KuaiRand-Pure L4 实测 **`1.4242%`**（`-69.0%` vs v0.4/v0.6），`62/62` PASS |
 | **v0.7 (Track 2 Bug)** | **`run_p2_ablations.py` 真 LLM 提案 100% 被白名单误拒**（`f5e5e25`）：将 `artifacts/.../cfg_*.yaml` 传给 `OpenAICompatibleLLMClient` 作 `target_config_path` | 线上内存归一化绕过完成实测；`v0.7.1` 永久修复 `orchestrator.py`（`_normalize_target_config_path` + `target_config_path`）与 `run_p2_ablations.py` 并补回归单测 | **`63/63 pytest` 全绿**；真 LLM 提案 `target_file` 自动归一至受控白名单 `configs/...` |
 | **v0.7 (Track 3 诊断)** | **分布漂移恢复 `tail_cov=0.0` 且 `guardrail_recovery_rate=0.00%`** | 纯效用 GRPO 收敛至 Top-18~20 头部物品（100% Head）；且 `eval_shift/shifted_simulator.py` 中 `float32(0.2)=0.20000000298 > 0.2+1e-9` 致全组 `ad_ratio_ok=False` | 精确复现双根因并归档至 `reports/v07_triple_track_report.md`，列为 v0.8 显式长尾配额与 `float64` 容差修复靶点 |
+| **v1.0 (Wave 1 终审)** | **B1 AST 沙箱逃逸与 B2 Pillar B1 缩放非单调**（`9342c37` 初审 FAIL） | `1e0c32d` 收缩 `ALLOWED_BARE_IMPORTS={"math","torch"}` + 禁 `_`/栈帧/IO 属性 + `Runner` 入口校验；B1 改为嵌套候选池 + 用户级锚点预算软约束 Lagrangian，同步闭合 W1–W4 | `reports/v10_full_eval_report.md` 终审 **0 Blocker PASS**；9/9 逃逸载荷 100% 拦截；`75/75 pytest` 全绿 |
+| **v1.0.0 (L4 实测洞见)** | **3 项真实 L4 (`22.03 GiB`) 运行边界**：(1) `v07_grpo` 差 `36 MiB` OOM（`22,460 MiB`）；(2) Pillar C `1,280` 序列 autograd 图 OOM 风险；(3) 尖锐 GRPO 策略在 `target_ad_slots=0` 偶发采样 `<10` 唯一物品 | 在不修改仓库（`eval_locked/` 0 字节 diff）前提下运行时无侵入缓解：(1) 等价 16-user 微批 `4×4 / logprob=32` 压至 `17,374 MiB`；(2) 等价 `micro_bs=16` 分块梯度累积压至 `9,966 MiB`；(3) 仅缺额触发确定性 Beam 回填 | 全四柱 L4 实测 0 OOM / 0 NaN 全通，3 项发现完整归档至 `reports/v10_four_pillar_report.md` 作为 `v1.0.1` 上游加固靶点 |
 
 ---
 
-## 四、`v0.5`、`v0.6` 与 `v0.7` 迭代追踪记录（`v0.7.1-triple-track-verified` 全闭环 PASS）
+## 四、`v0.5` → `v1.0.0` 迭代追踪记录（`v1.0.0-frontier-verified` 全闭环 PASS）
 
-> **当前里程碑状态（`v0.7.1-triple-track-verified`）**：已完成 Colab NVIDIA L4 真实 KuaiRand-Pure 三线实测归档、上游 `run_p2_ablations.py` 路径白名单 bug 修复与 `63/63 pytest` 全绿验证（`eval_locked/` 零改动，全仓 `0` 密钥泄漏）。Track 1 达 **3-Seed `32.0710 ± 0.4380`**（最佳 **`32.4705 > Oracle-1=32.3210`**，Blind **$\rho=1.0000$**）；Track 2 真 Gemini 4-Hook 代码演化 **KEEP `32.2349`**（Blind **$\rho=0.9762$**，仅 `125.7k` tokens）；Track 3 三漂移场景均值 **`+21.8535`** 挽回并诚实剖析 `tail_cov=0.0` 局限；v0.7 全程实耗 **`40.71 CU`**，账户结余 **`945.64 CU`**（详见 `reports/v07_triple_track_report.md`）。
+> **当前里程碑状态（`v1.0.0-frontier-verified`）**：已完成 Colab T4 Smoke + NVIDIA L4 真实 KuaiRand-Pure 四柱前沿全量实测归档、`eval_locked/` 相对 `v0.1-p0` 零改动双校验与 `75/75 pytest` 全绿验证（全仓 `0` 密钥泄漏）。Pillar B1 达成 `N=1→32` 严格单调 **`31.5981 → 32.2284`**（Hate `-13.2%`, 5/5 护栏 PASS, Blind **$\rho=1.0$**）；Pillar A MAP-Elites 以 **`HV=0.0808 vs 0.0000`** 彻底打破 `tail_cov=0.0` 塌缩；Pillar C 5-Turn Session RL 达成 3-Seed **`LTV=70.8237 ± 1.3791` (`+52.84%`)** / `Ret_5 +52.28 pp` / Blind **$\rho=1.0$**；Pillar D 完成 12 模型 `D×N×C` 矩阵拟合 Loss **$R^2=0.9872$** 并实证 Cold-User **`NDCG@10 +231%`**；v1.0 全程仅实耗 **`10.27 CU`**，账户结余 **`935.14 CU`**（`0.00/hr`，详见 `reports/v10_four_pillar_report.md`）。
 
 | 迭代项 | 目标与关键改动 | 对应 Commit / Tag | 本地 Smoke 与安全/显存验证 | 真实 KuaiRand-Pure L4 实测结论 | 门禁与复验状态 |
 | :--- | :--- | :---: | :--- | :--- | :---: |
@@ -125,4 +138,8 @@
 | **`v0.6` Iter-1/2/3 & 止损归档** | `item_level` GRPO + 推理分布对齐 + `fatigue_aware` 槽位 + `Primal-Dual` + W2/W3 3-Seed 显著性与 Blind Judge B 终验 + 回填 L4 安全参数 | `3108e0a` / `f4dd969` (`v0.6.3-kuairand-verified`) | `52/52` pytest；`eval_locked/` 0 改动；L4 安全参数峰值 `15.5 GB`（0 OOM） | `arm1` s42 **`31.6189`**（`Oracle-1` `98.1%`），3-Seed **`31.0166 ± 0.5236`**（vs `arm0` **`+1.7030 ± 0.5675`, 3/3 全胜**, Guardrails **`3/3` vs `0/3`**），Blind Judge B **$\rho=1.0000$**；实耗 **`13.65 CU / 100 CU`**，科学止损 | `[x] 3/3全胜` `[x] ρ=1.0000` `[x] 13.65 CU止损` |
 | **`v0.7` Track 1（4L Sinkhorn + 增强 SFT）** | 4 层末层 Sinkhorn RQ-VAE + 用户特征/多目标加权 SFT + 3-Seed GRPO + Oracle-3 + Blind Judge B | `04c966b` / `240c0f7` / `f5e5e25` (`v0.7-ready`) | `62/62` pytest；聚类碰撞 `0.0659%`；W1/W2 闭环 PASS | L4 碰撞 **`1.4242%`**（`-69%`），SFT **`10.4627`**（`+19.9%`），3-Seed GRPO **`32.0710 ± 0.4380`**（s42 **`32.4705 > Oracle-1=32.3210`**，`Oracle-3=36.0348`），Blind **$\rho=1.0000$** | `[x] 超越Oracle-1` `[x] ρ=1.0000` |
 | **`v0.7` Track 2（真 Gemini 4-Hook 演化）** | 4-Hook Gemini 客户端 + 密钥脱敏 + 2-Seed × 8r 四消融 + 上游 `run_p2_ablations.py` 白名单 bug 回填修复 | `37910ed` / `f5e5e25` / `v0.7.1-triple-track-verified` | `63/63` pytest；0 密钥泄漏；W1 AST 沙箱 100% 校验 | 真 `gemini-3.5-flash-lite` 96 请求 0 错误（`125,698` tokens）；4-Hook `code_edits` 1 次 **KEEP `32.2349`**（`+1.6883` vs `B2-GRPO`）；Blind **$\rho=0.9762$**；L4 利用率 `81.9%`（0 OOM） | `[x] 4-Hook KEEP` `[x] ρ=0.9762` `[x] 63/63 pytest` |
-| **`v0.7` Track 3（分布漂移自恢复）** | 只读 `eval_shift/` 三场景（`fatigue_2x`/`hate_spike_1.5x`/`longtail_boost`）+ Head/Mid/Tail 分层 + 在线 4 轮恢复 | `37910ed` / `f5e5e25` / `v0.7.1-triple-track-verified` | `eval_locked/` 0 改动；无漂移误差 `<1e-4`；单调性 PASS | 三场景均值 **`+21.8535`** 挽回（`+24.11/+24.44/+17.01`）；诚实披露头部塌缩（`tail_cov=0.0`）与 `eval_shift` `float32(0.2)` 精度边界，锚定 v0.8 长尾配额改进 | `[x] 均值+21.85` `[x] 局限诚实披露` |
+| **`v0.7` Track 3（分布漂移自恢复）** | 只读 `eval_shift/` 三场景（`fatigue_2x`/`hate_spike_1.5x`/`longtail_boost`）+ Head/Mid/Tail 分层 + 在线 4 轮恢复 | `37910ed` / `f5e5e25` / `7f50315` | `eval_locked/` 0 改动；无漂移误差 `<1e-4`；单调性 PASS | 三场景均值 **`+21.8535`** 挽回（`+24.11/+24.44/+17.01`）；诚实披露头部塌缩（`tail_cov=0.0`）与 `eval_shift` `float32(0.2)` 精度边界，锚定 v1.0 Pillar A 改进 | `[x] 均值+21.85` `[x] 局限诚实披露` |
+| **`v1.0` Pillar B1（Rec-Test-Time Scaling）** | 无泄漏 `SlateProcessVerifier-Transformer2L` + 嵌套 Best-of-N (`N=1→32`) + 用户级锚点预算软护栏 | `9342c37` / `1e0c32d` / `d5941cb` | `75/75` pytest；120u `fb=0/40`；3-Seed Smoke $\rho=1.0$ | `2,000u` 严格单调 **`31.5981→32.2284` (`+0.6303`)**，Hate **`-13.2%`**，5/5 护栏 PASS，Blind **$\rho=1.0000$**，`N=4` 仅 `19.67 ms/u` | `[x] 严格单调` `[x] ρ=1.0000` |
+| **`v1.0` Pillar A（MAP-Elites 2D 演化）** | 5×5 Utility×TailCov 网格 + 跨格交叉/AST 突变 + 9/9 逃逸拦截加固 + `eval_shift` `float64` 修复 | `9342c37` / `1e0c32d` / `d5941cb` | 9/9 红队逃逸拦截；T4 Smoke HV `0.4164 vs 0.1796` | `500u` `budget=12` 打破 `tail_cov=0.0`：HV **`0.0808 vs 0.0000`**，MaxTailCov `0.0069`，**4 非支配 Pareto 精英**全过护栏，Blind Pareto $\rho=0.60$ | `[x] 破tail_cov=0` `[x] 4精英Pareto` |
+| **`v1.0` Pillar C（5-Turn Session RL）** | 只读封装 `eval_locked/` 5 轮会话 MDP（`T=5, γ=0.9`）+ `HorizonAwareGRPO` + `micro_bs=16` 分块反传 | `f07a154` / `1e0c32d` / `d5941cb` | 仿真器逐位只读；测试集扰动误差 `0.000e+00`；单调性 PASS | 3-Seed **`LTV=70.82±1.38` (`+52.84%`** vs Myopic `46.34`)，**`Ret_5=0.5884±0.0062` (`+52.28 pp`)**，Hate `-50.6%`，Blind **$\rho=1.0000$** | `[x] LTV+52.84%` `[x] ρ=1.0000` |
+| **`v1.0` Pillar D（Multi-Scale Scaling Law）** | 零泄漏子集构建 + `3×3` (`D×N`) + `3l/4l` 码本对比（12 模型）+ 幂律拟合 + 冷启动分层 | `f07a154` / `1e0c32d` / `d5941cb` | 90% 尾部破坏零泄漏验证 PASS；参数量 `3.96/19.41/44.69M` 吻合 | Loss 幂律 **$R^2=\mathbf{0.9872}$**，Cold **`NDCG@10 +231%`** (`base: 0.0171→0.0566`)，`4l_sinkhorn` 3 档 CE 全胜 `3l`；L4 利用率 **`94.8%`** | `[x] R²=0.9872` `[x] 10.27 CU闭环` |
