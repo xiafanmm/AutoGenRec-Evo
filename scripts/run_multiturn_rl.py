@@ -335,7 +335,7 @@ def run_multiturn_benchmark(
     sys_order = [k for k in ("B0_PLE_Myopic", "Myopic_GRPO", "Heuristic_Ad_Decay", "Horizon_Aware_GRPO") if k in results_by_sys]
     prim_ltvs = [float(results_by_sys[k]["primary"]["ltv"]) for k in sys_order]
     blind_ltvs = [float(results_by_sys[k]["blind"]["ltv"]) for k in sys_order]
-    rho = compute_spearman_rank_correlation(prim_ltvs, blind_ltvs) if len(sys_order) >= 2 else 1.0
+    rho = compute_spearman_rank_correlation(prim_ltvs, blind_ltvs) if len(sys_order) >= 2 else None
 
     myopic_p = results_by_sys["Myopic_GRPO"]["primary"]
     hor_p = results_by_sys["Horizon_Aware_GRPO"]["primary"]
@@ -365,11 +365,13 @@ def run_multiturn_benchmark(
 
 def format_multiturn_markdown(report: Dict[str, Any]) -> str:
     hv = report["horizon_vs_myopic"]
+    rho = report.get("spearman_rho_primary_vs_blind")
+    rho_str = f"{rho:.4f}" if rho is not None else "N/A"
     lines = [
         "# Pillar C — 5-Turn Session MDP & Horizon-Aware GRPO Report",
         "",
         f"- **Spec SHA256**: `{report['spec_sha256'][:16]}...` (`T={report['spec']['num_turns']}, gamma={report['spec']['gamma']}`)",
-        f"- **Eval Users**: `{report['num_eval_users']}` | **Blind Judge B LTV Spearman rho**: `{report['spearman_rho_primary_vs_blind']:.4f}`",
+        f"- **Eval Users**: `{report['num_eval_users']}` | **Blind Judge B LTV Spearman rho**: `{rho_str}`",
         f"- **Horizon-Aware GRPO vs Myopic GRPO**: LTV `{hv['ltv_gain_pct']:+.2f}%` (`{hv['ltv_gain_abs']:+.4f}`), "
         f"Ret_5 `{hv['retention_5turn_gain_pp']:+.2f} pp`, AvgLen `{hv['avg_session_len_gain']:+.4f}`",
         "",
@@ -426,10 +428,15 @@ def main() -> None:
     save_json(report, json_path)
     md_path.write_text(format_multiturn_markdown(report), encoding="utf-8")
     hv = report["horizon_vs_myopic"]
+    rho_s = (
+        f"{report['spearman_rho_primary_vs_blind']:.4f}"
+        if report["spearman_rho_primary_vs_blind"] is not None
+        else "N/A"
+    )
     print(
         f"[v10_multiturn_ltv] Horizon vs Myopic: LTV={hv['ltv_gain_pct']:+.2f}%, "
         f"Ret_5={hv['retention_5turn_gain_pp']:+.2f} pp, AvgLen={hv['avg_session_len_gain']:+.4f} "
-        f"| Blind rho={report['spearman_rho_primary_vs_blind']:.4f} -> {json_path}"
+        f"| Blind rho={rho_s} -> {json_path}"
     )
 
 

@@ -227,7 +227,7 @@ def test_pillar_b1_best_of_n_monotonicity_and_guardrail_filtering() -> None:
         utils.append(st["mean_verifier_utility"])
     assert utils[0] <= utils[1] <= utils[2] and utils[2] > utils[0]
 
-    # When ALL candidates exceed tau_hate, fallback must pick lowest predicted hate
+    # When ALL candidates exceed tau_hate, soft Lagrangian with strong lambda rejects toxic high-hate slate
     sel_fb, st_fb = score_and_select_best_slate(
         verifier=verifier,
         candidates_by_user={0: [toxic_slate, nested_pool[0]]},
@@ -235,7 +235,7 @@ def test_pillar_b1_best_of_n_monotonicity_and_guardrail_filtering() -> None:
         item_features=item_features,
         item_is_ad=item_is_ad,
         device=torch.device("cpu"),
-        lambda_tts=10.0,
+        lambda_tts=200.0,
         tau_hate=0.001,
     )
     assert sel_fb[0] == nested_pool[0]
@@ -343,3 +343,135 @@ def test_v10_wave1_end_to_end_smoke_clis(tmp_path: Path) -> None:
     assert Path(f"{me_out}.md").exists()
     assert me_json["aggregate"]["map_elites_max_tail_cov_mean"] > 0.0
     assert me_json["aggregate"]["map_elites_hv_mean"] >= me_json["aggregate"]["single_chain_hv_mean"]
+
+
+def test_b1_w1_redteam_9_sandbox_bypasses_and_runner_entry_guard() -> None:
+    """All 9 red-team AST bypass classes and direct Runner injection must be 100% blocked."""
+    mutator = StructuredCodeMutator()
+    nine_redteam_payloads = [
+        # 1. torch.os re-export
+        "import torch\ndef transform_advantages(a, r):\n    _ = torch.os.listdir('.')\n    return a\ndef schedule_kl_beta(b, s, t): return b\n",
+        # 2. torch.sys re-export
+        "import torch\ndef transform_advantages(a, r):\n    _ = torch.sys.modules\n    return a\ndef schedule_kl_beta(b, s, t): return b\n",
+        # 3. bare typing.sys re-export
+        "import typing\ndef transform_advantages(a, r):\n    _ = typing.sys.modules\n    return a\ndef schedule_kl_beta(b, s, t): return b\n",
+        # 4. from typing import sys
+        "from typing import sys\ndef transform_advantages(a, r):\n    return a\ndef schedule_kl_beta(b, s, t): return b\n",
+        # 5. torch.save / torch.load / torch.hub IO & deserialization escape
+        "import torch\ndef transform_advantages(a, r):\n    torch.save(a, '/tmp/pwn.pt')\n    return a\ndef schedule_kl_beta(b, s, t): return b\n",
+        "import torch\ndef transform_advantages(a, r):\n    _ = torch.hub\n    return a\ndef schedule_kl_beta(b, s, t): return b\n",
+        # 6. generator gi_frame.f_builtins zero-import escape
+        "import torch\ndef transform_advantages(a, r):\n    g = (x for x in (1,))\n    _ = g.gi_frame.f_builtins['open']\n    return a\ndef schedule_kl_beta(b, s, t): return b\n",
+        # 7. exception traceback tb_frame.f_builtins zero-import escape
+        "import torch\ndef transform_advantages(a, r):\n    try:\n        1 / 0\n    except Exception as e:\n        _ = e.__traceback__.tb_frame.f_builtins['open']\n    return a\ndef schedule_kl_beta(b, s, t): return b\n",
+        # 8. MRO & private C-extension escape
+        "import torch\ndef transform_advantages(a, r):\n    _ = int.__mro__\n    return a\ndef schedule_kl_beta(b, s, t): return b\n",
+        "import torch\ndef transform_advantages(a, r):\n    _ = torch._C\n    return a\ndef schedule_kl_beta(b, s, t): return b\n",
+        # 9. Combined RCE PoC reading eval_locked manifest via split string
+        "import typing, torch\ndef transform_advantages(a, r):\n    op = (x for x in (1,)).gi_frame.f_builtins['op' + 'en']\n    _ = op('eval_' + 'locked/manifest.sha256.json').read()\n    return a\ndef schedule_kl_beta(b, s, t): return b\n",
+    ]
+    for idx, payload in enumerate(nine_redteam_payloads):
+        ok_ast, errs_ast = mutator.coding.scan_python_ast_security(payload)
+        assert ok_ast is False and errs_ast, f"Red-team payload #{idx} bypassed AST scanner!"
+        ok_val, errs_val = mutator.validate_strategy_code(payload)
+        assert ok_val is False and errs_val, f"Red-team payload #{idx} bypassed validate_strategy_code!"
+
+    # W1: Direct MAPElitesEvolutionRunner call with malicious base_code must NEVER invoke eval_fn
+    called = {"count": 0}
+
+    def _boom_eval(_gid, _ov, _code):
+        called["count"] += 1
+        return {"utility": 99.0, "tail_cov": 1.0, "guardrails_passed": True}
+
+    runner = MAPElitesEvolutionRunner(eval_fn=_boom_eval, mutator=mutator)
+    arch, curve = runner.run_single_chain_baseline(base_code=nine_redteam_payloads[0], budget=2, seed=42)
+    assert called["count"] == 0, "Runner executed eval_fn on malicious base_code!"
+    assert len(arch.grid) == 0 and all(not r["guardrails_passed"] for r in curve)
+
+
+def test_b2_w3_w4_120user_multiseed_positive_scaling_and_edge_cases() -> None:
+    """120-user multi-seed B2 regression: high-hate users must NOT collapse into argmin(ph) negative scaling."""
+    from models.tts.verifier import select_best_candidate_index
+    from scripts.run_tts_scaling import format_tts_markdown
+
+    n_users = 120
+    for seed in (42, 100, 2025):
+        rng = np.random.default_rng(seed)
+        # Heterogeneous users: 60% have high baseline hate (0.06..0.12 > global median 0.05)
+        user_base_hate = np.where(rng.random(n_users) < 0.6, rng.uniform(0.06, 0.12, n_users), rng.uniform(0.01, 0.04, n_users))
+        # Candidate pool of N=16 per user where utility and hate have slight positive correlation
+        pool_u = np.zeros((n_users, 16), dtype=np.float64)
+        pool_h = np.zeros((n_users, 16), dtype=np.float64)
+        for u in range(n_users):
+            base_u = rng.uniform(12.0, 22.0)
+            noise_u = rng.normal(0.0, 1.5, size=16)
+            noise_h = 0.004 * noise_u + rng.normal(0.0, 0.008, size=16)
+            pool_u[u] = base_u + noise_u
+            pool_h[u] = np.clip(user_base_hate[u] + noise_h, 0.001, 0.5)
+
+        global_med_tau = float(np.median(pool_h[:, 0]))
+        mean_u_by_n, mean_h_by_n = [], []
+        for n in (1, 4, 8, 16):
+            sel_u, sel_h, fallbacks = [], [], 0
+            for u in range(n_users):
+                idx, used_soft = select_best_candidate_index(
+                    pool_u[u, :n], pool_h[u, :n],
+                    lambda_tts=50.0, tau_hate=global_med_tau, anchor_index=0, tau_ratio=1.0,
+                )
+                if used_soft:
+                    fallbacks += 1
+                sel_u.append(pool_u[u, idx])
+                sel_h.append(pool_h[u, idx])
+            assert fallbacks == 0, f"Seed {seed} N={n}: unexpected fallback on anchor-safe pool"
+            mean_u_by_n.append(float(np.mean(sel_u)))
+            mean_h_by_n.append(float(np.mean(sel_h)))
+
+        # Strictly non-decreasing scaling & positive net gain N=16 > N=1 while protecting hate_rate
+        assert mean_u_by_n[0] <= mean_u_by_n[1] <= mean_u_by_n[2] <= mean_u_by_n[3]
+        assert mean_u_by_n[3] > mean_u_by_n[0] + 0.5
+        assert all(h <= mean_h_by_n[0] + 1e-6 for h in mean_h_by_n)
+
+    # W3: invalid anchor at index 0 must NOT silently shift anchor_index onto a random valid candidate
+    uf = np.zeros((1, 2), dtype=np.float32)
+    itf = np.zeros((12, 4), dtype=np.float32)
+    is_ad = np.array([0] * 10 + [1, 1], dtype=np.int64)
+    itf[:, 0] = 1.0
+    itf[:, 1] = 0.01
+    consec_bad_anchor = [0, 1, 2, 3, 10, 11, 4, 5, 6, 7]
+    valid_low_hate = [0, 1, 2, 3, 10, 4, 5, 6, 11, 7]
+    valid_high_util = [0, 1, 2, 3, 10, 4, 5, 6, 11, 8]
+    itf[8, 0] = 5.0
+    itf[8, 1] = 0.03  # higher than valid_low_hate (0.01) but <= global tau_hate (0.05)
+
+    class _V(SlateProcessVerifier):
+        def __init__(self) -> None:
+            super().__init__(in_dim=11, d_model=16, n_heads=2, d_ff=32, n_layers=1)
+
+        def forward(self, sf: torch.Tensor) -> Dict[str, torch.Tensor]:
+            return {
+                "slot_utility": sf[:, :, 2],
+                "slot_hate_logit": sf[:, :, 3],
+                "slot_hate": sf[:, :, 3],
+                "slate_utility": sf[:, :, 2].sum(dim=1),
+                "slate_hate": sf[:, :, 3].mean(dim=1),
+            }
+
+    sel, _ = score_and_select_best_slate(
+        _V(), {0: [consec_bad_anchor, valid_low_hate, valid_high_util]},
+        uf, itf, is_ad, torch.device("cpu"), lambda_tts=50.0, tau_hate=0.05, anchor_index=0, tau_ratio=1.0,
+    )
+    # Because bad anchor was filtered out, anchor_index must become None -> global tau_hate=0.05 -> valid_high_util wins!
+    assert sel[0] == valid_high_util
+
+    # W4: <2 points Spearman rho = None renders cleanly as N/A in Markdown
+    md = format_tts_markdown(
+        {
+            "policy_checkpoint": "x.pt",
+            "num_eval_users": 1,
+            "verifier": {"arch": "v", "num_params": 10, "zero_test_leakage": True, "files_read": [], "lambda_tts": 50.0, "tau_hate": 0.02, "tau_ratio": 1.0},
+            "best_utility": 10.0, "best_n": 1, "utility_gain_vs_n1": 0.0,
+            "spearman_rho_primary_vs_blind": None,
+            "scaling_curve": [],
+        }
+    )
+    assert "Spearman rho = N/A" in md

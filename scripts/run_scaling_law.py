@@ -24,7 +24,7 @@ from data.preprocess import generate_synthetic_smoke
 from eval_locked.metrics import compute_offline_metrics
 from eval_locked.train_simulator import load_frozen_simulator, train_and_freeze_simulator
 from eval_locked.user_simulator import run_simulated_ab
-from eval_shift.shifted_simulator import compute_item_exposure_tiers, compute_tiered_metrics
+from eval_shift.shifted_simulator import ShiftedRewardScorer, compute_item_exposure_tiers, compute_tiered_metrics
 from models.genrec.model import GenRecDecoder
 from models.genrec.train_sft import (
     SIDSequenceDataset,
@@ -424,14 +424,14 @@ def _train_and_eval_cell(
 
     uids_s = sorted(recs.keys())
     slates_s = [recs[u] for u in uids_s]
-    scorer = SimulatorRewardScorer(
+    scorer = ShiftedRewardScorer(
         simulator=simulator, user_features=raw_user_features, item_features=raw_item_features,
-        item_is_ad=item_is_ad, sim_cfg=cfg["simulator"],
+        item_is_ad=item_is_ad, sim_cfg=cfg["simulator"], scenario="none",
         reward_weights={**cfg["simulator"].get("utility_weights", {}), "ad_ratio_penalty": 0.0},
         device=device,
     )
-    iu, ih, _ = scorer.score_slates_per_item(uids_s, slates_s)
-    tiered = compute_tiered_metrics(slates_s, iu, iu, ih, sub_bundle["item_tiers"])
+    det = scorer.score_slates_detailed(uids_s, slates_s)
+    tiered = compute_tiered_metrics(slates_s, det["item_util"], det["eff_play"], det["eff_hate"], sub_bundle["item_tiers"])
 
     return {
         "data_frac": sub_bundle["frac"],

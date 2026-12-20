@@ -15,6 +15,7 @@ from models.tts.verifier import (
     build_slate_features,
     compute_verifier_loss,
     load_verifier,
+    select_best_candidate_index,
 )
 
 __all__ = [
@@ -30,4 +31,5 @@ __all__ = [
     "load_verifier",
     "sample_tts_candidates_batch",
     "score_and_select_best_slate",
+    "select_best_candidate_index",
 ]

@@ -696,6 +696,30 @@ class MAPElitesEvolutionRunner:
         code: str,
         op_name: str,
     ) -> Genome:
+        # W1 defense-in-depth: validate config keys & strategy AST/smoke at Runner entry
+        val_errs: List[str] = []
+        for k in overrides.keys():
+            ok_k, msg_k = self.mutator.coding.is_config_key_allowed(k)
+            if not ok_k:
+                val_errs.append(msg_k)
+        ok_code, code_errs = self.mutator.validate_strategy_code(code)
+        if not ok_code:
+            val_errs.extend(code_errs)
+        if val_errs:
+            return Genome(
+                genome_id=genome_id,
+                parent_ids=parent_ids,
+                generation=generation,
+                config_overrides=copy.deepcopy(overrides),
+                strategy_code=code,
+                utility=0.0,
+                tail_cov=0.0,
+                hate_rate=1.0,
+                ad_ratio=0.0,
+                guardrails_passed=False,
+                mutation_op=op_name,
+                metrics={"status": "CODE_PATCH_REJECTED", "validation_errors": val_errs},
+            )
         res = self.eval_fn(genome_id, overrides, code)
         return Genome(
             genome_id=genome_id,

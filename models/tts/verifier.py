@@ -440,42 +440,78 @@ def _collect_split_slates(
     return uids, slates
 
 
+def select_best_candidate_index(
+    pred_u: np.ndarray,
+    pred_h: np.ndarray,
+    lambda_tts: float = 50.0,
+    tau_hate: float = 0.02,
+    anchor_index: Optional[int] = None,
+    tau_ratio: float = 1.0,
+) -> Tuple[int, bool]:
+    """Unified guardrail-aware Best-of-N selector shared by val calibration and inference.
+
+    - Uses user-relative anchor budget `pred_h[anchor_index] * tau_ratio` when a valid anchor
+      exists (preventing global median truncation of high-baseline-hate users), or `tau_hate`
+      when no anchor is present.
+    - Maximizes `pred_u` over feasible candidates (`pred_h <= eff_tau`).
+    - When all candidates exceed `eff_tau`, uses soft-constrained Lagrangian scoring
+      `pred_u - lambda_tts * max(0, pred_h - eff_tau)` instead of discarding utility via argmin(ph).
+    """
+    n = len(pred_u)
+    if n <= 1:
+        return 0, False
+    has_anchor = anchor_index is not None and 0 <= int(anchor_index) < n
+    eff_tau = float(pred_h[int(anchor_index)]) * float(tau_ratio) if has_anchor else float(tau_hate)
+    feasible = pred_h <= (eff_tau + 1e-6)
+    if np.any(feasible):
+        masked_u = np.where(feasible, pred_u, -np.inf)
+        return int(np.argmax(masked_u)), False
+    # Soft-constrained Lagrangian fallback (preserves utility signal while penalizing hate excess)
+    excess = np.maximum(0.0, pred_h - eff_tau)
+    if has_anchor:
+        # Candidates improving over anchor hate are treated as relatively safe
+        rel_safe = pred_h <= (float(pred_h[int(anchor_index)]) + 1e-6)
+        excess = np.where(rel_safe, excess * 0.25, excess)
+    scores = pred_u - float(lambda_tts) * excess
+    return int(np.argmax(scores)), True
+
+
 def _calibrate_guardrail_params(
     val_uids: Sequence[int],
     pred_u: np.ndarray,
     pred_h: np.ndarray,
     true_u: np.ndarray,
     true_h: np.ndarray,
-) -> Tuple[float, float]:
-    """Grid-search (lambda_tts, tau_hate) strictly on val slates to maximize utility under hate control."""
+) -> Tuple[float, float, float]:
+    """Grid-search (lambda_tts, tau_hate, tau_ratio) strictly on val using unified selector."""
     by_user: Dict[int, List[int]] = {}
     for idx, uid in enumerate(val_uids):
         by_user.setdefault(int(uid), []).append(idx)
 
-    # Anchor target hate at val anchor (candidate 0 per user) or 35th percentile so Best-of-N protects hate_rate
     anchor_pred_h = [float(pred_h[idxs[0]]) for idxs in by_user.values() if idxs]
     anchor_true_h = [float(true_h[idxs[0]]) for idxs in by_user.values() if idxs]
-    med_h = float(np.median(anchor_pred_h)) if anchor_pred_h else (float(np.median(pred_h)) if len(pred_h) > 0 else 0.02)
-    tau_grid = sorted({max(0.001, round(med_h * mult, 6)) for mult in (0.80, 0.90, 0.95, 1.0, 1.05)})
-    lam_grid = (10.0, 25.0, 50.0, 100.0)
-
+    global_tau = max(0.001, round(float(np.median(anchor_pred_h)) if anchor_pred_h else 0.02, 6))
     target_hate_cap = (
         float(np.mean(anchor_true_h))
         if anchor_true_h
         else (float(np.quantile(true_h, 0.35)) if len(true_h) > 0 else 0.05)
     )
-    best_pair = (50.0, max(0.001, round(med_h, 6)))
+
+    ratio_grid = (0.92, 0.96, 1.00)
+    lam_grid = (20.0, 50.0, 100.0, 200.0)
+    best_tuple = (50.0, global_tau, 1.00)
     best_obj = -1e18
 
     for lam in lam_grid:
-        for tau in tau_grid:
+        for ratio in ratio_grid:
             sel_u, sel_h = [], []
             for idxs in by_user.values():
                 pu = pred_u[idxs]
                 ph = pred_h[idxs]
-                eff_tau = min(tau, float(ph[0]))
-                scores = pu - lam * np.maximum(0.0, ph - eff_tau)
-                best_local = idxs[int(np.argmax(scores))]
+                loc, _ = select_best_candidate_index(
+                    pu, ph, lambda_tts=lam, tau_hate=global_tau, anchor_index=0, tau_ratio=ratio
+                )
+                best_local = idxs[loc]
                 sel_u.append(float(true_u[best_local]))
                 sel_h.append(float(true_h[best_local]))
             mean_u = float(np.mean(sel_u)) if sel_u else 0.0
@@ -483,8 +519,8 @@ def _calibrate_guardrail_params(
             obj = mean_u - 100.0 * max(0.0, mean_h - target_hate_cap)
             if obj > best_obj:
                 best_obj = obj
-                best_pair = (float(lam), float(tau))
-    return best_pair
+                best_tuple = (float(lam), global_tau, float(ratio))
+    return best_tuple
 
 
 class VerifierTrainer:
@@ -647,7 +683,7 @@ class VerifierTrainer:
                 va_pred_h.append(out["slate_hate"].float().cpu().numpy())
         pred_u_np = np.concatenate(va_pred_u, axis=0) if va_pred_u else np.zeros(0, dtype=np.float32)
         pred_h_np = np.concatenate(va_pred_h, axis=0) if va_pred_h else np.zeros(0, dtype=np.float32)
-        lambda_tts, tau_hate = _calibrate_guardrail_params(va_uids, pred_u_np, pred_h_np, va_u, va_h)
+        lambda_tts, tau_hate, tau_ratio = _calibrate_guardrail_params(va_uids, pred_u_np, pred_h_np, va_u, va_h)
 
         ckpt_path = out_dir / "slate_process_verifier.pt"
         torch.save(
@@ -662,6 +698,7 @@ class VerifierTrainer:
                 "dropout": dropout,
                 "lambda_tts": lambda_tts,
                 "tau_hate": tau_hate,
+                "tau_ratio": tau_ratio,
                 "seed": seed,
             },
             ckpt_path,
@@ -677,6 +714,7 @@ class VerifierTrainer:
             "best_val_loss": round(best_val, 6),
             "lambda_tts": round(lambda_tts, 6),
             "tau_hate": round(tau_hate, 6),
+            "tau_ratio": round(tau_ratio, 6),
             "files_read": list(self.files_read),
             "zero_test_leakage": not any(f in FORBIDDEN_VERIFIER_FILES for f in self.files_read),
             "checkpoint": str(ckpt_path),
@@ -701,7 +739,8 @@ def load_verifier(ckpt_path: str | Path, device: torch.device) -> Tuple[SlatePro
     for p in model.parameters():
         p.requires_grad_(False)
     return model, {
-        "lambda_tts": float(ckpt.get("lambda_tts", 15.0)),
+        "lambda_tts": float(ckpt.get("lambda_tts", 50.0)),
         "tau_hate": float(ckpt.get("tau_hate", 0.02)),
+        "tau_ratio": float(ckpt.get("tau_ratio", 1.0)),
         "in_dim": int(ckpt["in_dim"]),
     }

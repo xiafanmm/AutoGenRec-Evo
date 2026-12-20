@@ -15,7 +15,11 @@ from models.genrec.trie import (
     _interleave_mix_slate,
 )
 from models.rqvae.train_rqvae import AD_TOKEN_ID, ORG_TOKEN_ID
-from models.tts.verifier import SlateProcessVerifier, build_slate_features
+from models.tts.verifier import (
+    SlateProcessVerifier,
+    build_slate_features,
+    select_best_candidate_index,
+)
 from models.utils import amp_autocast_context
 
 
@@ -82,7 +86,7 @@ def _sample_tts_branch_batched_users(
     if num_candidates <= 0 or first_token not in trie.root.children:
         return [[[] for _ in range(max(0, num_candidates))] for _ in range(bsz)]
 
-    oversample = max(items_per_candidate + 4, int(items_per_candidate * 1.5))
+    oversample = max(items_per_candidate + 6, int(items_per_candidate * 2.0))
     streams_per_user = num_candidates * oversample
     total_streams = bsz * streams_per_user
     inv_temp = 1.0 / max(float(temperature), 1e-4)
@@ -250,7 +254,7 @@ def sample_tts_candidates_batch(
                             anchors_org[idx_u], anchors_ad[idx_u], top_k,
                             target_ad_slots, ad_slot_min, ad_slot_max, ad_slot_strategy,
                         )
-                        if len(anchor_slate) == top_k:
+                        if is_slate_structurally_valid(anchor_slate, item_is_ad, top_k, ad_bounds, True):
                             cands.append(anchor_slate)
                     for c_i, (oc, ac) in enumerate(zip(org_s[idx_u], ad_s[idx_u])):
                         strat = slot_strategies[c_i % len(slot_strategies)]
@@ -281,18 +285,19 @@ def score_and_select_best_slate(
     item_features: np.ndarray,
     item_is_ad: np.ndarray,
     device: torch.device,
-    lambda_tts: float = 15.0,
+    lambda_tts: float = 50.0,
     tau_hate: float = 0.02,
     ad_ratio_bounds: Tuple[float, float] = (0.10, 0.20),
     forbid_consecutive_ads: bool = True,
     verifier_batch_size: int = 512,
     anchor_index: Optional[int] = None,
+    tau_ratio: float = 1.0,
 ) -> Tuple[Dict[int, List[int]], Dict[str, Any]]:
     """Score all candidate slates with SlateProcessVerifier and apply guardrail-aware Best-of-N selection."""
     verifier.eval()
     flat_uids: List[int] = []
     flat_slates: List[List[int]] = []
-    user_slices: List[Tuple[int, int, int]] = []
+    user_slices: List[Tuple[int, int, int, Optional[int]]] = []
     filtered_count = 0
     total_raw = 0
 
@@ -302,16 +307,24 @@ def score_and_select_best_slate(
         if not raw_cands:
             continue
         top_k = len(raw_cands[0])
-        valid = [
-            s for s in raw_cands
-            if is_slate_structurally_valid(s, item_is_ad, top_k, ad_ratio_bounds, forbid_consecutive_ads)
-        ]
+        valid: List[List[int]] = []
+        retained_anchor: Optional[int] = None
+        for orig_i, s in enumerate(raw_cands):
+            if is_slate_structurally_valid(s, item_is_ad, top_k, ad_ratio_bounds, forbid_consecutive_ads):
+                if anchor_index is not None and orig_i == int(anchor_index):
+                    retained_anchor = len(valid)
+                valid.append(s)
         filtered_count += len(raw_cands) - len(valid)
-        chosen_pool = valid if valid else raw_cands
+        if valid:
+            chosen_pool = valid
+            eff_anchor = retained_anchor
+        else:
+            chosen_pool = raw_cands
+            eff_anchor = anchor_index if (anchor_index is not None and 0 <= anchor_index < len(raw_cands)) else None
         start = len(flat_slates)
         flat_uids.extend([uid] * len(chosen_pool))
         flat_slates.extend(chosen_pool)
-        user_slices.append((uid, start, len(flat_slates)))
+        user_slices.append((uid, start, len(flat_slates), eff_anchor))
 
     if not flat_slates:
         return {}, {"total_candidates": 0, "structurally_filtered": 0, "hate_fallback_users": 0}
@@ -331,19 +344,15 @@ def score_and_select_best_slate(
     selected: Dict[int, List[int]] = {}
     hate_fallbacks = 0
     mean_pred_u, mean_pred_h = [], []
-    for uid, s0, s1 in user_slices:
+    for uid, s0, s1, eff_anchor in user_slices:
         pu = pred_u[s0:s1]
         ph = pred_h[s0:s1]
-        if anchor_index is not None and 0 <= anchor_index < len(ph) and len(ph) > 1:
-            eff_tau = min(float(tau_hate), float(ph[anchor_index]))
-        else:
-            eff_tau = float(tau_hate)
-        if np.all(ph > eff_tau + 1e-6):
-            best_local = int(np.argmin(ph))
+        best_local, used_soft = select_best_candidate_index(
+            pu, ph, lambda_tts=lambda_tts, tau_hate=tau_hate,
+            anchor_index=eff_anchor, tau_ratio=tau_ratio,
+        )
+        if used_soft:
             hate_fallbacks += 1
-        else:
-            scores = pu - float(lambda_tts) * np.maximum(0.0, ph - eff_tau)
-            best_local = int(np.argmax(scores))
         selected[uid] = flat_slates[s0 + best_local]
         mean_pred_u.append(float(pu[best_local]))
         mean_pred_h.append(float(ph[best_local]))
@@ -378,8 +387,9 @@ class TTSBestOfNDecoder:
         ad_slot_min: int = 1,
         ad_slot_max: int = 2,
         ad_slot_strategy: str = "fatigue_aware",
-        lambda_tts: float = 15.0,
+        lambda_tts: float = 50.0,
         tau_hate: float = 0.02,
+        tau_ratio: float = 1.0,
         ad_ratio_bounds: Tuple[float, float] = (0.10, 0.20),
         device: Optional[torch.device] = None,
         include_greedy_anchor: bool = True,
@@ -401,6 +411,7 @@ class TTSBestOfNDecoder:
         self.ad_slot_strategy = str(ad_slot_strategy)
         self.lambda_tts = float(lambda_tts)
         self.tau_hate = float(tau_hate)
+        self.tau_ratio = float(tau_ratio)
         self.ad_ratio_bounds = (float(ad_ratio_bounds[0]), float(ad_ratio_bounds[1]))
         self.device = device or next(model.parameters()).device
         self.include_greedy_anchor = bool(include_greedy_anchor)
@@ -471,6 +482,7 @@ class TTSBestOfNDecoder:
                 ad_ratio_bounds=self.ad_ratio_bounds,
                 verifier_batch_size=verifier_batch_size,
                 anchor_index=0 if self.include_greedy_anchor else None,
+                tau_ratio=self.tau_ratio,
             )
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)
@@ -500,3 +512,87 @@ class TTSBestOfNDecoder:
             "p95_latency_ms_per_user": round(float(np.percentile(per_user_ms, 95)), 4) if per_user_ms else 0.0,
         }
         return recommendations, stats
+
+    @torch.no_grad()
+    def decode_nested_scaling_curve(
+        self,
+        user_contexts: Dict[int, List[int]],
+        n_list: Sequence[int],
+        prefill_batch_size: int = 64,
+        verifier_batch_size: int = 512,
+        seed: Optional[int] = None,
+    ) -> Dict[int, Tuple[Dict[int, List[int]], Dict[str, Any]]]:
+        """Sample max(n_list) candidates once per user and score nested prefix pools [:N]."""
+        sorted_ns = sorted({max(1, int(n)) for n in n_list})
+        max_n = sorted_ns[-1]
+        if seed is not None:
+            torch.manual_seed(int(seed))
+            if self.device.type == "cuda":
+                torch.cuda.manual_seed_all(int(seed))
+
+        uf_dim = int(getattr(self.model, "user_feat_dim", 0))
+        model_uf = self.user_features[:, :uf_dim] if uf_dim > 0 else None
+        uids = sorted(user_contexts.keys())
+        bs = max(1, int(prefill_batch_size))
+
+        all_cands: Dict[int, List[List[int]]] = {}
+        gen_per_user_ms: List[float] = []
+        t_gen_0 = time.perf_counter()
+        for start in range(0, len(uids), bs):
+            chunk_uids = uids[start : start + bs]
+            chunk_ctx = {u: user_contexts[u] for u in chunk_uids}
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+            t0 = time.perf_counter()
+            cands = sample_tts_candidates_batch(
+                model=self.model, user_contexts=chunk_ctx, trie=self.trie, item_is_ad=self.item_is_ad,
+                num_candidates=max_n, top_k=self.top_k, beam_size=self.beam_size,
+                tokens_per_item=self.tokens_per_item, temperature=self.temperature, top_p=self.top_p,
+                target_ad_slots=self.target_ad_slots, ad_slot_min=self.ad_slot_min,
+                ad_slot_max=self.ad_slot_max, ad_slot_strategy=self.ad_slot_strategy,
+                device=self.device, prefill_batch_size=len(chunk_uids), user_features=model_uf,
+                include_greedy_anchor=self.include_greedy_anchor,
+            )
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+            dt = (time.perf_counter() - t0) * 1000.0
+            gen_per_user_ms.extend([dt / max(1, len(chunk_uids))] * len(chunk_uids))
+            all_cands.update(cands)
+        total_gen_ms = (time.perf_counter() - t_gen_0) * 1000.0
+
+        out: Dict[int, Tuple[Dict[int, List[int]], Dict[str, Any]]] = {}
+        for n_val in sorted_ns:
+            sliced = {u: all_cands[u][:n_val] for u in uids if u in all_cands}
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+            tv0 = time.perf_counter()
+            sel, st = score_and_select_best_slate(
+                verifier=self.verifier, candidates_by_user=sliced,
+                user_features=self.user_features, item_features=self.item_features,
+                item_is_ad=self.item_is_ad, device=self.device,
+                lambda_tts=self.lambda_tts, tau_hate=self.tau_hate,
+                ad_ratio_bounds=self.ad_ratio_bounds, verifier_batch_size=verifier_batch_size,
+                anchor_index=0 if self.include_greedy_anchor else None, tau_ratio=self.tau_ratio,
+            )
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+            ver_ms = (time.perf_counter() - tv0) * 1000.0
+            n_sel = max(1, len(sel))
+            scale_ratio = float(n_val) / float(max(1, max_n))
+            est_total_ms = total_gen_ms * scale_ratio + ver_ms
+            ver_per_u = ver_ms / n_sel
+            est_per_u = [g * scale_ratio + ver_per_u for g in gen_per_user_ms]
+            stats = {
+                "num_candidates": int(n_val),
+                "num_users": len(sel),
+                "total_candidates_scored": int(st["total_candidates"]),
+                "structurally_filtered": int(st["structurally_filtered"]),
+                "hate_fallback_users": int(st["hate_fallback_users"]),
+                "mean_verifier_utility": float(st["mean_verifier_utility"]),
+                "mean_verifier_hate": float(st["mean_verifier_hate"]),
+                "total_latency_ms": round(est_total_ms, 3),
+                "mean_latency_ms_per_user": round(est_total_ms / n_sel, 4),
+                "p95_latency_ms_per_user": round(float(np.percentile(est_per_u, 95)), 4) if est_per_u else 0.0,
+            }
+            out[n_val] = (sel, stats)
+        return out
