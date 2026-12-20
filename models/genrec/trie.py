@@ -450,6 +450,54 @@ def _pick_unused_candidate(
     return avail[0][0]
 
 
+def _valid_nonconsec_layouts(top_k: int, n_ads: int) -> List[Tuple[int, ...]]:
+    if n_ads <= 0 or top_k <= 0:
+        return [()]
+    return [
+        comb
+        for comb in combinations(range(top_k), n_ads)
+        if all(comb[i + 1] - comb[i] >= 2 for i in range(len(comb) - 1))
+    ]
+
+
+def analyze_ad_slot_distribution(
+    recommendations: Dict[int, List[int]],
+    item_is_ad: np.ndarray,
+) -> Dict[str, Any]:
+    """Audit ad-ratio equality, consecutive-ad violations, layout entropy, and position histogram."""
+    layouts: Dict[Tuple[int, ...], int] = {}
+    pos_hist: Dict[int, int] = {}
+    ad_ratios: List[float] = []
+    consec_violations = 0
+    for slate in recommendations.values():
+        if not slate:
+            continue
+        ad_pos = tuple(idx for idx, iid in enumerate(slate) if int(item_is_ad[int(iid)]) == 1)
+        layouts[ad_pos] = layouts.get(ad_pos, 0) + 1
+        ad_ratios.append(len(ad_pos) / float(len(slate)))
+        for p in ad_pos:
+            pos_hist[p] = pos_hist.get(p, 0) + 1
+        for a, b in zip(ad_pos, ad_pos[1:]):
+            if b - a == 1:
+                consec_violations += 1
+    total = max(1, sum(layouts.values()))
+    entropy = -sum((c / total) * math.log(c / total) for c in layouts.values() if c > 0)
+    return {
+        "num_users": int(len(ad_ratios)),
+        "ad_ratio_mean": round(float(np.mean(ad_ratios)) if ad_ratios else 0.0, 6),
+        "ad_ratio_min": round(float(np.min(ad_ratios)) if ad_ratios else 0.0, 6),
+        "ad_ratio_max": round(float(np.max(ad_ratios)) if ad_ratios else 0.0, 6),
+        "consecutive_ad_violations": int(consec_violations),
+        "num_unique_layouts": int(len(layouts)),
+        "layout_entropy": round(float(entropy), 6),
+        "position_histogram": {str(k): int(v) for k, v in sorted(pos_hist.items())},
+        "top_layouts": [
+            {"positions": list(k), "count": int(v)}
+            for k, v in sorted(layouts.items(), key=lambda kv: kv[1], reverse=True)[:5]
+        ],
+    }
+
+
 @torch.no_grad()
 def _decode_learned_dynamic_chunk(
     model: torch.nn.Module,
@@ -470,118 +518,137 @@ def _decode_learned_dynamic_chunk(
     tail_item_mask: Optional[np.ndarray] = None,
     tail_boost: float = 0.0,
 ) -> List[List[int]]:
-    """Autoregressive slot-by-slot decoder where model <AD>/<ORG> probabilities decide ad positions.
+    """Equal-budget autoregressive dynamic ad-slot decoder driven by model <AD>/<ORG> log-odds.
 
-    Hard guardrails enforced at every slot:
-      1) ad_ratio <= ad_ratio_max (default 0.20) and ads_placed <= ad_slot_max
-      2) zero consecutive ads (never <AD> immediately after <AD>)
-      3) ad_slot_min floor respected when feasible without consecutive ads
+    Hard guardrails enforced for every user:
+      1) Exact ad budget matching baseline: exact_num_ads = min(ad_slot_max, round(top_k * ad_ratio_max))
+         (e.g. K=10, ad_ratio_max=0.20 -> exactly 2 non-consecutive ads, eliminating ad-reduction bias)
+      2) Zero consecutive ads across all valid layouts L in combinations(range(K), exact_num_ads)
+      3) Model-driven selection: argmax / Softmax over layout log-odds sum_{s in L} (logit(<AD>|h_s) - logit(<ORG>|h_s))
     """
     bsz = init_kvs[0][0].shape[0]
-    max_ads = min(int(ad_slot_max), int(math.floor(float(ad_ratio_max) * top_k + 1e-9)))
-    max_ads = max(0, max_ads)
-    min_ads = max(0, min(int(ad_slot_min), max_ads))
-    has_ad_branch = AD_TOKEN_ID in trie.root.children
-    has_org_branch = ORG_TOKEN_ID in trie.root.children
-    slot_beam = max(int(beam_size), top_k + 2)
-    inv_temp = 1.0 / max(float(temperature), 1e-4)
+    exact_ads = min(
+        int(ad_slot_max),
+        int(round(float(ad_ratio_max) * top_k)),
+        int(math.floor(float(ad_ratio_max) * top_k + 1e-9)),
+        (top_k + 1) // 2,
+    )
+    exact_ads = max(0, exact_ads)
+    org_beam = max(int(beam_size), top_k + 4)
+    ad_beam = max(int(beam_size), exact_ads + 4)
 
-    cur_logits = init_logits[:, -1, :].float()
-    cur_kvs = init_kvs
-    slates: List[List[int]] = [[] for _ in range(bsz)]
-    used_sets: List[set[int]] = [set() for _ in range(bsz)]
-    ads_placed = [0] * bsz
-    prev_was_ad = [False] * bsz
+    org_batch = _decode_branch_batched_users(
+        model=model, batch_kvs=init_kvs, trie=trie, first_token=ORG_TOKEN_ID,
+        tokens_per_item=tokens_per_item, beam_size=org_beam, temperature=temperature,
+        device=device, batch_user_features=batch_user_features,
+    )
+    ad_batch = (
+        _decode_branch_batched_users(
+            model=model, batch_kvs=init_kvs, trie=trie, first_token=AD_TOKEN_ID,
+            tokens_per_item=tokens_per_item, beam_size=ad_beam, temperature=temperature,
+            device=device, batch_user_features=batch_user_features,
+        )
+        if exact_ads > 0 and AD_TOKEN_ID in trie.root.children
+        else [[] for _ in range(bsz)]
+    )
 
-    for slot in range(top_k):
-        cur_kvs = _trim_kv_cache(cur_kvs, max(1, model.max_seq_len - tokens_per_item))
-        rem_after = top_k - slot - 1
-        max_rem_ads_if_org = (rem_after + 1) // 2
+    all_org_items = [iid for iid, toks in trie.item_tokens.items() if toks[0] == ORG_TOKEN_ID]
+    all_ad_items = [iid for iid, toks in trie.item_tokens.items() if toks[0] == AD_TOKEN_ID]
 
-        org_l = cur_logits[:, ORG_TOKEN_ID].cpu().tolist()
-        ad_l = cur_logits[:, AD_TOKEN_ID].cpu().tolist()
-        want_ad = [False] * bsz
-        for u in range(bsz):
-            can_ad = (not prev_was_ad[u]) and (ads_placed[u] < max_ads) and has_ad_branch
-            must_ad = can_ad and (ads_placed[u] < min_ads) and (max_rem_ads_if_org < (min_ads - ads_placed[u]))
-            if must_ad or (can_ad and not has_org_branch):
-                want_ad[u] = True
-            elif can_ad:
-                diff = (ad_l[u] + float(ad_logit_bias)) - org_l[u]
-                if stochastic:
-                    p_ad = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, diff * inv_temp))))
-                    want_ad[u] = bool(torch.rand((), device="cpu").item() < p_ad)
-                else:
-                    want_ad[u] = diff > 0.0
-
-        org_idx = [u for u in range(bsz) if not want_ad[u]]
-        ad_idx = [u for u in range(bsz) if want_ad[u]]
-        chosen_ids: List[Optional[int]] = [None] * bsz
-        chosen_is_ad = [False] * bsz
-
-        for group_idx, first_tok, is_ad_grp in (
-            (org_idx, ORG_TOKEN_ID, False),
-            (ad_idx, AD_TOKEN_ID, True),
-        ):
-            if not group_idx:
-                continue
-            idx_t = torch.tensor(group_idx, dtype=torch.long, device=device)
-            sub_kvs = _gather_kv_cache(cur_kvs, idx_t)
-            sub_uf = batch_user_features.index_select(0, idx_t) if batch_user_features is not None else None
-            cands_grp = _decode_branch_batched_users(
-                model=model, batch_kvs=sub_kvs, trie=trie, first_token=first_tok,
-                tokens_per_item=tokens_per_item, beam_size=slot_beam, temperature=temperature,
-                device=device, batch_user_features=sub_uf,
+    org_seqs: List[List[int]] = []
+    ad_seqs: List[List[int]] = []
+    for u in range(bsz):
+        used_o: set[int] = set()
+        o_list: List[int] = []
+        while len(o_list) < top_k:
+            pick = _pick_unused_candidate(
+                org_batch[u], used_o, tail_item_mask=tail_item_mask, tail_boost=tail_boost,
+                stochastic=stochastic, temperature=temperature,
             )
-            for u, cands in zip(group_idx, cands_grp):
-                pick = _pick_unused_candidate(
-                    cands, used_sets[u],
-                    tail_item_mask=None if is_ad_grp else tail_item_mask,
-                    tail_boost=0.0 if is_ad_grp else tail_boost,
-                    stochastic=stochastic,
-                    temperature=temperature,
-                )
-                if pick is not None:
-                    chosen_ids[u] = pick
-                    chosen_is_ad[u] = is_ad_grp
-
-        # Fallback if any user's chosen branch had all candidates exhausted
-        fallback_toks: List[Tuple[int, ...]] = []
-        for u in range(bsz):
-            if chosen_ids[u] is None:
-                for iid, toks in trie.item_tokens.items():
-                    if iid in used_sets[u]:
-                        continue
-                    is_a = toks[0] == AD_TOKEN_ID
-                    if is_a and (prev_was_ad[u] or ads_placed[u] >= max_ads):
-                        continue
-                    chosen_ids[u] = iid
-                    chosen_is_ad[u] = is_a
+            if pick is None:
+                rem = [i for i in all_org_items if i not in used_o]
+                if not rem:
                     break
-            if chosen_ids[u] is not None:
-                iid = int(chosen_ids[u])
-                slates[u].append(iid)
-                used_sets[u].add(iid)
-                if chosen_is_ad[u]:
-                    ads_placed[u] += 1
-                    prev_was_ad[u] = True
-                else:
-                    prev_was_ad[u] = False
-                fallback_toks.append(trie.item_tokens[iid])
-            else:
-                fallback_toks.append((ORG_TOKEN_ID,) * tokens_per_item)
+                pick = rem[0]
+            used_o.add(pick)
+            o_list.append(pick)
+        org_seqs.append(o_list)
 
-        if slot < top_k - 1:
-            step_toks = torch.tensor(fallback_toks, dtype=torch.long, device=device)
+        used_a: set[int] = set()
+        a_list: List[int] = []
+        while len(a_list) < exact_ads:
+            pick = _pick_unused_candidate(
+                ad_batch[u], used_a, stochastic=stochastic, temperature=temperature,
+            )
+            if pick is None:
+                rem = [i for i in all_ad_items if i not in used_a]
+                if not rem:
+                    break
+                pick = rem[0]
+            used_a.add(pick)
+            a_list.append(pick)
+        ad_seqs.append(a_list)
+
+    # Probe autoregressive per-slot log-odds delta[u, s] = logit(<AD>|h_{u,s}) - logit(<ORG>|h_{u,s})
+    slot_deltas = torch.zeros((bsz, top_k), dtype=torch.float32, device=device)
+    init_step = init_logits[:, -1, :].float()
+    slot_deltas[:, 0] = (init_step[:, AD_TOKEN_ID] + float(ad_logit_bias)) - init_step[:, ORG_TOKEN_ID]
+
+    if top_k > 1:
+        probe_rows: List[List[int]] = []
+        for u in range(bsz):
+            toks_row: List[int] = []
+            for s in range(top_k - 1):
+                iid = org_seqs[u][s] if s < len(org_seqs[u]) else (org_seqs[u][-1] if org_seqs[u] else None)
+                toks_row.extend(trie.item_tokens[iid] if iid is not None else (ORG_TOKEN_ID,) * tokens_per_item)
+            probe_rows.append(toks_row)
+        probe_t = torch.tensor(probe_rows, dtype=torch.long, device=device)
+        probe_len = probe_t.shape[1]
+        trimmed_kvs = _trim_kv_cache(init_kvs, max(1, model.max_seq_len - probe_len))
+        if trimmed_kvs[0][0].shape[2] + probe_len <= model.max_seq_len:
             with amp_autocast_context(device):
                 if batch_user_features is not None:
-                    out_l, cur_kvs = model.forward_with_cache(
-                        step_toks, past_kvs=cur_kvs, user_features=batch_user_features
+                    p_logits, _ = model.forward_with_cache(
+                        probe_t, past_kvs=trimmed_kvs, user_features=batch_user_features
                     )
                 else:
-                    out_l, cur_kvs = model.forward_with_cache(step_toks, past_kvs=cur_kvs)
-            cur_logits = out_l[:, -1, :].float()
+                    p_logits, _ = model.forward_with_cache(probe_t, past_kvs=trimmed_kvs)
+            slot_pos = torch.tensor(
+                [(s * tokens_per_item) - 1 for s in range(1, top_k)], dtype=torch.long, device=device
+            )
+            step_l = p_logits.index_select(1, slot_pos).float()  # (B, K-1, V)
+            slot_deltas[:, 1:] = (
+                (step_l[:, :, AD_TOKEN_ID] + float(ad_logit_bias)) - step_l[:, :, ORG_TOKEN_ID]
+            )
 
+    deltas_cpu = slot_deltas.cpu().tolist()
+    inv_temp = 1.0 / max(float(temperature), 1e-4)
+    slates: List[List[int]] = []
+    for u in range(bsz):
+        n_a = min(exact_ads, len(ad_seqs[u]))
+        layouts = _valid_nonconsec_layouts(top_k, n_a)
+        scores = [sum(deltas_cpu[u][pos] for pos in lay) for lay in layouts]
+        if stochastic and len(layouts) > 1:
+            sc_t = torch.tensor(scores, dtype=torch.float32) * inv_temp
+            probs = F.softmax(sc_t - sc_t.max(), dim=0)
+            chosen_lay = set(layouts[int(torch.multinomial(probs, num_samples=1).item())])
+        else:
+            best_idx = int(max(range(len(scores)), key=lambda i: scores[i]))
+            chosen_lay = set(layouts[best_idx])
+
+        slate: List[int] = []
+        oi, ai = 0, 0
+        for s in range(top_k):
+            if s in chosen_lay and ai < len(ad_seqs[u]):
+                slate.append(ad_seqs[u][ai])
+                ai += 1
+            elif oi < len(org_seqs[u]):
+                slate.append(org_seqs[u][oi])
+                oi += 1
+            elif ai < len(ad_seqs[u]):
+                slate.append(ad_seqs[u][ai])
+                ai += 1
+        slates.append(slate[:top_k])
     return slates
 
 

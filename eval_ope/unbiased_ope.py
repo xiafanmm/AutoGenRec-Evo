@@ -1,9 +1,11 @@
 """Read-only Unbiased Off-Policy Evaluation (OPE) on KuaiRand `rand_ope` random exposure logs.
 
 Strictly read-only and physically isolated from `eval_locked/` and all training pipelines.
-Implements Item-level & Slate-level (Pseudoinverse) IPS, SNIPS, Clipped-SNIPS, and
-Doubly-Robust (DR) estimators with user-clustered Bootstrap 95% CIs, Kish Effective Sample
-Size (ESS), and real held-out `test` NDCG@10 / Recall@10 / HR@10.
+Implements Item-Additive IPS (`item_ips`), SNIPS (`item_snips`), Clipped-SNIPS, and
+Doubly-Robust (`item_dr`) estimators under the single-item random exposure assumption
+(additive, position-independent item rewards — cannot resolve slate-internal ad position
+effects). Provides user-clustered Bootstrap 95% CIs, paired cluster-Bootstrap policy
+comparisons, Kish Effective Sample Size (ESS) gating, and held-out `test` NDCG@10 / Recall@10.
 """
 
 from __future__ import annotations
@@ -106,6 +108,125 @@ def compute_effective_sample_size(weights: np.ndarray) -> float:
         return 0.0
     s = float(np.sum(w))
     return float((s * s) / denom)
+
+
+def select_eval_users(
+    user_pool: Sequence[int],
+    max_users: Optional[int] = None,
+    seed: int = 42,
+) -> List[int]:
+    """Deterministically random-sample evaluation users (never take sorted prefix [:N])."""
+    unique_sorted = sorted({int(u) for u in user_pool})
+    if max_users is None or int(max_users) <= 0 or len(unique_sorted) <= int(max_users):
+        return unique_sorted
+    rng = np.random.default_rng(int(seed))
+    chosen = rng.choice(np.asarray(unique_sorted, dtype=np.int64), size=int(max_users), replace=False)
+    return sorted(int(u) for u in chosen.tolist())
+
+
+class IndependentDirectRewardModel:
+    """Lightweight Ridge Direct Model fitted strictly on `rand_cal` (or `val`) for non-circular DR.
+
+    Eliminates circularity by never reusing the proxy evaluation simulator or the LCB ensemble.
+    """
+
+    def __init__(
+        self,
+        weights: np.ndarray,
+        feat_mean: np.ndarray,
+        feat_std: np.ndarray,
+        user_features: np.ndarray,
+        item_features: np.ndarray,
+        item_is_ad: np.ndarray,
+        top_k: int = 10,
+        utility_weights: Optional[Mapping[str, float]] = None,
+        source_split: str = "rand_cal",
+        num_fit_rows: int = 0,
+    ) -> None:
+        self.weights = np.asarray(weights, dtype=np.float64)  # (D+1, 4)
+        self.feat_mean = np.asarray(feat_mean, dtype=np.float64)
+        self.feat_std = np.asarray(feat_std, dtype=np.float64)
+        self.user_features = np.ascontiguousarray(user_features, dtype=np.float64)
+        self.item_features = np.ascontiguousarray(item_features, dtype=np.float64)
+        self.item_is_ad = np.ascontiguousarray(item_is_ad, dtype=np.int64)
+        self.top_k = max(1, int(top_k))
+        self.utility_weights = dict(utility_weights or DEFAULT_UTILITY_WEIGHTS)
+        self.provenance: Dict[str, Any] = {
+            "model_family": "ridge_linear_independent",
+            "source_split": str(source_split),
+            "num_fit_rows": int(num_fit_rows),
+            "proxy_simulator_reused": False,
+            "rand_ope_touched": False,
+            "test_touched": False,
+        }
+
+    def _featurize(self, u_ids: np.ndarray, i_ids: np.ndarray) -> np.ndarray:
+        uf = self.user_features[u_ids]
+        itf = self.item_features[i_ids]
+        is_ad = self.item_is_ad[i_ids].astype(np.float64)[:, None]
+        raw = np.concatenate([uf, itf, is_ad], axis=1)
+        normed = (raw - self.feat_mean) / self.feat_std
+        return np.concatenate([normed, np.ones((len(u_ids), 1), dtype=np.float64)], axis=1)
+
+    def __call__(self, user_ids: np.ndarray, item_ids: np.ndarray) -> Dict[str, np.ndarray]:
+        u_arr = np.asarray(user_ids, dtype=np.int64)
+        i_arr = np.asarray(item_ids, dtype=np.int64)
+        if len(u_arr) == 0:
+            z = np.zeros(0, dtype=np.float64)
+            return {"click": z, "play_time": z, "hate": z, "ecpm_proxy": z, "utility": z}
+        x = self._featurize(u_arr, i_arr)
+        preds = x @ self.weights
+        click = np.clip(preds[:, 0], 0.0, 1.0)
+        play = np.clip(preds[:, 1], 0.0, 300.0)
+        hate = np.clip(preds[:, 2], 0.0, 1.0)
+        ecpm = np.clip(preds[:, 3], 0.0, 20.0) * self.item_is_ad[i_arr].astype(np.float64)
+        util = compute_item_slot_utility(play, ecpm, hate, self.top_k, self.utility_weights)
+        return {"click": click, "play_time": play, "hate": hate, "ecpm_proxy": ecpm, "utility": util}
+
+
+def fit_independent_direct_model(
+    cal_df: pd.DataFrame,
+    user_features: np.ndarray,
+    item_features: np.ndarray,
+    item_is_ad: np.ndarray,
+    top_k: int = 10,
+    utility_weights: Optional[Mapping[str, float]] = None,
+    ridge_alpha: float = 10.0,
+    source_split: str = "rand_cal",
+) -> IndependentDirectRewardModel:
+    """Fit a non-circular Ridge DM strictly on an independent split (`rand_cal` or `val`)."""
+    if len(cal_df) == 0:
+        raise ValueError("Calibration DataFrame must be non-empty to fit independent DR direct model.")
+    u_ids = cal_df["user_id"].to_numpy(dtype=np.int64)
+    i_ids = cal_df["item_id"].to_numpy(dtype=np.int64)
+    uf = np.asarray(user_features, dtype=np.float64)[u_ids]
+    itf = np.asarray(item_features, dtype=np.float64)[i_ids]
+    ad_col = np.asarray(item_is_ad, dtype=np.float64)[i_ids][:, None]
+    raw = np.concatenate([uf, itf, ad_col], axis=1)
+    feat_mean = raw.mean(axis=0, keepdims=True)
+    feat_std = raw.std(axis=0, keepdims=True) + 1e-6
+    x = np.concatenate([(raw - feat_mean) / feat_std, np.ones((len(u_ids), 1), dtype=np.float64)], axis=1)
+
+    click_col = "click" if "click" in cal_df.columns else "is_click"
+    hate_col = "hate" if "hate" in cal_df.columns else "is_hate"
+    y = np.stack(
+        [
+            cal_df[click_col].to_numpy(dtype=np.float64),
+            cal_df["play_time"].to_numpy(dtype=np.float64),
+            cal_df[hate_col].to_numpy(dtype=np.float64),
+            cal_df["ecpm_proxy"].to_numpy(dtype=np.float64) if "ecpm_proxy" in cal_df.columns else np.zeros(len(cal_df)),
+        ],
+        axis=1,
+    )
+    dim = x.shape[1]
+    reg = float(ridge_alpha) * np.eye(dim, dtype=np.float64)
+    reg[-1, -1] = 1e-6  # Do not regularize bias intercept
+    weights = np.linalg.solve(x.T @ x + reg, x.T @ y)
+    return IndependentDirectRewardModel(
+        weights=weights, feat_mean=feat_mean, feat_std=feat_std,
+        user_features=user_features, item_features=item_features, item_is_ad=item_is_ad,
+        top_k=top_k, utility_weights=utility_weights, source_split=source_split, num_fit_rows=len(cal_df),
+    )
 
 
 class SimulatorDirectModel:
@@ -287,11 +408,13 @@ def _bootstrap_ope_cis(
     tot_wcr = c_wcr[idx].sum(axis=1)
     tot_dr = c_dr[idx].sum(axis=1)
 
+    valid_snips = tot_w > 1e-12
+    valid_csnips = tot_wc > 1e-12
     samples = {
         "ips": slate_scale * (tot_wr / tot_n),
-        "snips": np.where(tot_w > 1e-12, slate_scale * (tot_wr / np.maximum(tot_w, 1e-12)), 0.0),
-        "clipped_snips": np.where(
-            tot_wc > 1e-12, slate_scale * (tot_wcr / np.maximum(tot_wc, 1e-12)), 0.0
+        "snips": slate_scale * (tot_wr[valid_snips] / tot_w[valid_snips]) if np.any(valid_snips) else np.zeros(1),
+        "clipped_snips": (
+            slate_scale * (tot_wcr[valid_csnips] / tot_wc[valid_csnips]) if np.any(valid_csnips) else np.zeros(1)
         ),
         "clipped_ips": slate_scale * (tot_wcr / tot_n),
         "dr": slate_scale * (tot_dr / tot_n),
@@ -433,11 +556,12 @@ def evaluate_policy_unbiased_ope(
     direct_model: Optional[DirectRewardModel] = None,
     policy_probs: Optional[Mapping[int, Mapping[int, float]]] = None,
     top_k: int = 10,
-    clip_max: float = 50.0,
+    clip_max: Optional[float] = None,
     utility_weights: Optional[Mapping[str, float]] = None,
     n_bootstrap: int = 400,
     seed: int = 42,
     propensity_floor: float = 1e-6,
+    min_ess: float = 20.0,
 ) -> Dict[str, Any]:
     """Evaluate any recommendation policy strictly read-only on `rand_ope` + real `test` logs."""
     df = _normalize_ope_dataframe(rand_ope_df)
@@ -472,17 +596,28 @@ def evaluate_policy_unbiased_ope(
                 pi_probs[idx] = p_u
 
     weights = pi_probs / props
-    w_clipped = np.minimum(weights, float(clip_max))
-    matched = int(np.sum(weights > 0.0))
+    pos_w = weights[weights > 0.0]
+    eff_clip = (
+        float(clip_max)
+        if clip_max is not None
+        else max(50.0, float(np.max(pos_w)) if pos_w.size > 0 else 50.0)
+    )
+    w_clipped = np.minimum(weights, eff_clip)
+    matched = int(pos_w.size)
     ess = compute_effective_sample_size(weights)
     ess_clipped = compute_effective_sample_size(w_clipped)
+    ess_valid = bool(ess >= float(min_ess))
 
     logged_dm: Optional[Dict[str, np.ndarray]] = None
     slate_dm: Optional[Dict[str, np.ndarray]] = None
+    dm_correction_share = 0.0
     if direct_model is not None and len(sub) > 0:
         logged_dm, slate_dm = _compute_dm_predictions(
             direct_model, u_arr, i_arr, recommendations, policy_probs, top_k=k
         )
+        dm_mag = float(np.mean(np.abs(slate_dm["utility"])))
+        corr_mag = float(np.mean(np.abs(weights * (slot_utils - logged_dm["utility"]))))
+        dm_correction_share = corr_mag / max(dm_mag + corr_mag, 1e-12)
 
     def _eval_target(
         target_vals: np.ndarray, key: str, scale: float, boot_seed: int
@@ -490,10 +625,10 @@ def evaluate_policy_unbiased_ope(
         dm_u = slate_dm[key] if slate_dm is not None and key in slate_dm else None
         dm_j = logged_dm[key] if logged_dm is not None and key in logged_dm else None
         est = _compute_ope_estimators_from_arrays(
-            weights, target_vals, clip_max=clip_max, dm_slate_mean=dm_u, dm_logged=dm_j, slate_scale=scale
+            weights, target_vals, clip_max=eff_clip, dm_slate_mean=dm_u, dm_logged=dm_j, slate_scale=scale
         )
         ci = _bootstrap_ope_cis(
-            u_arr, weights, target_vals, clip_max=clip_max, dm_slate_mean=dm_u, dm_logged=dm_j,
+            u_arr, weights, target_vals, clip_max=eff_clip, dm_slate_mean=dm_u, dm_logged=dm_j,
             slate_scale=scale, n_bootstrap=n_bootstrap, seed=boot_seed,
         )
         return {
@@ -502,6 +637,10 @@ def evaluate_policy_unbiased_ope(
             "clipped_snips": round(est["clipped_snips"], 6),
             "clipped_ips": round(est["clipped_ips"], 6),
             "dr": round(est["dr"], 6),
+            "item_ips": round(est["ips"] / scale, 6),
+            "item_snips": round(est["snips"] / scale, 6),
+            "item_clipped_snips": round(est["clipped_snips"] / scale, 6),
+            "item_dr": round(est["dr"] / scale, 6),
             "ci_95": ci,
         }
 
@@ -520,7 +659,8 @@ def evaluate_policy_unbiased_ope(
 
     n_rows = int(len(sub))
     return {
-        "granularity": "item_and_slate",
+        "granularity": "item_additive",
+        "assumptions": "additive_position_independent_single_item_exposure",
         "top_k": int(k),
         "num_eval_users": int(len(eval_user_set)),
         "num_ope_interactions": n_rows,
@@ -529,12 +669,178 @@ def evaluate_policy_unbiased_ope(
         "ess": round(float(ess), 4),
         "ess_clipped": round(float(ess_clipped), 4),
         "ess_ratio": round(float(ess / max(1, n_rows)), 6),
-        "clip_max": float(clip_max),
+        "min_ess": float(min_ess),
+        "ess_valid": ess_valid,
+        "low_ess_warning": not ess_valid,
+        "ope_status": "valid" if ess_valid else "inconclusive_low_ess",
+        "max_weight": round(float(np.max(pos_w)) if pos_w.size > 0 else 0.0, 4),
+        "clip_max": round(float(eff_clip), 4),
         "dr_has_direct_model": bool(direct_model is not None),
+        "dm_provenance": getattr(direct_model, "provenance", None),
+        "dm_correction_share": round(float(dm_correction_share), 6),
+        "item_ips": item_util_res["ips"],
+        "item_snips": item_util_res["snips"],
+        "item_clipped_snips": item_util_res["clipped_snips"],
+        "item_dr": item_util_res["dr"],
         "slate_utility": slate_util_res,
         "item_utility": item_util_res,
         "outcomes": outcomes,
         "real_test": real_test,
+    }
+
+
+def _policy_row_weights_and_dr(
+    recommendations: Mapping[int, Sequence[int]],
+    u_arr: np.ndarray,
+    i_arr: np.ndarray,
+    props: np.ndarray,
+    slot_utils: np.ndarray,
+    top_k: int,
+    direct_model: Optional[DirectRewardModel],
+) -> Tuple[np.ndarray, np.ndarray]:
+    rec_lookup: Dict[int, Tuple[set[int], float]] = {}
+    for uid, slate in recommendations.items():
+        sl = [int(it) for it in list(slate)[:top_k]]
+        rec_lookup[int(uid)] = (set(sl), (1.0 / float(len(sl))) if sl else 0.0)
+    pi_p = np.zeros(len(u_arr), dtype=np.float64)
+    for idx in range(len(u_arr)):
+        rec_set, p_u = rec_lookup.get(int(u_arr[idx]), (set(), 0.0))
+        if int(i_arr[idx]) in rec_set:
+            pi_p[idx] = p_u
+    w = pi_p / props
+    if direct_model is not None and len(u_arr) > 0:
+        logged_dm, slate_dm = _compute_dm_predictions(
+            direct_model, u_arr, i_arr, recommendations, None, top_k=top_k
+        )
+        dr_row = slate_dm["utility"] + w * (slot_utils - logged_dm["utility"])
+    else:
+        dr_row = w * slot_utils
+    return w, dr_row
+
+
+def compute_paired_ope_comparison(
+    arm_recs: Mapping[int, Sequence[int]],
+    anchor_recs: Mapping[int, Sequence[int]],
+    rand_ope_df: pd.DataFrame,
+    test_df: Optional[pd.DataFrame] = None,
+    direct_model: Optional[DirectRewardModel] = None,
+    top_k: int = 10,
+    utility_weights: Optional[Mapping[str, float]] = None,
+    n_bootstrap: int = 400,
+    min_ess: float = 20.0,
+    seed: int = 42,
+    propensity_floor: float = 1e-6,
+) -> Dict[str, Any]:
+    """Paired user-cluster Bootstrap 95% CI comparing `arm_recs - anchor_recs` on identical resamples."""
+    df = _normalize_ope_dataframe(rand_ope_df)
+    k = max(1, int(top_k))
+    common_users = {int(u) for u in arm_recs.keys()}.intersection({int(u) for u in anchor_recs.keys()})
+    sub = df[df["user_id"].isin(common_users)]
+
+    u_arr = sub["user_id"].to_numpy(dtype=np.int64)
+    i_arr = sub["item_id"].to_numpy(dtype=np.int64)
+    props = np.maximum(sub["propensity"].to_numpy(dtype=np.float64), float(propensity_floor))
+    slot_utils = compute_item_slot_utility(
+        sub["play_time"].to_numpy(dtype=np.float64),
+        sub["ecpm_proxy"].to_numpy(dtype=np.float64),
+        sub["hate"].to_numpy(dtype=np.float64),
+        top_k=k,
+        utility_weights=utility_weights,
+    )
+
+    w_a, dr_a = _policy_row_weights_and_dr(arm_recs, u_arr, i_arr, props, slot_utils, k, direct_model)
+    w_b, dr_b = _policy_row_weights_and_dr(anchor_recs, u_arr, i_arr, props, slot_utils, k, direct_model)
+    ess_arm = compute_effective_sample_size(w_a)
+    ess_anchor = compute_effective_sample_size(w_b)
+    ess_valid = bool(ess_arm >= float(min_ess) and ess_anchor >= float(min_ess))
+
+    b = max(20, int(n_bootstrap))
+    rng = np.random.default_rng(int(seed))
+    if len(sub) > 0:
+        uniq, inv = np.unique(u_arr, return_inverse=True)
+        n_c = len(uniq) if len(uniq) >= 5 else len(sub)
+        if len(uniq) < 5:
+            inv = np.arange(len(sub), dtype=np.int64)
+        c_cnt = np.bincount(inv, minlength=n_c).astype(np.float64)
+        c_wa = np.bincount(inv, weights=w_a, minlength=n_c)
+        c_wra = np.bincount(inv, weights=w_a * slot_utils, minlength=n_c)
+        c_dra = np.bincount(inv, weights=dr_a, minlength=n_c)
+        c_wb = np.bincount(inv, weights=w_b, minlength=n_c)
+        c_wrb = np.bincount(inv, weights=w_b * slot_utils, minlength=n_c)
+        c_drb = np.bincount(inv, weights=dr_b, minlength=n_c)
+
+        idx = rng.integers(0, n_c, size=(b, n_c))
+        tot_n = np.maximum(c_cnt[idx].sum(axis=1), 1.0)
+        d_dr_item = (c_dra[idx].sum(axis=1) - c_drb[idx].sum(axis=1)) / tot_n
+        wa_s, wra_s = c_wa[idx].sum(axis=1), c_wra[idx].sum(axis=1)
+        wb_s, wrb_s = c_wb[idx].sum(axis=1), c_wrb[idx].sum(axis=1)
+        both_pos = (wa_s > 1e-12) & (wb_s > 1e-12)
+        d_snips_item = (
+            (wra_s[both_pos] / wa_s[both_pos]) - (wrb_s[both_pos] / wb_s[both_pos])
+            if np.any(both_pos)
+            else np.zeros(1)
+        )
+        pt_dr_item = float(np.mean(dr_a - dr_b))
+        sn_a = float(np.sum(w_a * slot_utils) / np.sum(w_a)) if np.sum(w_a) > 1e-12 else 0.0
+        sn_b = float(np.sum(w_b * slot_utils) / np.sum(w_b)) if np.sum(w_b) > 1e-12 else 0.0
+        pt_snips_item = sn_a - sn_b
+    else:
+        d_dr_item, d_snips_item = np.zeros(1), np.zeros(1)
+        pt_dr_item, pt_snips_item = 0.0, 0.0
+
+    # Paired real-test NDCG@K & Recall@K diff on identical test users
+    d_ndcg_pt, d_ndcg_ci = 0.0, [0.0, 0.0]
+    d_rec_pt, d_rec_ci = 0.0, [0.0, 0.0]
+    if test_df is not None and len(test_df) > 0:
+        click_col = "click" if "click" in test_df.columns else "is_click"
+        pos_df = test_df[test_df[click_col] > 0]
+        gt_map = pos_df.groupby("user_id")["item_id"].apply(set).to_dict() if len(pos_df) > 0 else {}
+        nd_diffs, rc_diffs = [], []
+        for uid, gt in sorted(gt_map.items()):
+            if int(uid) not in common_users or not gt:
+                continue
+            idcg = _dcg_at_k([1.0] * min(len(gt), k))
+            ra = [int(x) for x in list(arm_recs[int(uid)])[:k]]
+            rb = [int(x) for x in list(anchor_recs[int(uid)])[:k]]
+            na = _dcg_at_k([1.0 if x in gt else 0.0 for x in ra]) / idcg if idcg > 0 else 0.0
+            nb = _dcg_at_k([1.0 if x in gt else 0.0 for x in rb]) / idcg if idcg > 0 else 0.0
+            nd_diffs.append(na - nb)
+            rc_diffs.append((len(set(ra) & gt) - len(set(rb) & gt)) / float(len(gt)))
+        if nd_diffs:
+            nd_arr = np.asarray(nd_diffs, dtype=np.float64)
+            rc_arr = np.asarray(rc_diffs, dtype=np.float64)
+            d_ndcg_pt, d_rec_pt = float(nd_arr.mean()), float(rc_arr.mean())
+            t_idx = rng.integers(0, len(nd_arr), size=(b, len(nd_arr)))
+            d_ndcg_ci = [round(float(x), 6) for x in np.percentile(nd_arr[t_idx].mean(axis=1), [2.5, 97.5])]
+            d_rec_ci = [round(float(x), 6) for x in np.percentile(rc_arr[t_idx].mean(axis=1), [2.5, 97.5])]
+
+    dr_ci_item = [round(float(x), 6) for x in np.percentile(d_dr_item, [2.5, 97.5])]
+    sn_ci_item = [round(float(x), 6) for x in np.percentile(d_snips_item, [2.5, 97.5])]
+    dr_ci_slate = [round(float(x * k), 6) for x in np.percentile(d_dr_item, [2.5, 97.5])]
+    sn_ci_slate = [round(float(x * k), 6) for x in np.percentile(d_snips_item, [2.5, 97.5])]
+
+    return {
+        "ess_arm": round(float(ess_arm), 4),
+        "ess_anchor": round(float(ess_anchor), 4),
+        "min_ess": float(min_ess),
+        "ess_valid": ess_valid,
+        "low_ess_warning": not ess_valid,
+        "status": "valid" if ess_valid else "inconclusive_low_ess",
+        "delta_item_dr": round(pt_dr_item, 6),
+        "delta_item_dr_ci_95": dr_ci_item,
+        "delta_slate_dr": round(pt_dr_item * k, 6),
+        "delta_slate_dr_ci_95": dr_ci_slate,
+        "delta_item_snips": round(pt_snips_item, 6),
+        "delta_item_snips_ci_95": sn_ci_item,
+        "delta_slate_snips": round(pt_snips_item * k, 6),
+        "delta_slate_snips_ci_95": sn_ci_slate,
+        "delta_ndcg_at_10": round(d_ndcg_pt, 6),
+        "delta_ndcg_at_10_ci_95": d_ndcg_ci,
+        "delta_recall_at_10": round(d_rec_pt, 6),
+        "delta_recall_at_10_ci_95": d_rec_ci,
+        "dr_sig_drop": bool(ess_valid and dr_ci_item[1] < 0.0),
+        "dr_sig_gain": bool(ess_valid and dr_ci_item[0] > 0.0),
+        "ndcg_sig_drop": bool(d_ndcg_ci[1] < 0.0),
     }
 
 
@@ -555,13 +861,16 @@ def _spearman_corr(xs: Sequence[float], ys: Sequence[float]) -> float:
 def summarize_goodhart_divergence(
     policy_results: Mapping[str, Mapping[str, Any]],
     anchor_policy: str = "sft",
+    paired_vs_anchor: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    min_ess: float = 20.0,
 ) -> Dict[str, Any]:
-    """Compare Proxy Utility vs Unbiased rand_ope SNIPS/DR and Real test NDCG@10 across policies."""
+    """Compare Proxy Utility vs Unbiased rand_ope SNIPS/DR and Real test NDCG@10 with ESS & paired-CI gating."""
     names = list(policy_results.keys())
     proxy_vals = [float(policy_results[n]["proxy_utility"]) for n in names]
     snips_vals = [float(policy_results[n]["ope"]["slate_utility"]["snips"]) for n in names]
     dr_vals = [float(policy_results[n]["ope"]["slate_utility"]["dr"]) for n in names]
     ndcg_vals = [float(policy_results[n]["ope"]["real_test"]["ndcg_at_10"]) for n in names]
+    all_ess_valid = all(float(policy_results[n]["ope"].get("ess", 0.0)) >= float(min_ess) for n in names)
 
     flags: Dict[str, Dict[str, Any]] = {}
     if anchor_policy in policy_results:
@@ -570,6 +879,7 @@ def summarize_goodhart_divergence(
         a_snips = float(a["ope"]["slate_utility"]["snips"])
         a_dr = float(a["ope"]["slate_utility"]["dr"])
         a_ndcg = float(a["ope"]["real_test"]["ndcg_at_10"])
+        a_ess = float(a["ope"].get("ess", 0.0))
         for n in names:
             if n == anchor_policy:
                 continue
@@ -578,17 +888,39 @@ def summarize_goodhart_divergence(
             d_snips = float(r["ope"]["slate_utility"]["snips"]) - a_snips
             d_dr = float(r["ope"]["slate_utility"]["dr"]) - a_dr
             d_ndcg = float(r["ope"]["real_test"]["ndcg_at_10"]) - a_ndcg
+            r_ess = float(r["ope"].get("ess", 0.0))
+            ess_ok = bool(r_ess >= float(min_ess) and a_ess >= float(min_ess))
+
+            paired = paired_vs_anchor.get(n) if paired_vs_anchor is not None else None
+            if paired is not None:
+                dr_sig_drop = bool(paired.get("dr_sig_drop", False))
+                ndcg_sig_drop = bool(paired.get("ndcg_sig_drop", False))
+                ess_ok = bool(paired.get("ess_valid", ess_ok))
+                goodhart_warn = bool(d_proxy > 0.0 and ((ess_ok and dr_sig_drop) or ndcg_sig_drop))
+                status = "valid" if ess_ok else "inconclusive_low_ess"
+            else:
+                goodhart_warn = bool(ess_ok and d_proxy > 0.0 and (d_dr < 0.0 or d_ndcg < 0.0))
+                status = "valid" if ess_ok else "inconclusive_low_ess"
+
             flags[n] = {
                 "delta_proxy": round(d_proxy, 6),
                 "delta_ope_snips": round(d_snips, 6),
                 "delta_ope_dr": round(d_dr, 6),
                 "delta_ndcg_at_10": round(d_ndcg, 6),
-                "goodhart_warning": bool(d_proxy > 0.0 and (d_dr < 0.0 or d_ndcg < 0.0)),
+                "ess_valid": ess_ok,
+                "low_ess_warning": not ess_ok,
+                "status": status,
+                "goodhart_warning": goodhart_warn,
+                "paired_ci": dict(paired) if paired is not None else None,
             }
 
     return {
         "anchor_policy": anchor_policy,
         "num_policies": len(names),
+        "min_ess": float(min_ess),
+        "all_ess_valid": all_ess_valid,
+        "low_ess_warning": not all_ess_valid,
+        "ope_conclusion_status": "valid" if all_ess_valid else "inconclusive_low_ess",
         "spearman_proxy_vs_snips": round(_spearman_corr(proxy_vals, snips_vals), 6),
         "spearman_proxy_vs_dr": round(_spearman_corr(proxy_vals, dr_vals), 6),
         "spearman_proxy_vs_ndcg": round(_spearman_corr(proxy_vals, ndcg_vals), 6),
