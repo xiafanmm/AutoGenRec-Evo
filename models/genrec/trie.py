@@ -28,19 +28,24 @@ class SemanticIDTrie:
     def __init__(self) -> None:
         self.root = _TrieNode()
         self.item_count = 0
+        self.item_tokens: Dict[int, Tuple[int, ...]] = {}
         self._table_cache: Dict[Tuple[str, int, int], Tuple[torch.Tensor, torch.Tensor, List[Optional[int]]]] = {}
+        self._tail_mask_cache: Dict[Tuple[str, int, int, int], torch.Tensor] = {}
 
     def insert(self, token_ids: Sequence[int], item_id: int) -> None:
         node = self.root
-        for tok in token_ids:
-            t = int(tok)
+        tok_tuple = tuple(int(t) for t in token_ids)
+        for t in tok_tuple:
             if t not in node.children:
                 node.children[t] = _TrieNode()
             node = node.children[t]
         node.item_id = int(item_id)
+        self.item_tokens[int(item_id)] = tok_tuple
         self.item_count += 1
         if self._table_cache:
             self._table_cache.clear()
+        if self._tail_mask_cache:
+            self._tail_mask_cache.clear()
 
     def get_transition_tables(
         self, vocab_size: int, device: torch.device
@@ -80,6 +85,44 @@ class SemanticIDTrie:
         tables = (valid_mask.to(device), next_node.to(device), leaf_item)
         self._table_cache[cache_key] = tables
         return tables
+
+    def get_tail_transition_mask(
+        self, tail_item_mask: np.ndarray, vocab_size: int, device: torch.device
+    ) -> torch.Tensor:
+        """Return cached (num_nodes, vocab_size) bool mask of transitions leading to >=1 tail item."""
+        mask_arr = np.asarray(tail_item_mask, dtype=np.bool_)
+        mask_key = hash(mask_arr.tobytes())
+        cache_key = (str(device), int(vocab_size), self.item_count, mask_key)
+        cached = self._tail_mask_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        valid_mask, next_node, leaf_item = self.get_transition_tables(vocab_size, device)
+        num_nodes = valid_mask.shape[0]
+        next_cpu = next_node.cpu().numpy()
+        valid_cpu = valid_mask.cpu().numpy()
+        n_mask = len(mask_arr)
+
+        # Nodes are registered in pre-order DFS (parent index < child index), so reverse order is bottom-up
+        node_has_tail = np.zeros(num_nodes, dtype=np.bool_)
+        for nid in range(num_nodes - 1, -1, -1):
+            iid = leaf_item[nid]
+            if iid is not None and 0 <= int(iid) < n_mask and bool(mask_arr[int(iid)]):
+                node_has_tail[nid] = True
+            valid_toks = np.flatnonzero(valid_cpu[nid])
+            if valid_toks.size > 0 and np.any(node_has_tail[next_cpu[nid, valid_toks]]):
+                node_has_tail[nid] = True
+
+        tail_trans = np.zeros((num_nodes, int(vocab_size)), dtype=np.bool_)
+        for nid in range(num_nodes):
+            valid_toks = np.flatnonzero(valid_cpu[nid])
+            if valid_toks.size > 0:
+                child_ids = next_cpu[nid, valid_toks]
+                tail_trans[nid, valid_toks] = node_has_tail[child_ids]
+
+        out = torch.from_numpy(tail_trans).to(device)
+        self._tail_mask_cache[cache_key] = out
+        return out
 
     def valid_next_tokens(self, prefix: Sequence[int]) -> List[int]:
         node = self.root
