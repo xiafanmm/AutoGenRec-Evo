@@ -245,13 +245,14 @@ def build_depolluted_collab_content_features(
     ad_signed = (items_df["is_ad"].to_numpy(dtype=np.float32) * 2.0 - 1.0)[:, None] * 0.5
     fused = _l2_normalize_rows(np.concatenate([e_content, e_collab_norm, ad_signed], axis=1))
 
+    cold_leaked_actual = int(warm_train["item_id"].isin(set(cold_ids.tolist())).sum()) if len(warm_train) > 0 else 0
     diag = {
         **content_diag,
         "collab_svd_dim": int(e_collab_norm.shape[1]),
         "fused_depolluted_dim": int(fused.shape[1]),
         "warm_train_rows": int(len(warm_train)),
         "cold_items_masked_out": int(cold_ids.size),
-        "cold_interactions_leaked": 0,
+        "cold_interactions_leaked": cold_leaked_actual,
         "active_warm_items_for_align": int(active_warm.sum()),
     }
     return fused, diag

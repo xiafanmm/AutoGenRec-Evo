@@ -328,3 +328,136 @@ def test_v13_smoke_cli_end_to_end(tmp_path: Path) -> None:
         assert "random_id_ablation" in bb_sum["subsets"][sub]
         assert sub in bb_sum["paired_sid_minus_random_id"]
     assert (bb_dir / "v13_cold_sid_report.md").exists()
+
+
+def test_b1_temporal_causality_and_user_disjoint_crossfit(tmp_path: Path) -> None:
+    from posttrain.unbiased_direct import check_temporal_causality, run_user_disjoint_causal_crossfit
+
+    data_dir = _make_smoke_data(tmp_path)
+    items_df = pd.read_csv(data_dir / "items.csv")
+    train_df = pd.read_csv(data_dir / "train_interactions.csv")
+    rand_cal_df = pd.read_csv(data_dir / "rand_cal_interactions.csv")
+    rand_ope_df = load_rand_ope_readonly(data_dir)
+    uf = np.load(data_dir / "user_features.npy")
+    itf = np.load(data_dir / "item_features.npy")
+    is_ad = items_df["is_ad"].to_numpy(dtype=np.int64)
+    org_ids = np.flatnonzero(is_ad == 0).tolist()
+    ad_ids = np.flatnonzero(is_ad == 1).tolist()
+    eval_users = sorted(rand_ope_df["user_id"].unique().tolist())
+
+    # 1. Clean chronological split passes check_temporal_causality; reversed split fails strict assert
+    tc_ok = check_temporal_causality(train_df, rand_cal_df, rand_ope_df)
+    assert tc_ok["cal_strictly_before_eval"] is True
+    assert tc_ok["temporal_overlap_ratio_cal_eval"] == 0.0
+    tc_bad = check_temporal_causality(train_df, rand_ope_df, rand_cal_df)
+    assert tc_bad["cal_strictly_before_eval"] is False
+    assert tc_bad["temporal_overlap_ratio_cal_eval"] > 0.5
+
+    beams = {
+        u: {
+            "org": [(iid, -0.01 * r) for r, iid in enumerate(org_ids[:18])],
+            "ad": [(iid, -0.01 * r) for r, iid in enumerate(ad_ids[:6])],
+        }
+        for u in eval_users
+    }
+    dm_c2o = fit_histgbdt_crossfit_direct_model(rand_cal_df, uf, itf, is_ad, n_folds=3, max_iter=15, seed=42, source_split="rand_cal")
+    dm_o2c = fit_histgbdt_crossfit_direct_model(rand_ope_df, uf, itf, is_ad, n_folds=3, max_iter=15, seed=43, source_split="rand_ope")
+    # W3: dynamic provenance flags reflect actual source_split
+    assert dm_c2o.provenance["rand_ope_touched"] is False
+    assert dm_o2c.provenance["rand_ope_touched"] is True
+
+    with pytest.raises(ValueError, match="Temporal causality violated"):
+        run_bidirectional_kl_lcb_crossfit(
+            rand_ope_df, rand_cal_df, beams, uf, itf, is_ad, dm_o2c, dm_c2o,
+            beta_grid=(1.0, float("inf")), n_members=2, max_iter=10, n_bootstrap=20, min_ess=1.0,
+            seed=42, train_df=train_df, strict_causal_assert=True,
+        )
+
+    bi = run_bidirectional_kl_lcb_crossfit(
+        rand_cal_df, rand_ope_df, beams, uf, itf, is_ad, dm_c2o, dm_o2c,
+        beta_grid=(1.0, float("inf")), n_members=2, max_iter=10, n_bootstrap=20, min_ess=1.0,
+        seed=42, train_df=train_df, strict_causal_assert=True,
+    )
+    assert bi["primary_causal_result"]["role"] == "primary_causal_result"
+    assert bi["non_causal_sensitivity_only"]["role"] == "non_causal_sensitivity_only"
+    assert bi["fold1_provenance"]["rand_ope_touched"] is False
+    assert bi["fold2_provenance"]["rand_ope_touched"] is True
+
+    # 2. Strictly causal user-disjoint 2-fold cross-fit on post-train rand_ope
+    ud_clean = run_user_disjoint_causal_crossfit(
+        rand_ope_df, train_df, beams, uf, itf, is_ad,
+        beta_grid=(0.5, 2.0, float("inf")), n_members=2, max_iter=12, dm_folds=2,
+        n_bootstrap=20, min_ess=1.0, seed=42,
+    )
+    assert ud_clean["user_overlap_count"] == 0
+    assert ud_clean["post_train_filter_applied"] is True
+    assert ud_clean["min_eval_ts"] > ud_clean["train_max_ts"]
+
+    # Mutating Fold B users' rewards must NOT alter recs_for_fold_b (zero future/self leakage!)
+    fold_b_users = set(ud_clean["recs_for_fold_b"].keys())
+    ope_mut = rand_ope_df.copy()
+    ope_mut.loc[ope_mut["user_id"].isin(fold_b_users), "play_time"] = 999.0
+    ud_mut = run_user_disjoint_causal_crossfit(
+        ope_mut, train_df, beams, uf, itf, is_ad,
+        beta_grid=(0.5, 2.0, float("inf")), n_members=2, max_iter=12, dm_folds=2,
+        n_bootstrap=20, min_ess=1.0, seed=42,
+    )
+    assert ud_clean["recs_for_fold_b"] == ud_mut["recs_for_fold_b"]
+
+
+def test_w1_snips_agrees_with_dr_and_gate0_support_checks(tmp_path: Path) -> None:
+    from scripts.audit_rand_ope_gates import _discover_default_sft_recs
+    from models.utils import save_json
+
+    data_dir = _make_smoke_data(tmp_path)
+    items_df = pd.read_csv(data_dir / "items.csv")
+    rand_cal_df = pd.read_csv(data_dir / "rand_cal_interactions.csv")
+    rand_ope_df = load_rand_ope_readonly(data_dir)
+    eval_users = sorted(rand_ope_df["user_id"].unique().tolist())
+
+    # Simulate W1 failure mode (support gap on items 0..4 so biased DM is NOT cancelled by IPS correction):
+    # items 0..4 have 0 support in ope_ctrl, items 5..9 have low reward 0.0, items 10..19 have high reward 50.0
+    ope_ctrl = rand_ope_df[~rand_ope_df["item_id"].isin({0, 1, 2, 3, 4})].copy().reset_index(drop=True)
+    ope_ctrl["hate"] = 0
+    ope_ctrl["ecpm_proxy"] = 0.0
+    ope_ctrl["play_time"] = np.where(ope_ctrl["item_id"] < 10, 0.0, np.where(ope_ctrl["item_id"] < 20, 50.0, 5.0))
+    arm_low = {u: list(range(0, 10)) for u in eval_users}
+    arm_high = {u: list(range(10, 20)) for u in eval_users}
+
+    # Biased DM inflates unsupported items 0..4 (+100) -> DR falsely > 0 while DM-free SNIPS/IPS < 0!
+    def biased_dm(u_ids: np.ndarray, i_ids: np.ndarray) -> dict:
+        util = np.where(i_ids < 5, 100.0, 0.0).astype(np.float64)
+        z = np.zeros_like(util)
+        return {"click": z, "play_time": util * 10.0, "hate": z, "ecpm_proxy": z, "utility": util}
+
+    disagree = compute_paired_ope_comparison(
+        arm_low, arm_high, ope_ctrl, direct_model=biased_dm, top_k=10, n_bootstrap=40, min_ess=1.0, seed=42
+    )
+    assert disagree["delta_item_dr"] > 0.0
+    assert disagree["delta_item_snips"] < 0.0
+    assert disagree["delta_item_ips"] < 0.0
+    assert disagree["snips_agrees_with_dr"] is False
+    assert disagree["strict_dm_free_gain_passed"] is False
+
+    # Concordant case: arm_high vs arm_low with unbiased zero DM -> DR, SNIPS, IPS all positive
+    agree = compute_paired_ope_comparison(
+        arm_high, arm_low, ope_ctrl, direct_model=None, top_k=10, n_bootstrap=40, min_ess=1.0, seed=42
+    )
+    assert agree["delta_item_dr"] > 0.0 and agree["delta_item_snips"] > 0.0 and agree["delta_item_ips"] > 0.0
+    assert agree["snips_agrees_with_dr"] is True
+
+    # W4: duplicate-item detection, support pool denominator check, and auto-loading saved SFT recs
+    dup_recs = {u: [0, 0, 1, 2, 3, 4, 5, 6, 7, 8] for u in eval_users}
+    aud = audit_rand_support_and_propensity(
+        rand_cal_df, rand_ope_df, num_items=len(items_df) + 5,
+        recommendations_by_arm={"dup_arm": dup_recs}, top_k=10,
+    )
+    assert aud["support_denominator_mismatch"] >= 5
+    assert aud["arm_audits"]["dup_arm"]["duplicate_item_slots"] == len(eval_users)
+    assert aud["arm_audits"]["dup_arm"]["has_duplicate_items"] is True
+
+    gen_dir = tmp_path / "genrec"
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    save_json({str(eval_users[0]): list(range(10))}, gen_dir / "recommendations.json")
+    loaded = _discover_default_sft_recs({"paths": {"genrec_dir": str(gen_dir)}}, data_dir)
+    assert loaded is not None and "sft_saved" in loaded and eval_users[0] in loaded["sft_saved"]
