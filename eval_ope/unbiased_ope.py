@@ -151,13 +151,14 @@ class IndependentDirectRewardModel:
         self.item_is_ad = np.ascontiguousarray(item_is_ad, dtype=np.int64)
         self.top_k = max(1, int(top_k))
         self.utility_weights = dict(utility_weights or DEFAULT_UTILITY_WEIGHTS)
+        src_low = str(source_split).lower()
         self.provenance: Dict[str, Any] = {
             "model_family": "ridge_linear_independent",
             "source_split": str(source_split),
             "num_fit_rows": int(num_fit_rows),
             "proxy_simulator_reused": False,
-            "rand_ope_touched": False,
-            "test_touched": False,
+            "rand_ope_touched": bool("rand_ope" in src_low),
+            "test_touched": bool("test" in src_low),
         }
 
     def _featurize(self, u_ids: np.ndarray, i_ids: np.ndarray) -> np.ndarray:
@@ -182,7 +183,6 @@ class IndependentDirectRewardModel:
         ecpm = np.clip(preds[:, 3], 0.0, 20.0) * self.item_is_ad[i_arr].astype(np.float64)
         util = compute_item_slot_utility(play, ecpm, hate, self.top_k, self.utility_weights)
         return {"click": click, "play_time": play, "hate": hate, "ecpm_proxy": ecpm, "utility": util}
-
 
 def fit_independent_direct_model(
     cal_df: pd.DataFrame,
@@ -226,6 +226,246 @@ def fit_independent_direct_model(
         weights=weights, feat_mean=feat_mean, feat_std=feat_std,
         user_features=user_features, item_features=item_features, item_is_ad=item_is_ad,
         top_k=top_k, utility_weights=utility_weights, source_split=source_split, num_fit_rows=len(cal_df),
+    )
+
+
+def _compute_fold_eb_tables(
+    u_ids: np.ndarray,
+    i_ids: np.ndarray,
+    y_mat: np.ndarray,
+    util_vals: np.ndarray,
+    num_users: int,
+    num_items: int,
+    eb_prior: float = 20.0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute Empirical-Bayes shrunk item (6d) & user (5d) stats strictly on a training fold."""
+    p = max(1.0, float(eb_prior))
+    g_means = y_mat.mean(axis=0) if len(y_mat) > 0 else np.zeros(4, dtype=np.float64)
+    g_util = float(util_vals.mean()) if len(util_vals) > 0 else 0.0
+
+    i_cnt = np.bincount(i_ids, minlength=num_items).astype(np.float64)
+    i_den = i_cnt + p
+    item_eb = np.zeros((num_items, 6), dtype=np.float32)
+    for col in range(4):
+        s = np.bincount(i_ids, weights=y_mat[:, col], minlength=num_items)
+        item_eb[:, col] = ((s + p * g_means[col]) / i_den).astype(np.float32)
+    s_iu = np.bincount(i_ids, weights=util_vals, minlength=num_items)
+    item_eb[:, 4] = ((s_iu + p * g_util) / i_den).astype(np.float32)
+    item_eb[:, 5] = np.log1p(i_cnt).astype(np.float32)
+
+    u_cnt = np.bincount(u_ids, minlength=num_users).astype(np.float64)
+    u_den = u_cnt + p
+    user_eb = np.zeros((num_users, 5), dtype=np.float32)
+    for j, col in enumerate((0, 1, 2)):
+        s = np.bincount(u_ids, weights=y_mat[:, col], minlength=num_users)
+        user_eb[:, j] = ((s + p * g_means[col]) / u_den).astype(np.float32)
+    s_uu = np.bincount(u_ids, weights=util_vals, minlength=num_users)
+    user_eb[:, 3] = ((s_uu + p * g_util) / u_den).astype(np.float32)
+    user_eb[:, 4] = np.log1p(u_cnt).astype(np.float32)
+    return item_eb, user_eb
+
+
+class HistGBDTCrossFitDirectModel:
+    """5-Fold Cross-Fit HistGradientBoosting DR Direct Model fitted strictly on `rand_cal`."""
+
+    def __init__(
+        self,
+        fold_models: List[Tuple[Any, Any, Any, Any]],
+        fold_item_eb: List[np.ndarray],
+        fold_user_eb: List[np.ndarray],
+        active_u_cols: np.ndarray,
+        active_i_cols: np.ndarray,
+        user_features: np.ndarray,
+        item_features: np.ndarray,
+        item_is_ad: np.ndarray,
+        top_k: int = 10,
+        utility_weights: Optional[Mapping[str, float]] = None,
+        source_split: str = "rand_cal",
+        num_fit_rows: int = 0,
+        oof_diagnostics: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        self.fold_models = fold_models
+        self.fold_item_eb = fold_item_eb
+        self.fold_user_eb = fold_user_eb
+        self.active_u_cols = np.asarray(active_u_cols, dtype=np.int64)
+        self.active_i_cols = np.asarray(active_i_cols, dtype=np.int64)
+        self.user_features = np.ascontiguousarray(user_features, dtype=np.float32)
+        self.item_features = np.ascontiguousarray(item_features, dtype=np.float32)
+        self.item_is_ad = np.ascontiguousarray(item_is_ad, dtype=np.int64)
+        self.top_k = max(1, int(top_k))
+        self.utility_weights = dict(utility_weights or DEFAULT_UTILITY_WEIGHTS)
+        self.oof_diagnostics = dict(oof_diagnostics or {})
+        src_low = str(source_split).lower()
+        self.provenance: Dict[str, Any] = {
+            "model_family": "histgbdt_crossfit",
+            "source_split": str(source_split),
+            "num_fit_rows": int(num_fit_rows),
+            "num_folds": int(len(fold_models)),
+            "oof_utility_mse": float(self.oof_diagnostics.get("oof_utility_mse", 0.0)),
+            "oof_utility_r2": float(self.oof_diagnostics.get("oof_utility_r2", 0.0)),
+            "oof_residual_std": float(self.oof_diagnostics.get("oof_residual_std", 0.0)),
+            "proxy_simulator_reused": False,
+            "rand_ope_touched": bool("rand_ope" in src_low),
+            "test_touched": bool("test" in src_low),
+        }
+
+    def _featurize(self, u_ids: np.ndarray, i_ids: np.ndarray, fold_idx: int) -> np.ndarray:
+        parts = [
+            self.user_features[u_ids][:, self.active_u_cols],
+            self.item_features[i_ids][:, self.active_i_cols],
+            self.item_is_ad[i_ids].astype(np.float32)[:, None],
+            self.fold_item_eb[fold_idx][i_ids],
+            self.fold_user_eb[fold_idx][u_ids],
+        ]
+        return np.concatenate(parts, axis=1)
+
+    def __call__(self, user_ids: np.ndarray, item_ids: np.ndarray) -> Dict[str, np.ndarray]:
+        u_arr = np.asarray(user_ids, dtype=np.int64)
+        i_arr = np.asarray(item_ids, dtype=np.int64)
+        n = len(u_arr)
+        if n == 0:
+            z = np.zeros(0, dtype=np.float64)
+            return {"click": z, "play_time": z, "hate": z, "ecpm_proxy": z, "utility": z}
+        acc = np.zeros((n, 4), dtype=np.float64)
+        for k, models_k in enumerate(self.fold_models):
+            x_k = self._featurize(u_arr, i_arr, k)
+            for col in range(4):
+                acc[:, col] += models_k[col].predict(x_k)
+        acc /= float(max(1, len(self.fold_models)))
+        click = np.clip(acc[:, 0], 0.0, 1.0)
+        play = np.clip(acc[:, 1], 0.0, 300.0)
+        hate = np.clip(acc[:, 2], 0.0, 1.0)
+        ecpm = np.clip(acc[:, 3], 0.0, 20.0) * self.item_is_ad[i_arr].astype(np.float64)
+        util = compute_item_slot_utility(play, ecpm, hate, self.top_k, self.utility_weights)
+        return {"click": click, "play_time": play, "hate": hate, "ecpm_proxy": ecpm, "utility": util}
+
+
+def fit_histgbdt_crossfit_direct_model(
+    cal_df: pd.DataFrame,
+    user_features: np.ndarray,
+    item_features: np.ndarray,
+    item_is_ad: np.ndarray,
+    top_k: int = 10,
+    utility_weights: Optional[Mapping[str, float]] = None,
+    n_folds: int = 5,
+    max_iter: int = 80,
+    max_depth: int = 5,
+    min_samples_leaf: int = 20,
+    l2_regularization: float = 1.0,
+    eb_prior: float = 20.0,
+    seed: int = 42,
+    source_split: str = "rand_cal",
+) -> HistGBDTCrossFitDirectModel:
+    """Fit a 5-Fold Cross-Fit HistGBDT Direct Model strictly on `cal_df` (zero rand_ope/test touch)."""
+    from sklearn.ensemble import HistGradientBoostingRegressor
+    from sklearn.model_selection import KFold
+
+    if len(cal_df) == 0:
+        raise ValueError("Calibration DataFrame must be non-empty to fit HistGBDT cross-fit DM.")
+    u_ids = cal_df["user_id"].to_numpy(dtype=np.int64)
+    i_ids = cal_df["item_id"].to_numpy(dtype=np.int64)
+    uf_mat = np.asarray(user_features, dtype=np.float32)
+    itf_mat = np.asarray(item_features, dtype=np.float32)
+    ad_arr = np.asarray(item_is_ad, dtype=np.int64)
+
+    # Automatically strip zero-padded / constant columns (e.g. 21/32 item & 9/16 user cols)
+    u_std = uf_mat.std(axis=0)
+    i_std = itf_mat.std(axis=0)
+    active_u = np.flatnonzero(u_std > 1e-8)
+    active_i = np.flatnonzero(i_std > 1e-8)
+    if active_u.size == 0:
+        active_u = np.array([0], dtype=np.int64)
+    if active_i.size == 0:
+        active_i = np.array([0], dtype=np.int64)
+
+    click_col = "click" if "click" in cal_df.columns else "is_click"
+    hate_col = "hate" if "hate" in cal_df.columns else "is_hate"
+    y_mat = np.stack(
+        [
+            cal_df[click_col].to_numpy(dtype=np.float64),
+            cal_df["play_time"].to_numpy(dtype=np.float64),
+            cal_df[hate_col].to_numpy(dtype=np.float64),
+            cal_df["ecpm_proxy"].to_numpy(dtype=np.float64) if "ecpm_proxy" in cal_df.columns else np.zeros(len(cal_df)),
+        ],
+        axis=1,
+    )
+    util_true = compute_item_slot_utility(
+        y_mat[:, 1], y_mat[:, 3], y_mat[:, 2], top_k=top_k, utility_weights=utility_weights
+    )
+
+    n = len(cal_df)
+    eff_folds = max(2, min(int(n_folds), n // 4)) if n >= 8 else 2
+    eff_leaf = max(2, min(int(min_samples_leaf), max(2, n // (eff_folds * 3))))
+    kf = KFold(n_splits=eff_folds, shuffle=True, random_state=int(seed))
+
+    fold_models: List[Tuple[Any, Any, Any, Any]] = []
+    fold_item_eb: List[np.ndarray] = []
+    fold_user_eb: List[np.ndarray] = []
+    oof_preds = np.zeros((n, 4), dtype=np.float64)
+    num_users, num_items = int(uf_mat.shape[0]), int(itf_mat.shape[0])
+
+    for k_idx, (tr_idx, va_idx) in enumerate(kf.split(np.arange(n))):
+        item_eb, user_eb = _compute_fold_eb_tables(
+            u_ids[tr_idx], i_ids[tr_idx], y_mat[tr_idx], util_true[tr_idx],
+            num_users=num_users, num_items=num_items, eb_prior=eb_prior,
+        )
+        x_tr = np.concatenate(
+            [
+                uf_mat[u_ids[tr_idx]][:, active_u],
+                itf_mat[i_ids[tr_idx]][:, active_i],
+                ad_arr[i_ids[tr_idx]].astype(np.float32)[:, None],
+                item_eb[i_ids[tr_idx]],
+                user_eb[u_ids[tr_idx]],
+            ],
+            axis=1,
+        )
+        x_va = np.concatenate(
+            [
+                uf_mat[u_ids[va_idx]][:, active_u],
+                itf_mat[i_ids[va_idx]][:, active_i],
+                ad_arr[i_ids[va_idx]].astype(np.float32)[:, None],
+                item_eb[i_ids[va_idx]],
+                user_eb[u_ids[va_idx]],
+            ],
+            axis=1,
+        )
+        models_k: List[Any] = []
+        for col in range(4):
+            reg = HistGradientBoostingRegressor(
+                max_iter=int(max_iter), max_depth=int(max_depth),
+                min_samples_leaf=eff_leaf, l2_regularization=float(l2_regularization),
+                learning_rate=0.06, random_state=int(seed) + k_idx * 17 + col,
+            )
+            reg.fit(x_tr, y_mat[tr_idx, col])
+            oof_preds[va_idx, col] = reg.predict(x_va)
+            models_k.append(reg)
+        fold_models.append((models_k[0], models_k[1], models_k[2], models_k[3]))
+        fold_item_eb.append(item_eb)
+        fold_user_eb.append(user_eb)
+
+    oof_play = np.clip(oof_preds[:, 1], 0.0, 300.0)
+    oof_hate = np.clip(oof_preds[:, 2], 0.0, 1.0)
+    oof_ecpm = np.clip(oof_preds[:, 3], 0.0, 20.0) * ad_arr[i_ids].astype(np.float64)
+    oof_util = compute_item_slot_utility(oof_play, oof_ecpm, oof_hate, top_k=top_k, utility_weights=utility_weights)
+    resid = util_true - oof_util
+    mse = float(np.mean(resid * resid))
+    var = float(np.var(util_true))
+    r2 = float(1.0 - mse / max(var, 1e-12))
+    oof_diag = {
+        "num_folds": int(eff_folds),
+        "active_user_cols": int(active_u.size),
+        "active_item_cols": int(active_i.size),
+        "oof_utility_mse": round(mse, 6),
+        "oof_utility_r2": round(r2, 6),
+        "oof_residual_std": round(float(np.std(resid)), 6),
+        "target_utility_std": round(float(np.sqrt(max(var, 0.0))), 6),
+    }
+    return HistGBDTCrossFitDirectModel(
+        fold_models=fold_models, fold_item_eb=fold_item_eb, fold_user_eb=fold_user_eb,
+        active_u_cols=active_u, active_i_cols=active_i,
+        user_features=uf_mat, item_features=itf_mat, item_is_ad=ad_arr,
+        top_k=top_k, utility_weights=utility_weights, source_split=source_split,
+        num_fit_rows=n, oof_diagnostics=oof_diag,
     )
 
 
@@ -781,12 +1021,13 @@ def compute_paired_ope_comparison(
             else np.zeros(1)
         )
         pt_dr_item = float(np.mean(dr_a - dr_b))
+        pt_ips_item = float(np.mean((w_a - w_b) * slot_utils))
         sn_a = float(np.sum(w_a * slot_utils) / np.sum(w_a)) if np.sum(w_a) > 1e-12 else 0.0
         sn_b = float(np.sum(w_b * slot_utils) / np.sum(w_b)) if np.sum(w_b) > 1e-12 else 0.0
         pt_snips_item = sn_a - sn_b
     else:
         d_dr_item, d_snips_item = np.zeros(1), np.zeros(1)
-        pt_dr_item, pt_snips_item = 0.0, 0.0
+        pt_dr_item, pt_ips_item, pt_snips_item = 0.0, 0.0, 0.0
 
     # Paired real-test NDCG@K & Recall@K diff on identical test users
     d_ndcg_pt, d_ndcg_ci = 0.0, [0.0, 0.0]
@@ -832,6 +1073,7 @@ def compute_paired_ope_comparison(
         "delta_slate_dr_ci_95": dr_ci_slate,
         "delta_item_snips": round(pt_snips_item, 6),
         "delta_item_snips_ci_95": sn_ci_item,
+        "delta_item_ips": round(pt_ips_item, 6),
         "delta_slate_snips": round(pt_snips_item * k, 6),
         "delta_slate_snips_ci_95": sn_ci_slate,
         "delta_ndcg_at_10": round(d_ndcg_pt, 6),
@@ -840,6 +1082,13 @@ def compute_paired_ope_comparison(
         "delta_recall_at_10_ci_95": d_rec_ci,
         "dr_sig_drop": bool(ess_valid and dr_ci_item[1] < 0.0),
         "dr_sig_gain": bool(ess_valid and dr_ci_item[0] > 0.0),
+        "snips_agrees_with_dr": bool(
+            (pt_dr_item > 0.0 and pt_snips_item > 0.0 and pt_ips_item > 0.0)
+            or (pt_dr_item < 0.0 and pt_snips_item < 0.0 and pt_ips_item < 0.0)
+        ),
+        "strict_dm_free_gain_passed": bool(
+            ess_valid and dr_ci_item[0] > 0.0 and pt_snips_item > 0.0 and pt_ips_item > 0.0
+        ),
         "ndcg_sig_drop": bool(d_ndcg_ci[1] < 0.0),
     }
 
