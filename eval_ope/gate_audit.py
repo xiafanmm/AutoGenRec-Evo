@@ -76,6 +76,10 @@ def audit_rand_support_and_propensity(
     u_mean = float(u_counts_ope.mean()) if u_counts_ope.size > 0 else 0.0
     u_std = float(u_counts_ope.std()) if u_counts_ope.size > 0 else 0.0
 
+    support_pool_ope = max(1, int(n_items - zero_ope.size))
+    support_pool_cal = max(1, int(n_items - zero_cal.size))
+    emp_q_floor = max(float(propensity_floor), 0.5 / float(max(1, n_cal)))
+
     arm_audits: Dict[str, Dict[str, Any]] = {}
     if recommendations_by_arm:
         k = max(1, int(top_k))
@@ -85,7 +89,7 @@ def audit_rand_support_and_propensity(
             u_arr = sub["user_id"].to_numpy(dtype=np.int64)
             i_arr = sub["item_id"].to_numpy(dtype=np.int64)
             props_nom = np.maximum(sub["propensity"].to_numpy(dtype=np.float64), float(propensity_floor))
-            props_emp = np.maximum(q_cal[i_arr], float(propensity_floor)) if len(i_arr) > 0 else np.zeros(0)
+            props_emp = np.maximum(q_cal[i_arr], emp_q_floor) if len(i_arr) > 0 else np.zeros(0)
             utils = compute_item_slot_utility(
                 sub["play_time"].to_numpy(dtype=np.float64),
                 sub["ecpm_proxy"].to_numpy(dtype=np.float64),
@@ -93,6 +97,8 @@ def audit_rand_support_and_propensity(
                 top_k=k, utility_weights=utility_weights,
             ) if len(sub) > 0 else np.zeros(0)
 
+            slate_lens = [len(list(sl)[:k]) for sl in recs.values()]
+            dup_slots = sum(len(list(sl)[:k]) - len(set(int(x) for x in list(sl)[:k])) for sl in recs.values())
             all_rec_items = [int(it) for sl in recs.values() for it in list(sl)[:k]]
             rec_arr = np.asarray(all_rec_items, dtype=np.int64)
             zero_cal_frac = float(np.mean(c_cal[rec_arr] == 0)) if rec_arr.size > 0 else 0.0
@@ -108,13 +114,24 @@ def audit_rand_support_and_propensity(
             w_emp = pi_p / props_emp if len(u_arr) > 0 else np.zeros(0)
             obs_hits = int(np.sum(pi_p > 0.0))
             exp_hits = float(len(sub) * k) / float(n_items)
+            exp_hits_pool = float(len(sub) * k) / float(support_pool_ope)
+            exp_hits_emp = float(len(sub) * k) * (float(np.mean(q_cal[rec_arr])) if rec_arr.size > 0 else nominal_q)
             z_hits = (float(obs_hits) - exp_hits) / math.sqrt(max(1.0, exp_hits))
+            z_hits_pool = (float(obs_hits) - exp_hits_pool) / math.sqrt(max(1.0, exp_hits_pool))
+            z_hits_emp = (float(obs_hits) - exp_hits_emp) / math.sqrt(max(1.0, exp_hits_emp))
             snips_nom = float(np.sum(w_nom * utils) / np.sum(w_nom)) if np.sum(w_nom) > 1e-12 else 0.0
             snips_emp = float(np.sum(w_emp * utils) / np.sum(w_emp)) if np.sum(w_emp) > 1e-12 else 0.0
             arm_audits[arm_name] = {
+                "mean_slate_len": round(float(np.mean(slate_lens)) if slate_lens else 0.0, 3),
+                "duplicate_item_slots": int(dup_slots),
+                "has_duplicate_items": bool(dup_slots > 0),
                 "expected_hits_uniform": round(exp_hits, 2),
+                "expected_hits_support_pool": round(exp_hits_pool, 2),
+                "expected_hits_empirical_cal_q": round(exp_hits_emp, 2),
                 "observed_hits": obs_hits,
                 "hit_z_score": round(z_hits, 3),
+                "hit_z_score_support_pool": round(z_hits_pool, 3),
+                "hit_z_score_empirical_cal_q": round(z_hits_emp, 3),
                 "ess_nominal": round(compute_effective_sample_size(w_nom), 3),
                 "ess_empirical_cal_q": round(compute_effective_sample_size(w_emp), 3),
                 "zero_support_cal_slate_frac": round(zero_cal_frac, 6),
@@ -122,11 +139,15 @@ def audit_rand_support_and_propensity(
                 "mean_cal_propensity_ratio": round(mean_q_ratio, 4),
                 "item_snips_nominal": round(snips_nom, 6),
                 "item_snips_empirical_cal_q": round(snips_emp, 6),
-                "support_gap_warning": bool(z_hits < -3.0 or zero_cal_frac > 0.05),
+                "support_gap_warning": bool(z_hits < -3.0 or zero_cal_frac > 0.05 or dup_slots > 0),
             }
 
     return {
         "num_items": n_items,
+        "support_pool_size_cal": support_pool_cal,
+        "support_pool_size_ope": support_pool_ope,
+        "support_denominator_mismatch": int(n_items - support_pool_ope),
+        "support_pool_propensity": round(1.0 / float(support_pool_ope), 8),
         "num_rand_cal_rows": n_cal,
         "num_rand_ope_rows": n_ope,
         "nominal_propensity": round(nominal_q, 8),

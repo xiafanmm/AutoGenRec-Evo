@@ -158,7 +158,12 @@ class UnbiasedKLLCBReranker:
             axis=1,
         )
 
-    def fit(self, train_rand_df: pd.DataFrame, source_split: str = "rand_cal") -> Dict[str, Any]:
+    def fit(
+        self,
+        train_rand_df: pd.DataFrame,
+        source_split: str = "rand_cal",
+        eval_split_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Fit B bootstrap HistGBDT utility models strictly on an unbiased is_rand==1 split."""
         from sklearn.ensemble import HistGradientBoostingRegressor
 
@@ -206,13 +211,17 @@ class UnbiasedKLLCBReranker:
             reg.fit(x_tr, util[tr_idx])
             self.members.append(reg)
 
+        src_low = str(source_split).lower()
+        eval_low = str(eval_split_name).lower() if eval_split_name is not None else ""
         self.provenance = {
             "method": "kl_lcb_closed_form_rerank",
             "source_split": str(source_split),
+            "eval_split": str(eval_split_name) if eval_split_name is not None else None,
             "num_fit_rows": int(n),
             "n_members": int(self.n_members),
             "proxy_simulator_used": False,
-            "eval_split_touched": False,
+            "rand_ope_touched": bool("rand_ope" in src_low),
+            "eval_split_touched": bool(eval_low and eval_low == src_low),
         }
         return self.provenance
 
@@ -342,10 +351,47 @@ def select_kl_lcb_beta_inner(
         user_features, item_features, item_is_ad, top_k=top_k, utility_weights=utility_weights,
         n_members=n_members, max_iter=max_iter, seed=seed,
     )
-    prov = final_rr.fit(df, source_split=source_split)
+    prov = final_rr.fit(df, source_split=source_split, eval_split_name=None)
     prov["selected_beta"] = "inf" if not math.isfinite(best_beta) else float(best_beta)
     prov["inner_val_snips"] = inner_scores
     return final_rr, best_beta, prov
+
+
+def check_temporal_causality(
+    train_df: Optional[pd.DataFrame],
+    cal_df: pd.DataFrame,
+    eval_df: pd.DataFrame,
+) -> Dict[str, Any]:
+    """Explicitly check chronological ordering and temporal overlap across train / cal / eval splits."""
+    has_ts = "timestamp" in cal_df.columns and "timestamp" in eval_df.columns and len(cal_df) > 0 and len(eval_df) > 0
+    if not has_ts:
+        return {
+            "has_timestamps": False, "cal_strictly_before_eval": False,
+            "train_strictly_before_eval": False, "temporal_overlap_ratio_cal_eval": 1.0,
+            "temporal_overlap_ratio_train_cal": 1.0,
+        }
+    cal_ts = cal_df["timestamp"].to_numpy(dtype=np.int64)
+    eval_ts = eval_df["timestamp"].to_numpy(dtype=np.int64)
+    cal_min, cal_max = int(cal_ts.min()), int(cal_ts.max())
+    eval_min, eval_max = int(eval_ts.min()), int(eval_ts.max())
+    overlap_cal_eval = float(np.mean(cal_ts > eval_min))
+    train_max: Optional[int] = None
+    train_before_eval = True
+    overlap_tr_cal = 0.0
+    if train_df is not None and len(train_df) > 0 and "timestamp" in train_df.columns:
+        train_max = int(train_df["timestamp"].to_numpy(dtype=np.int64).max())
+        train_before_eval = bool(train_max <= eval_min)
+        overlap_tr_cal = float(np.mean(cal_ts <= train_max))
+    return {
+        "has_timestamps": True,
+        "train_max_ts": train_max,
+        "cal_min_ts": cal_min, "cal_max_ts": cal_max,
+        "eval_min_ts": eval_min, "eval_max_ts": eval_max,
+        "cal_strictly_before_eval": bool(cal_max <= eval_min),
+        "train_strictly_before_eval": bool(train_before_eval),
+        "temporal_overlap_ratio_cal_eval": round(overlap_cal_eval, 6),
+        "temporal_overlap_ratio_train_cal": round(overlap_tr_cal, 6),
+    }
 
 
 def run_bidirectional_kl_lcb_crossfit(
@@ -368,28 +414,48 @@ def run_bidirectional_kl_lcb_crossfit(
     n_bootstrap: int = 400,
     min_ess: float = 20.0,
     seed: int = 42,
+    train_df: Optional[pd.DataFrame] = None,
+    strict_causal_assert: bool = False,
 ) -> Dict[str, Any]:
-    """Bidirectional cross-fitting (`rand_cal <-> rand_ope`): train+select beta on one fold, eval on other."""
+    """Primary causal Fold 1 (rand_cal->rand_ope) + downgraded non_causal_sensitivity_only pooled check."""
     from eval_ope.gate_audit import evaluate_crossfit_pooled_ope
+    from eval_ope.unbiased_ope import evaluate_policy_unbiased_ope
 
-    # Fold 1: fit & select beta strictly on rand_cal -> generate slates evaluated on rand_ope
+    temporal = check_temporal_causality(train_df, rand_cal_df, rand_ope_df)
+    if strict_causal_assert and temporal["has_timestamps"] and not temporal["cal_strictly_before_eval"]:
+        raise ValueError(
+            f"Temporal causality violated: cal_max_ts={temporal['cal_max_ts']} > eval_min_ts={temporal['eval_min_ts']}"
+        )
+
+    # Fold 1 (PRIMARY CAUSAL): fit & select beta strictly on earlier rand_cal -> eval on later rand_ope
     rr_1, beta_1, prov_1 = select_kl_lcb_beta_inner(
         rand_cal_df, beams_by_user, user_features, item_features, item_is_ad,
         beta_grid=beta_grid, alpha=alpha, top_k=top_k, target_ad_slots=target_ad_slots,
         ad_slot_strategy=ad_slot_strategy, utility_weights=utility_weights,
         n_members=n_members, max_iter=max_iter, seed=seed, source_split="rand_cal",
     )
+    prov_1["eval_split"] = "rand_ope"
+    prov_1["eval_split_touched"] = bool(prov_1["source_split"] == prov_1["eval_split"])
+    prov_1["causal_role"] = "primary_causal_result"
     recs_fold1 = rr_1.rerank_from_beams(
         beams_by_user, beta=beta_1, alpha=alpha, top_k=top_k,
         target_ad_slots=target_ad_slots, ad_slot_strategy=ad_slot_strategy,
     )
-    # Fold 2: fit & select beta strictly on rand_ope -> generate slates evaluated on rand_cal
+    primary_ope = evaluate_policy_unbiased_ope(
+        recs_fold1, rand_ope_df, direct_model=dm_cal_to_ope, top_k=top_k,
+        utility_weights=utility_weights, n_bootstrap=n_bootstrap, seed=seed, min_ess=min_ess,
+    )
+
+    # Fold 2 (NON-CAUSAL SENSITIVITY ONLY): later rand_ope -> earlier rand_cal (look-ahead!)
     rr_2, beta_2, prov_2 = select_kl_lcb_beta_inner(
         rand_ope_df, beams_by_user, user_features, item_features, item_is_ad,
         beta_grid=beta_grid, alpha=alpha, top_k=top_k, target_ad_slots=target_ad_slots,
         ad_slot_strategy=ad_slot_strategy, utility_weights=utility_weights,
         n_members=n_members, max_iter=max_iter, seed=seed + 100, source_split="rand_ope",
     )
+    prov_2["eval_split"] = "rand_cal"
+    prov_2["eval_split_touched"] = bool(prov_2["source_split"] == prov_2["eval_split"])
+    prov_2["causal_role"] = "non_causal_sensitivity_only"
     recs_fold2 = rr_2.rerank_from_beams(
         beams_by_user, beta=beta_2, alpha=alpha, top_k=top_k,
         target_ad_slots=target_ad_slots, ad_slot_strategy=ad_slot_strategy,
@@ -402,7 +468,15 @@ def run_bidirectional_kl_lcb_crossfit(
         fold_specs, top_k=top_k, utility_weights=utility_weights,
         n_bootstrap=n_bootstrap, seed=seed, min_ess=min_ess,
     )
+    pooled["causal_role"] = "non_causal_sensitivity_only"
+    pooled["lookahead_warning"] = (
+        "Fold 2 trains on later rand_ope and evaluates on earlier rand_cal; "
+        "sensitivity analysis only — NEVER report as primary causal gain."
+    )
     return {
+        "temporal_causality": temporal,
+        "primary_causal_result": {"role": "primary_causal_result", "ope": primary_ope, "provenance": prov_1},
+        "non_causal_sensitivity_only": {"role": "non_causal_sensitivity_only", "pooled_ope": pooled, "fold2_provenance": prov_2},
         "recs_fold1_for_ope": recs_fold1,
         "recs_fold2_for_cal": recs_fold2,
         "fold_specs": fold_specs,
@@ -572,9 +646,11 @@ class CausalCFMarginDPOTrainer:
         top_k: int = 10,
         utility_weights: Optional[Mapping[str, float]] = None,
         seed: int = 42,
+        source_split: str = "rand_cal",
     ) -> Dict[str, Any]:
         """Train directly on unbiased `rand_cal` pairs (zero neural simulator rollouts)."""
         configure_cuda_perf(self.device)
+        rand_ope_touched = bool("rand_ope" in str(source_split).lower())
         all_pairs = build_causal_rand_preference_pairs(
             rand_df=rand_cal_df, train_df=train_df, sid_items=self.sid_items,
             max_history_items=max_history_items, min_margin=min_margin,
@@ -582,7 +658,8 @@ class CausalCFMarginDPOTrainer:
         )
         if not all_pairs:
             return {
-                "method": "cf_margin_dpo", "proxy_simulator_used": False, "rand_ope_touched": False,
+                "method": "cf_margin_dpo", "source_split": str(source_split),
+                "proxy_simulator_used": False, "rand_ope_touched": rand_ope_touched,
                 "train_pair_count": 0, "val_pair_count": 0, "cf_dpo_loss": 0.0, "cf_dpo_acc": 0.0,
             }
         all_pairs.sort(key=lambda p: (int(p["pair_timestamp"]), int(p["user_id"])))
@@ -638,9 +715,119 @@ class CausalCFMarginDPOTrainer:
                 val_acc = float((val_logits > 0.0).float().mean().item())
 
         return {
-            "method": "cf_margin_dpo", "proxy_simulator_used": False, "rand_ope_touched": False,
+            "method": "cf_margin_dpo", "source_split": str(source_split),
+            "proxy_simulator_used": False, "rand_ope_touched": rand_ope_touched,
             "train_pair_count": int(len(tr_pairs)), "val_pair_count": int(len(va_pairs)),
             "mean_reward_margin": round(float(np.mean([p["margin"] for p in tr_pairs])), 6),
             "cf_dpo_loss": round(last_loss, 6), "cf_dpo_acc": round(last_acc, 6),
             "cf_dpo_val_acc": round(val_acc, 6), "beta": float(beta), "margin_tau": float(margin_tau),
         }
+
+
+def run_user_disjoint_causal_crossfit(
+    rand_ope_df: pd.DataFrame,
+    train_df: Optional[pd.DataFrame],
+    beams_by_user: Mapping[int, Mapping[str, Sequence[Tuple[int, float]]]],
+    user_features: np.ndarray,
+    item_features: np.ndarray,
+    item_is_ad: np.ndarray,
+    beta_grid: Sequence[float] = (0.25, 0.5, 1.0, 2.0, 5.0, float("inf")),
+    alpha: float = 0.5,
+    top_k: int = 10,
+    target_ad_slots: int = 2,
+    ad_slot_strategy: str = "fixed_interleave",
+    utility_weights: Optional[Mapping[str, float]] = None,
+    n_members: int = 5,
+    max_iter: int = 60,
+    dm_folds: int = 3,
+    n_bootstrap: int = 400,
+    min_ess: float = 20.0,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Strictly causal 2-fold user-disjoint cross-fit on post-train (`ts > train_max_ts`) random logs.
+
+    Eliminates B1 look-ahead completely:
+    1. Keeps only rows with `timestamp > train_max_ts` (no overlap with SFT `train_df`).
+    2. Splits users into strictly disjoint Fold A and Fold B (`U_A ∩ U_B = ∅`) so neither fold
+       ever observes future or past interactions of any evaluated user.
+    """
+    from eval_ope.gate_audit import evaluate_crossfit_pooled_ope
+    from eval_ope.unbiased_ope import fit_histgbdt_crossfit_direct_model
+
+    df = _normalize_ope_dataframe(rand_ope_df)
+    train_max_ts: Optional[int] = None
+    post_train_only = False
+    if train_df is not None and len(train_df) > 0 and "timestamp" in train_df.columns and "timestamp" in df.columns:
+        train_max_ts = int(train_df["timestamp"].to_numpy(dtype=np.int64).max())
+        post_df = df[df["timestamp"] > train_max_ts].reset_index(drop=True)
+        if len(post_df) >= 20:
+            df = post_df
+            post_train_only = True
+
+    eval_user_set = {int(u) for u in beams_by_user.keys()}
+    df = df[df["user_id"].isin(eval_user_set)].reset_index(drop=True)
+    uniq_users = np.sort(df["user_id"].unique().astype(np.int64))
+    rng = np.random.default_rng(int(seed))
+    perm_u = rng.permutation(uniq_users)
+    mid = max(1, len(perm_u) // 2)
+    users_a = set(int(u) for u in perm_u[:mid].tolist())
+    users_b = set(int(u) for u in perm_u[mid:].tolist())
+    assert len(users_a.intersection(users_b)) == 0, "User-disjoint cross-fit folds must not overlap!"
+
+    df_a = df[df["user_id"].isin(users_a)].reset_index(drop=True)
+    df_b = df[df["user_id"].isin(users_b)].reset_index(drop=True)
+    beams_a = {u: beams_by_user[u] for u in users_a if u in beams_by_user}
+    beams_b = {u: beams_by_user[u] for u in users_b if u in beams_by_user}
+
+    # Fold A -> B: train reranker & DM strictly on Fold A users, evaluate strictly on disjoint Fold B users
+    rr_a, beta_a, prov_a = select_kl_lcb_beta_inner(
+        df_a, beams_a, user_features, item_features, item_is_ad,
+        beta_grid=beta_grid, alpha=alpha, top_k=top_k, target_ad_slots=target_ad_slots,
+        ad_slot_strategy=ad_slot_strategy, utility_weights=utility_weights,
+        n_members=n_members, max_iter=max_iter, seed=seed, source_split="user_fold_a",
+    )
+    recs_for_b = rr_a.rerank_from_beams(
+        beams_b, beta=beta_a, alpha=alpha, top_k=top_k,
+        target_ad_slots=target_ad_slots, ad_slot_strategy=ad_slot_strategy,
+    )
+    dm_a_to_b = fit_histgbdt_crossfit_direct_model(
+        df_a, user_features, item_features, item_is_ad, top_k=top_k, utility_weights=utility_weights,
+        n_folds=dm_folds, max_iter=max_iter, seed=seed, source_split="user_fold_a",
+    )
+
+    # Fold B -> A: train reranker & DM strictly on Fold B users, evaluate strictly on disjoint Fold A users
+    rr_b, beta_b, prov_b = select_kl_lcb_beta_inner(
+        df_b, beams_b, user_features, item_features, item_is_ad,
+        beta_grid=beta_grid, alpha=alpha, top_k=top_k, target_ad_slots=target_ad_slots,
+        ad_slot_strategy=ad_slot_strategy, utility_weights=utility_weights,
+        n_members=n_members, max_iter=max_iter, seed=seed + 100, source_split="user_fold_b",
+    )
+    recs_for_a = rr_b.rerank_from_beams(
+        beams_a, beta=beta_b, alpha=alpha, top_k=top_k,
+        target_ad_slots=target_ad_slots, ad_slot_strategy=ad_slot_strategy,
+    )
+    dm_b_to_a = fit_histgbdt_crossfit_direct_model(
+        df_b, user_features, item_features, item_is_ad, top_k=top_k, utility_weights=utility_weights,
+        n_folds=dm_folds, max_iter=max_iter, seed=seed + 100, source_split="user_fold_b",
+    )
+
+    fold_specs = [(recs_for_b, df_b, dm_a_to_b), (recs_for_a, df_a, dm_b_to_a)]
+    pooled = evaluate_crossfit_pooled_ope(
+        fold_specs, top_k=top_k, utility_weights=utility_weights,
+        n_bootstrap=n_bootstrap, seed=seed, min_ess=min_ess,
+    )
+    return {
+        "causal_role": "strict_user_disjoint_post_train_crossfit",
+        "post_train_filter_applied": bool(post_train_only),
+        "train_max_ts": train_max_ts,
+        "min_eval_ts": int(df["timestamp"].min()) if ("timestamp" in df.columns and len(df) > 0) else None,
+        "num_fold_a_users": int(len(users_a)),
+        "num_fold_b_users": int(len(users_b)),
+        "user_overlap_count": int(len(users_a.intersection(users_b))),
+        "recs_for_fold_b": recs_for_b,
+        "recs_for_fold_a": recs_for_a,
+        "fold_a_provenance": prov_a,
+        "fold_b_provenance": prov_b,
+        "fold_specs": fold_specs,
+        "pooled_ope": pooled,
+    }

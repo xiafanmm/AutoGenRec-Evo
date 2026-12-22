@@ -144,6 +144,7 @@ def run_gate0_audit(
     summary = {
         "seed": int(seed),
         "num_eval_users": int(len(eval_users)),
+        "auto_loaded_recs_arms": [k for k in recs_by_arm.keys() if not k.startswith("global_top10_")],
         "support_audit": support_audit,
         "dm_comparison": {
             "ridge_provenance": dm_ridge.provenance,
@@ -160,6 +161,8 @@ def run_gate0_audit(
         "# v1.3 Gate -1 & Gate 0 (0-GPU) Unbiased OPE Audit Report",
         "",
         f"- Eval users: `{len(eval_users)}` | `rand_cal` rows: `{support_audit['num_rand_cal_rows']}` | `rand_ope` rows: `{support_audit['num_rand_ope_rows']}`",
+        f"- Support Pool Denominator Check: catalog=`{num_items}`, `rand_ope` positive support `|P|`=`{support_audit['support_pool_size_ope']}` "
+        f"(mismatch=`{support_audit['support_denominator_mismatch']}`, nominal `1/N`=`{support_audit['nominal_propensity']:.6g}` vs pool `1/|P|`=`{support_audit['support_pool_propensity']:.6g}`)",
         f"- `rand_cal` positive support: `{support_audit['item_support_cal']['positive_support_items']}/{num_items}` "
         f"(zero-support={support_audit['item_support_cal']['zero_support_items']}, "
         f"chi2_p={support_audit['item_support_cal']['chi2_all_items']['p_value']:.4g})",
@@ -167,8 +170,8 @@ def run_gate0_audit(
         f"- Cross-Fit HistGBDT OOF R2: `{dm_histgbdt.oof_diagnostics['oof_utility_r2']:.4f}` | "
         f"Mean DR 95% CI width: Ridge=`{mean_r_w:.4f}` -> HistGBDT=`{mean_g_w:.4f}` (`{ci_reduction:+.1%}`)",
         "",
-        "| Arm / Static Floor | ESS | item_snips (95% CI) | item_dr Ridge (95% CI) | item_dr HistGBDT (95% CI) | Zero-Supp Frac | Hit Z | Real NDCG@10 |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Arm / Static Floor | ESS | item_snips (95% CI) | item_dr Ridge (95% CI) | item_dr HistGBDT (95% CI) | Zero-Supp Frac | Hit Z (All/Pool) | Dups | Real NDCG@10 |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for arm_name, ev in floor_eval.items():
         aa = support_audit["arm_audits"].get(arm_name, {})
@@ -177,10 +180,28 @@ def run_gate0_audit(
             f"| {arm_name} | {ev['ess']:.1f} | {ev['item_snips']:.4f} [{sn_ci[0]:.3f}, {sn_ci[1]:.3f}] | "
             f"{ev['item_dr_ridge']:.4f} [{dr_r[0]:.3f}, {dr_r[1]:.3f}] | "
             f"{ev['item_dr_histgbdt']:.4f} [{dr_g[0]:.3f}, {dr_g[1]:.3f}] | "
-            f"{aa.get('zero_support_cal_slate_frac', 0.0):.3f} | {aa.get('hit_z_score', 0.0):+.2f} | {ev['real_ndcg_at_10']:.4f} |"
+            f"{aa.get('zero_support_cal_slate_frac', 0.0):.3f} | "
+            f"{aa.get('hit_z_score', 0.0):+.2f}/{aa.get('hit_z_score_support_pool', 0.0):+.2f} | "
+            f"{aa.get('duplicate_item_slots', 0)} | {ev['real_ndcg_at_10']:.4f} |"
         )
     (out_dir / "v13_gate0_audit.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
     return summary
+
+
+def _discover_default_sft_recs(cfg: Dict[str, Any], data_dir: Path) -> Optional[Dict[str, Dict[int, List[int]]]]:
+    """Auto-load saved SFT recommendations.json when --recs-json is omitted for ESS/support auditing."""
+    candidates = [
+        Path(cfg.get("paths", {}).get("genrec_dir", "")) / "recommendations.json",
+        data_dir.parent / "genrec" / "recommendations.json",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            raw = load_json(cand)
+            if isinstance(raw, dict) and raw:
+                first_v = next(iter(raw.values()))
+                if isinstance(first_v, list):
+                    return {"sft_saved": {int(u): [int(x) for x in sl] for u, sl in raw.items()}}
+    return None
 
 
 def main() -> None:
@@ -202,7 +223,7 @@ def main() -> None:
     if args.smoke and not (data_dir / "rand_ope_interactions.csv").exists():
         generate_synthetic_smoke(cfg, data_dir)
 
-    extra_recs = load_json(args.recs_json) if args.recs_json else None
+    extra_recs = load_json(args.recs_json) if args.recs_json else _discover_default_sft_recs(cfg, data_dir)
     max_u = int(cfg["genrec"].get("max_eval_users", 64)) if args.smoke else None
     summary = run_gate0_audit(
         data_dir=data_dir, out_dir=out_dir,

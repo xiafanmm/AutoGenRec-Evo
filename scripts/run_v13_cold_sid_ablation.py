@@ -233,13 +233,19 @@ def run_v13_cold_sid_suite(
         n_folds=3 if smoke else 5, max_iter=25 if smoke else 80, seed=seed, source_split="rand_cal",
     )
 
-    cold_set, warm_set = set(cold_ids.tolist()), set(warm_ids.tolist())
+    # W5: Restrict warm_70 & full_pool denominators and Tries to the positive rand_ope support pool P (1/|W∩P|, 1/|P|)
+    support_pool = np.sort(rand_ope_df["item_id"].unique().astype(np.int64))
+    support_set = set(support_pool.tolist())
+    cold_set = set(cold_ids.tolist())
+    warm_in_support = np.array([iid for iid in warm_ids.tolist() if iid in support_set], dtype=np.int64)
+    warm_support_set = set(warm_in_support.tolist())
     subset_defs = [
         ("cold_30", cold_ids, _subset_rand_ope_with_conditional_propensity(rand_ope_df, cold_ids),
          test_df[test_df["item_id"].isin(cold_set)].reset_index(drop=True)),
-        ("warm_70", warm_ids, _subset_rand_ope_with_conditional_propensity(rand_ope_df, warm_ids),
-         test_df[test_df["item_id"].isin(warm_set)].reset_index(drop=True)),
-        ("full_pool", np.arange(len(items_df), dtype=np.int64), rand_ope_df, test_df),
+        ("warm_70", warm_in_support, _subset_rand_ope_with_conditional_propensity(rand_ope_df, warm_in_support),
+         test_df[test_df["item_id"].isin(warm_support_set)].reset_index(drop=True)),
+        ("full_pool", support_pool, _subset_rand_ope_with_conditional_propensity(rand_ope_df, support_pool),
+         test_df[test_df["item_id"].isin(support_set)].reset_index(drop=True)),
     ]
 
     results_by_subset: Dict[str, Any] = {}

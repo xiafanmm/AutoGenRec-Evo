@@ -55,8 +55,10 @@ from models.rqvae.train_rqvae import BOS_TOKEN_ID, PAD_TOKEN_ID, train_rqvae_pip
 from models.utils import configure_cuda_perf, load_config, load_json, resolve_device, save_json, set_seed
 from posttrain.unbiased_direct import (
     CausalCFMarginDPOTrainer,
+    check_temporal_causality,
     extract_policy_candidate_beams,
     run_bidirectional_kl_lcb_crossfit,
+    run_user_disjoint_causal_crossfit,
 )
 
 
@@ -236,17 +238,25 @@ def run_v13_direct_suite(
     )
 
     n_mem, rr_iter = (3, 25) if smoke else (5, 60)
+    temporal_causality = check_temporal_causality(train_df, rand_cal_df, rand_ope_df)
     a1_sft = run_bidirectional_kl_lcb_crossfit(
         rand_cal_df, rand_ope_df, sft_beams, user_features, item_features, item_is_ad,
         dm_cal_to_ope, dm_ope_to_cal, alpha=lcb_alpha, top_k=top_k, target_ad_slots=target_ads,
         ad_slot_strategy=ad_strat, utility_weights=uw, n_members=n_mem, max_iter=rr_iter,
-        n_bootstrap=n_bootstrap, min_ess=min_ess, seed=seed,
+        n_bootstrap=n_bootstrap, min_ess=min_ess, seed=seed, train_df=train_df,
     )
     a1_rid = run_bidirectional_kl_lcb_crossfit(
         rand_cal_df, rand_ope_df, rand_beams, user_features, item_features, item_is_ad,
         dm_cal_to_ope, dm_ope_to_cal, alpha=lcb_alpha, top_k=top_k, target_ad_slots=target_ads,
         ad_slot_strategy=ad_strat, utility_weights=uw, n_members=n_mem, max_iter=rr_iter,
-        n_bootstrap=n_bootstrap, min_ess=min_ess, seed=seed + 7,
+        n_bootstrap=n_bootstrap, min_ess=min_ess, seed=seed + 7, train_df=train_df,
+    )
+    # B1 strict causal alternative: user-disjoint 2-fold cross-fit on post-train (ts > train_max_ts) rand_ope
+    a1_sft_user_disjoint = run_user_disjoint_causal_crossfit(
+        rand_ope_df, train_df, sft_beams, user_features, item_features, item_is_ad,
+        alpha=lcb_alpha, top_k=top_k, target_ad_slots=target_ads, ad_slot_strategy=ad_strat,
+        utility_weights=uw, n_members=n_mem, max_iter=rr_iter, dm_folds=dm_folds,
+        n_bootstrap=n_bootstrap, min_ess=min_ess, seed=seed,
     )
 
     # A2: Simulator-free Causal CF-Margin-DPO strictly on rand_cal (zero neural simulator rollouts!)
@@ -298,7 +308,23 @@ def run_v13_direct_suite(
                 top_k=top_k, utility_weights=uw, n_bootstrap=n_bootstrap, min_ess=min_ess, seed=seed,
             )
 
-    # Bidirectional Cross-Fit Pooled OPE (rand_cal <-> rand_ope, ~2x ESS)
+    # W1: Primary causal success gate requires BOTH DR 95% CI > 0 AND DM-free SNIPS/IPS positive agreement
+    primary_causal_gate: Dict[str, Dict[str, Any]] = {}
+    for anchor in ("sft", "random_id_ablation", "global_top10_floor"):
+        primary_causal_gate[anchor] = {
+            arm: {
+                "delta_item_dr": p["delta_item_dr"],
+                "delta_item_dr_ci_95": p["delta_item_dr_ci_95"],
+                "delta_item_snips": p["delta_item_snips"],
+                "delta_item_ips": p["delta_item_ips"],
+                "dr_sig_gain": p["dr_sig_gain"],
+                "snips_agrees_with_dr": p["snips_agrees_with_dr"],
+                "strict_dm_free_gain_passed": p["strict_dm_free_gain_passed"],
+            }
+            for arm, p in paired_ope[anchor].items()
+        }
+
+    # Downgraded non_causal_sensitivity_only pooled check (Fold 2 has temporal look-ahead rand_ope -> rand_cal)
     cf_specs = {
         "sft": [(sft_recs, rand_ope_df, dm_cal_to_ope), (sft_recs, rand_cal_df, dm_ope_to_cal)],
         "random_id_ablation": [(rand_recs, rand_ope_df, dm_cal_to_ope), (rand_recs, rand_cal_df, dm_ope_to_cal)],
@@ -325,11 +351,29 @@ def run_v13_direct_suite(
         "seed": seed,
         "device": str(device),
         "num_eval_users": int(len(eval_users)),
+        "temporal_causality": temporal_causality,
         "dm_cal_to_ope_provenance": dm_cal_to_ope.provenance,
+        "dm_ope_to_cal_provenance": dm_ope_to_cal.provenance,
         "global_top10_meta": floor_cal_meta,
         "a1_sft_provenance": {"fold1": a1_sft["fold1_provenance"], "fold2": a1_sft["fold2_provenance"]},
         "a1_random_id_provenance": {"fold1": a1_rid["fold1_provenance"], "fold2": a1_rid["fold2_provenance"]},
         "a2_cf_margin_dpo_stats": cf_stats,
+        "primary_causal_result": {
+            "role": "primary_causal_result",
+            "split": "rand_cal -> rand_ope",
+            "policies": policies,
+            "paired_vs_anchors": paired_ope,
+            "dm_free_gate": primary_causal_gate,
+        },
+        "user_disjoint_causal_crossfit": {
+            "kl_lcb_rerank_sft": {k: v for k, v in a1_sft_user_disjoint.items() if k not in ("recs_for_fold_a", "recs_for_fold_b", "fold_specs")},
+        },
+        "non_causal_sensitivity_only": {
+            "role": "non_causal_sensitivity_only",
+            "warning": "Fold 2 trains on later rand_ope and evaluates on earlier rand_cal; sensitivity check only.",
+            "crossfit_pooled_ope": crossfit_pooled,
+            "crossfit_paired_ope": crossfit_paired,
+        },
         "policies_rand_ope": policies,
         "paired_rand_ope": paired_ope,
         "crossfit_pooled_ope": crossfit_pooled,
@@ -341,25 +385,34 @@ def run_v13_direct_suite(
         "# v1.3 Main Battle A: Simulator-Free Unbiased Direct Post-Training Report",
         "",
         f"- Mode: `{summary['mode']}` | Eval Users: `{len(eval_users)}` | DM: `histgbdt_crossfit` (OOF R2=`{dm_cal_to_ope.oof_diagnostics['oof_utility_r2']:.4f}`)",
+        f"- Temporal Causality: `cal_strictly_before_eval={temporal_causality['cal_strictly_before_eval']}`, "
+        f"`train_strictly_before_eval={temporal_causality['train_strictly_before_eval']}`, "
+        f"`overlap_cal_eval={temporal_causality['temporal_overlap_ratio_cal_eval']:.4f}`",
         f"- A2 CF-Margin-DPO pairs: train=`{cf_stats['train_pair_count']}`, val=`{cf_stats['val_pair_count']}`, acc=`{cf_stats['cf_dpo_acc']:.3f}`, proxy_sim=`{cf_stats['proxy_simulator_used']}`",
         "",
-        "## Single-Fold `rand_ope` Results (5-Fold Cross-Fit HistGBDT DR)",
-        "| Policy | ESS | item_snips (95% CI) | item_dr (95% CI) | ΔDR vs SFT (95% CI) | Real NDCG@10 | AdRatio | ConsecAds |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "## Primary Causal Result: Single-Fold `rand_cal -> rand_ope` (DR + DM-Free SNIPS/IPS Gate)",
+        "| Policy | ESS | item_snips (95% CI) | item_dr (95% CI) | ΔDR vs SFT (95% CI) | SNIPS==DR? | Real NDCG@10 | AdRatio |",
+        "| --- | ---: | ---: | ---: | ---: | :---: | ---: | ---: |",
     ]
     for arm, res in policies.items():
         iu = res["ope"]["item_utility"]
         sn_ci, dr_ci = iu["ci_95"]["snips"], iu["ci_95"]["dr"]
         ps = paired_ope["sft"].get(arm)
         ps_s = f"{ps['delta_item_dr']:+.4f} [{ps['delta_item_dr_ci_95'][0]:+.3f}, {ps['delta_item_dr_ci_95'][1]:+.3f}]" if ps else "anchor"
+        ag_s = ("Y" if ps["snips_agrees_with_dr"] else "N") if ps else "-"
         lines.append(
             f"| {arm} | {res['ope']['ess']:.1f} | {iu['snips']:.4f} [{sn_ci[0]:.3f}, {sn_ci[1]:.3f}] | "
-            f"{iu['dr']:.4f} [{dr_ci[0]:.3f}, {dr_ci[1]:.3f}] | {ps_s} | {res['ope']['real_test']['ndcg_at_10']:.4f} | "
-            f"{res['ad_ratio']:.3f} | {res['consecutive_ad_violations']} |"
+            f"{iu['dr']:.4f} [{dr_ci[0]:.3f}, {dr_ci[1]:.3f}] | {ps_s} | {ag_s} | {res['ope']['real_test']['ndcg_at_10']:.4f} | "
+            f"{res['ad_ratio']:.3f} |"
         )
+    ud = a1_sft_user_disjoint["pooled_ope"]
     lines.extend([
         "",
-        "## Bidirectional Cross-Fit Pooled OPE (`rand_cal <-> rand_ope`, ~2x ESS)",
+        "## Strict Causal User-Disjoint 2-Fold Cross-Fit (`rand_ope`, `ts > train_max_ts`, 0 User Overlap)",
+        f"- `kl_lcb_rerank_sft`: ESS=`{ud['ess']:.1f}`, item_snips=`{ud['item_snips']:.4f}`, item_dr=`{ud['item_dr']:.4f}` "
+        f"(fold_a_users=`{a1_sft_user_disjoint['num_fold_a_users']}`, fold_b_users=`{a1_sft_user_disjoint['num_fold_b_users']}`, overlap=`{a1_sft_user_disjoint['user_overlap_count']}`)",
+        "",
+        "## Non-Causal Sensitivity Only (`rand_cal <-> rand_ope` Pooled — Look-Ahead Warning)",
         "| Policy | Pooled ESS | Pooled item_snips (95% CI) | Pooled item_dr (95% CI) |",
         "| --- | ---: | ---: | ---: |",
     ])

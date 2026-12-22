@@ -151,13 +151,14 @@ class IndependentDirectRewardModel:
         self.item_is_ad = np.ascontiguousarray(item_is_ad, dtype=np.int64)
         self.top_k = max(1, int(top_k))
         self.utility_weights = dict(utility_weights or DEFAULT_UTILITY_WEIGHTS)
+        src_low = str(source_split).lower()
         self.provenance: Dict[str, Any] = {
             "model_family": "ridge_linear_independent",
             "source_split": str(source_split),
             "num_fit_rows": int(num_fit_rows),
             "proxy_simulator_reused": False,
-            "rand_ope_touched": False,
-            "test_touched": False,
+            "rand_ope_touched": bool("rand_ope" in src_low),
+            "test_touched": bool("test" in src_low),
         }
 
     def _featurize(self, u_ids: np.ndarray, i_ids: np.ndarray) -> np.ndarray:
@@ -294,6 +295,7 @@ class HistGBDTCrossFitDirectModel:
         self.top_k = max(1, int(top_k))
         self.utility_weights = dict(utility_weights or DEFAULT_UTILITY_WEIGHTS)
         self.oof_diagnostics = dict(oof_diagnostics or {})
+        src_low = str(source_split).lower()
         self.provenance: Dict[str, Any] = {
             "model_family": "histgbdt_crossfit",
             "source_split": str(source_split),
@@ -303,8 +305,8 @@ class HistGBDTCrossFitDirectModel:
             "oof_utility_r2": float(self.oof_diagnostics.get("oof_utility_r2", 0.0)),
             "oof_residual_std": float(self.oof_diagnostics.get("oof_residual_std", 0.0)),
             "proxy_simulator_reused": False,
-            "rand_ope_touched": False,
-            "test_touched": False,
+            "rand_ope_touched": bool("rand_ope" in src_low),
+            "test_touched": bool("test" in src_low),
         }
 
     def _featurize(self, u_ids: np.ndarray, i_ids: np.ndarray, fold_idx: int) -> np.ndarray:
@@ -1019,12 +1021,13 @@ def compute_paired_ope_comparison(
             else np.zeros(1)
         )
         pt_dr_item = float(np.mean(dr_a - dr_b))
+        pt_ips_item = float(np.mean((w_a - w_b) * slot_utils))
         sn_a = float(np.sum(w_a * slot_utils) / np.sum(w_a)) if np.sum(w_a) > 1e-12 else 0.0
         sn_b = float(np.sum(w_b * slot_utils) / np.sum(w_b)) if np.sum(w_b) > 1e-12 else 0.0
         pt_snips_item = sn_a - sn_b
     else:
         d_dr_item, d_snips_item = np.zeros(1), np.zeros(1)
-        pt_dr_item, pt_snips_item = 0.0, 0.0
+        pt_dr_item, pt_ips_item, pt_snips_item = 0.0, 0.0, 0.0
 
     # Paired real-test NDCG@K & Recall@K diff on identical test users
     d_ndcg_pt, d_ndcg_ci = 0.0, [0.0, 0.0]
@@ -1070,6 +1073,7 @@ def compute_paired_ope_comparison(
         "delta_slate_dr_ci_95": dr_ci_slate,
         "delta_item_snips": round(pt_snips_item, 6),
         "delta_item_snips_ci_95": sn_ci_item,
+        "delta_item_ips": round(pt_ips_item, 6),
         "delta_slate_snips": round(pt_snips_item * k, 6),
         "delta_slate_snips_ci_95": sn_ci_slate,
         "delta_ndcg_at_10": round(d_ndcg_pt, 6),
@@ -1078,6 +1082,13 @@ def compute_paired_ope_comparison(
         "delta_recall_at_10_ci_95": d_rec_ci,
         "dr_sig_drop": bool(ess_valid and dr_ci_item[1] < 0.0),
         "dr_sig_gain": bool(ess_valid and dr_ci_item[0] > 0.0),
+        "snips_agrees_with_dr": bool(
+            (pt_dr_item > 0.0 and pt_snips_item > 0.0 and pt_ips_item > 0.0)
+            or (pt_dr_item < 0.0 and pt_snips_item < 0.0 and pt_ips_item < 0.0)
+        ),
+        "strict_dm_free_gain_passed": bool(
+            ess_valid and dr_ci_item[0] > 0.0 and pt_snips_item > 0.0 and pt_ips_item > 0.0
+        ),
         "ndcg_sig_drop": bool(d_ndcg_ci[1] < 0.0),
     }
 
