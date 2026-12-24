@@ -168,6 +168,9 @@ def _decode_branch_batched_users(
     temperature: float,
     device: torch.device,
     batch_user_features: Optional[torch.Tensor] = None,
+    renormalize_masked_log_softmax: bool = False,
+    renorm_start_step: int = 1,
+    fine_temperature: float = 1.0,
 ) -> List[List[Tuple[int, float]]]:
     """Vectorized multi-user KV-cached Trie beam search with GPU-side masking and zero inner syncs."""
     bsz = batch_kvs[0][0].shape[0]
@@ -198,8 +201,17 @@ def _decode_branch_batched_users(
                 valid_mask, next_node, leaf_item = trie.get_transition_tables(vocab_size, device)
                 cur_nodes = next_node[0, first_token].long().view(1, 1).expand(bsz, 1)
 
-            log_probs = F.log_softmax(next_logits, dim=-1).view(bsz, cur_k, vocab_size)
             step_mask = valid_mask[cur_nodes]  # (B, cur_k, V)
+            if renormalize_masked_log_softmax and step >= int(renorm_start_step):
+                logits_view = next_logits.view(bsz, cur_k, vocab_size)
+                if float(fine_temperature) != 1.0:
+                    logits_view = logits_view / max(float(fine_temperature), 1e-5)
+                has_valid = step_mask.any(dim=-1, keepdim=True)
+                masked_logits = logits_view.masked_fill(~step_mask, float("-inf"))
+                safe_logits = torch.where(has_valid, masked_logits, torch.zeros_like(masked_logits))
+                log_probs = F.log_softmax(safe_logits, dim=-1)
+            else:
+                log_probs = F.log_softmax(next_logits, dim=-1).view(bsz, cur_k, vocab_size)
             cand_scores = (cur_scores.unsqueeze(-1) + log_probs).masked_fill(~step_mask, float("-inf"))
             flat_scores = cand_scores.view(bsz, cur_k * vocab_size)
 
@@ -251,6 +263,9 @@ def _decode_branch_cached(
     beam_size: int,
     temperature: float,
     device: torch.device,
+    renormalize_masked_log_softmax: bool = False,
+    renorm_start_step: int = 1,
+    fine_temperature: float = 1.0,
 ) -> List[Tuple[int, float]]:
     """KV-cached beam search constrained to Trie paths starting with `first_token`."""
     return _decode_branch_batched_users(
@@ -262,6 +277,9 @@ def _decode_branch_cached(
         beam_size=beam_size,
         temperature=temperature,
         device=device,
+        renormalize_masked_log_softmax=renormalize_masked_log_softmax,
+        renorm_start_step=renorm_start_step,
+        fine_temperature=fine_temperature,
     )[0]
 
 
@@ -671,6 +689,9 @@ def trie_constrained_mix_decode(
     slot_mode: Optional[str] = None,
     ad_ratio_max: float = 0.20,
     ad_logit_bias: float = 0.0,
+    renormalize_masked_log_softmax: bool = False,
+    renorm_start_step: int = 1,
+    fine_temperature: float = 1.0,
 ) -> List[int]:
     """Decode Top-K mix-ranked slate (organic + ad) using shared KV-cache prefill."""
     model.eval()
@@ -721,6 +742,9 @@ def trie_constrained_mix_decode(
         temperature=temperature,
         device=dev,
         batch_user_features=decode_uf,
+        renormalize_masked_log_softmax=renormalize_masked_log_softmax,
+        renorm_start_step=renorm_start_step,
+        fine_temperature=fine_temperature,
     )[0]
     ad_cands = _decode_branch_batched_users(
         model=model,
@@ -732,6 +756,9 @@ def trie_constrained_mix_decode(
         temperature=temperature,
         device=dev,
         batch_user_features=decode_uf,
+        renormalize_masked_log_softmax=renormalize_masked_log_softmax,
+        renorm_start_step=renorm_start_step,
+        fine_temperature=fine_temperature,
     )[0]
 
     return _interleave_mix_slate(
@@ -768,6 +795,9 @@ def trie_constrained_mix_decode_batch(
     slot_mode: Optional[str] = None,
     ad_ratio_max: float = 0.20,
     ad_logit_bias: float = 0.0,
+    renormalize_masked_log_softmax: bool = False,
+    renorm_start_step: int = 1,
+    fine_temperature: float = 1.0,
 ) -> Dict[int, List[int]]:
     """Batch-prefill and vectorized multi-user KV-cached Trie beam search grouped by context length."""
     model.eval()
@@ -853,6 +883,9 @@ def trie_constrained_mix_decode_batch(
                     temperature=temperature,
                     device=dev,
                     batch_user_features=sub_uf,
+                    renormalize_masked_log_softmax=renormalize_masked_log_softmax,
+                    renorm_start_step=renorm_start_step,
+                    fine_temperature=fine_temperature,
                 )
                 ad_cands_batch = _decode_branch_batched_users(
                     model=model,
@@ -864,6 +897,9 @@ def trie_constrained_mix_decode_batch(
                     temperature=temperature,
                     device=dev,
                     batch_user_features=sub_uf,
+                    renormalize_masked_log_softmax=renormalize_masked_log_softmax,
+                    renorm_start_step=renorm_start_step,
+                    fine_temperature=fine_temperature,
                 )
                 for (uid, _ctx), org_cands, ad_cands in zip(sub_chunk, org_cands_batch, ad_cands_batch):
                     results[uid] = _interleave_mix_slate(

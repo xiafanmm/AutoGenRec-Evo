@@ -48,6 +48,7 @@ def extract_policy_candidate_beams(
     max_decode_beams: int = 1024,
     user_features: Optional[np.ndarray] = None,
     user_feedback_contexts: Optional[Mapping[int, Sequence[int]]] = None,
+    renormalize_masked_log_softmax: bool = False,
 ) -> Dict[int, Dict[str, List[Tuple[int, float]]]]:
     """Extract top-M organic & ad candidate beams (item_id, log_pi0) from base generative policy."""
     model.eval()
@@ -96,10 +97,12 @@ def extract_policy_candidate_beams(
                 sub_kvs = batch_kvs if (d0 == 0 and d1 == len(chunk)) else [(k[d0:d1], v[d0:d1]) for k, v in batch_kvs]
                 sub_uf = batch_uf[d0:d1] if batch_uf is not None else None
                 org_b = _decode_branch_batched_users(
-                    model, sub_kvs, trie, ORG_TOKEN_ID, tokens_per_item, eff_beam, temperature, dev, sub_uf
+                    model, sub_kvs, trie, ORG_TOKEN_ID, tokens_per_item, eff_beam, temperature, dev, sub_uf,
+                    renormalize_masked_log_softmax=renormalize_masked_log_softmax,
                 )
                 ad_b = _decode_branch_batched_users(
-                    model, sub_kvs, trie, AD_TOKEN_ID, tokens_per_item, eff_beam, temperature, dev, sub_uf
+                    model, sub_kvs, trie, AD_TOKEN_ID, tokens_per_item, eff_beam, temperature, dev, sub_uf,
+                    renormalize_masked_log_softmax=renormalize_masked_log_softmax,
                 )
                 for (uid, _), oc, ac in zip(sub_chunk, org_b, ad_b):
                     beams[uid] = {"org": oc, "ad": ac}
