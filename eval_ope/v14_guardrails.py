@@ -66,11 +66,10 @@ def compute_permgain(
     eff_perms = max(1, int(n_perms))
     n_u = len(users)
     for _ in range(eff_perms):
-        perm = rng.permutation(n_u)
-        # Ensure derangement (no user maps to itself when n_u >= 2)
-        same = np.flatnonzero(perm == np.arange(n_u))
-        if same.size > 0:
-            perm = np.roll(perm, 1)
+        # Guaranteed strict derangement (0 fixed points for all n_u >= 2): random single-cycle permutation
+        order = rng.permutation(n_u)
+        perm = np.empty(n_u, dtype=np.int64)
+        perm[order] = np.roll(order, -1)
         perm_recs = {users[idx]: slates_list[int(perm[idx])] for idx in range(n_u)}
         _, dr_p = _policy_row_weights_and_dr(perm_recs, u_arr, i_arr, props, utils, k, direct_model)
         dr_perm_acc += dr_p

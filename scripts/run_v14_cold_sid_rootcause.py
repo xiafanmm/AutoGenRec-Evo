@@ -135,6 +135,7 @@ def _run_p0_cold_bisection_baselines(
     from sklearn.ensemble import HistGradientBoostingRegressor
 
     unif_mean = 0.0
+    unif_ad_aligned = 0.0
     if len(cold_ope_df) > 0:
         u_vals = compute_item_slot_utility(
             cold_ope_df["play_time"].to_numpy(dtype=np.float64),
@@ -143,6 +144,11 @@ def _run_p0_cold_bisection_baselines(
             top_k=top_k, utility_weights=uw,
         )
         unif_mean = float(np.mean(u_vals))
+        ad_col = cold_ope_df["is_ad"].to_numpy(dtype=np.int64) if "is_ad" in cold_ope_df.columns else items_df["is_ad"].to_numpy(dtype=np.int64)[cold_ope_df["item_id"].to_numpy(dtype=np.int64)]
+        org_m = float(np.mean(u_vals[ad_col == 0])) if np.any(ad_col == 0) else unif_mean
+        ad_m = float(np.mean(u_vals[ad_col == 1])) if np.any(ad_col == 1) else unif_mean
+        ad_w = float(target_ads) / float(max(1, top_k))
+        unif_ad_aligned = (1.0 - ad_w) * org_m + ad_w * ad_m
 
     # Fit content_gbdt strictly on WARM items' rand_cal utility (zero cold interaction touch!)
     warm_set = set(int(x) for x in warm_ids.tolist())
@@ -170,6 +176,7 @@ def _run_p0_cold_bisection_baselines(
     )
     return {
         "uniform_random_cold_utility": round(unif_mean, 6),
+        "uniform_random_cold_ad_aligned_utility": round(unif_ad_aligned, 6),
         "content_gbdt_cold_dr": float(content_ev["item_dr"]),
         "content_gbdt_cold_snips": float(content_ev["item_snips"]),
         "content_gbdt_cold_ess": float(content_ev["ess"]),
@@ -192,8 +199,10 @@ def run_v14_cold_sid_suite(
     out_dir: Path,
     smoke: bool = False,
     fast_gate_only: bool = False,
+    skip_collision_gate: bool = False,
     cold_ratio: float = 0.30,
     max_collision_rate: float = 0.05,
+    renormalize_masked_log_softmax: bool = True,
     renorm_start_step: int = 1,
     fine_temperature: float = 1.0,
     n_bootstrap: int = 200,
@@ -286,10 +295,11 @@ def run_v14_cold_sid_suite(
     raw_coll = float(rq_stats["raw_collision_rate"])
     coll_gate_passed = bool(raw_coll < float(max_collision_rate))
 
-    if fast_gate_only and not coll_gate_passed:
+    # W2 fix: enforce pre-SFT collision gate in BOTH default & fast_gate_only modes unless skipped
+    if (not coll_gate_passed) and (not skip_collision_gate):
         summary = {
             "version": "v1.4-track-b-plus", "mode": "smoke" if smoke else "kuairand",
-            "seed": seed, "device": str(device), "fast_gate_only": True,
+            "seed": seed, "device": str(device), "fast_gate_only": bool(fast_gate_only),
             "early_stop_signal": "EARLY_STOPPED_COLLISION_GATE",
             "collision_gate": {
                 "raw_collision_rate": raw_coll, "max_collision_rate": float(max_collision_rate),
@@ -341,14 +351,15 @@ def run_v14_cold_sid_suite(
 
     results_by_subset: Dict[str, Any] = {}
     paired_sid_vs_rid: Dict[str, Any] = {}
-    trie_renorm_ablation: Dict[str, Any] = {}
+    trie_renorm_ablation: Dict[str, Any] = {"by_arm": {}}
 
     for sub_name, sub_items, sub_ope, sub_test in subset_defs:
         recs_sub: Dict[str, Dict[int, List[int]]] = {}
         eval_sub: Dict[str, Any] = {}
         for arm_name, pack in arm_models.items():
             trie = _build_subset_trie(pack["sid"], sub_items)
-            use_renorm = bool(arm_name == "v14_letter_sid")
+            # B4 fix: BOTH v14_letter_sid and random_id_ablation MUST use identical Trie renorm setting!
+            use_renorm = bool(renormalize_masked_log_softmax)
             recs = _decode_trie(
                 pack["model"], pack["cfg"], trie, int(pack["sid"]["tokens_per_item"]),
                 eval_users, pack["hist"], pack["fb"], user_features, device,
@@ -364,26 +375,35 @@ def run_v14_cold_sid_suite(
                 "ope": ev, "renormalize_masked_log_softmax": use_renorm,
                 "rqvae_raw_collision_rate": float(pack["rq"].get("raw_collision_rate", 0.0)),
             }
-            if sub_name == "cold_30" and arm_name == "v14_letter_sid":
-                recs_unrenorm = _decode_trie(
+            if sub_name == "cold_30":
+                recs_alt = _decode_trie(
                     pack["model"], pack["cfg"], trie, int(pack["sid"]["tokens_per_item"]),
                     eval_users, pack["hist"], pack["fb"], user_features, device,
-                    renormalize_masked_log_softmax=False,
+                    renormalize_masked_log_softmax=not use_renorm,
+                    renorm_start_step=renorm_start_step, fine_temperature=fine_temperature,
                 )
-                ev_un = evaluate_policy_unbiased_ope(
-                    recs_unrenorm, sub_ope, test_df=sub_test, direct_model=dm_gbdt,
+                recs_true, recs_false = (recs, recs_alt) if use_renorm else (recs_alt, recs)
+                ev_t = ev if use_renorm else evaluate_policy_unbiased_ope(
+                    recs_true, sub_ope, test_df=sub_test, direct_model=dm_gbdt,
                     top_k=top_k, utility_weights=uw, n_bootstrap=n_bootstrap, seed=seed, min_ess=min_ess,
                 )
+                ev_f = evaluate_policy_unbiased_ope(
+                    recs_false, sub_ope, test_df=sub_test, direct_model=dm_gbdt,
+                    top_k=top_k, utility_weights=uw, n_bootstrap=n_bootstrap, seed=seed, min_ess=min_ess,
+                ) if use_renorm else ev
                 p_ren = compute_paired_ope_comparison(
-                    recs, recs_unrenorm, sub_ope, test_df=sub_test, direct_model=dm_gbdt,
+                    recs_true, recs_false, sub_ope, test_df=sub_test, direct_model=dm_gbdt,
                     top_k=top_k, utility_weights=uw, n_bootstrap=n_bootstrap, min_ess=min_ess, seed=seed,
                 )
-                trie_renorm_ablation = {
-                    "renorm_true_dr": float(ev["item_dr"]),
-                    "renorm_false_dr": float(ev_un["item_dr"]),
+                ab_entry = {
+                    "renorm_true_dr": float(ev_t["item_dr"]),
+                    "renorm_false_dr": float(ev_f["item_dr"]),
                     "delta_dr_renorm_minus_unrenorm": float(p_ren["delta_item_dr"]),
                     "delta_dr_ci_95": p_ren["delta_item_dr_ci_95"],
                 }
+                trie_renorm_ablation["by_arm"][arm_name] = ab_entry
+                if arm_name == "v14_letter_sid":
+                    trie_renorm_ablation.update(ab_entry)
 
         paired_sid_vs_rid[sub_name] = compute_paired_ope_comparison(
             recs_sub["v14_letter_sid"], recs_sub["random_id_ablation"],
@@ -458,6 +478,7 @@ def main() -> None:
     parser.add_argument("--config", type=str, default=None)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--fast-gate-only", action="store_true")
+    parser.add_argument("--skip-collision-gate", action="store_true")
     parser.add_argument("--output-dir", type=str, default=None)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--cold-ratio", type=float, default=0.30)
@@ -477,6 +498,7 @@ def main() -> None:
         cfg = _prepare_smoke_cfg(cfg, out_dir)
     run_v14_cold_sid_suite(
         cfg=cfg, out_dir=out_dir, smoke=bool(args.smoke), fast_gate_only=bool(args.fast_gate_only),
+        skip_collision_gate=bool(args.skip_collision_gate),
         cold_ratio=float(args.cold_ratio), max_collision_rate=float(args.max_collision_rate),
         renorm_start_step=int(args.renorm_start_step), fine_temperature=float(args.fine_temperature),
         n_bootstrap=int(args.n_bootstrap), min_ess=float(args.min_ess),

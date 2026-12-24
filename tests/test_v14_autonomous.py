@@ -263,6 +263,8 @@ def test_v14_early_stop_gates_p1_kill_rule_and_collision(tmp_path: Path) -> None
     )
     assert sum_p1["p0_p1_gate"]["early_stop_signal"] == "EARLY_STOPPED_P1"
     assert sum_p1["early_stop_signal"] == "EARLY_STOPPED_P1"
+    assert sum_p1["audit_flags"]["rand_ope_touch_count"] == 0
+    assert sum_p1["policies_rand_ope"] == {}
     assert sum_p1["distillation"]["distilled"] is False
 
     # 2. Track A+ EARLY_STOP_KILL_RULE_TRIGGERED (P1 passes via min_delta_r2=-1.0, but DR < 999.0 kills distill)
@@ -306,10 +308,14 @@ def test_v14_smoke_cli_end_to_end(tmp_path: Path) -> None:
     assert sa["audit_flags"]["post_train_filter_applied"] is True
     assert sa["audit_flags"]["rand_ope_touched"] is False
     assert sa["audit_flags"]["test_touched"] is False
-    assert sa["early_stop_signal"] == "PASSED"
+    assert sa["pre_distill_gate"]["passed"] is True
+    assert sa["pre_distill_gate"]["rand_ope_touched"] is False
     assert sa["distillation"]["distilled"] is True
     assert "v14_personalized_kl_lcb" in sa["policies_rand_ope"]
     assert "v14_agen_distilled" in sa["policies_rand_ope"]
+    # Final confirmation gate strictly enforces strict_dm_free_gain_passed
+    dm_ok = sa["kill_rule_check"]["strict_dm_free_gain_passed"]
+    assert sa["early_stop_signal"] == ("PASSED" if dm_ok else "EARLY_STOP_KILL_RULE_TRIGGERED")
     assert sa["policies_rand_ope"]["v14_personalized_kl_lcb"]["ad_ratio"] == pytest.approx(0.20)
     assert sa["policies_rand_ope"]["v14_personalized_kl_lcb"]["consecutive_ad_violations"] == 0
     assert (a_dir / "v14_personalized_kl_lcb_report.md").exists()
@@ -328,6 +334,157 @@ def test_v14_smoke_cli_end_to_end(tmp_path: Path) -> None:
     sb = load_json(b_dir / "v14_cold_sid_rootcause_summary.json")
     assert sb["feature_diagnostics"]["cold_interactions_leaked"] == 0
     assert sb["early_stop_signal"] in ("PASSED_COLD_FAST_GATE", "EARLY_STOPPED_COLD_SEED_NEGATIVE")
+    assert "uniform_random_cold_ad_aligned_utility" in sb["p0_bisection_baselines"]
     assert "renorm_true_dr" in sb["trie_renorm_ablation"]
-    assert "cold_30" in sb["subsets"] and "v14_letter_sid" in sb["subsets"]["cold_30"]
+    assert set(sb["trie_renorm_ablation"]["by_arm"].keys()) == {"v14_letter_sid", "random_id_ablation"}
+    # B4: BOTH arms must use identical Trie renormalization in the main cold_30 comparison
+    assert sb["subsets"]["cold_30"]["v14_letter_sid"]["renormalize_masked_log_softmax"] is True
+    assert sb["subsets"]["cold_30"]["random_id_ablation"]["renormalize_masked_log_softmax"] is True
     assert (b_dir / "v14_cold_sid_rootcause_report.md").exists()
+
+
+def test_b1_beam_vs_teacher_forcing_conditional_logprob_alignment() -> None:
+    """B1 regression: beam scores and teacher-forcing conditional logprobs must match (< 1e-4)."""
+    from models.genrec.model import GenRecDecoder
+    from models.rqvae.train_rqvae import BOS_TOKEN_ID, PAD_TOKEN_ID, assign_semantic_ids
+    from posttrain.unbiased_direct import extract_policy_candidate_beams
+    from posttrain.v14_personalized import score_conditional_item_logprobs
+
+    torch.manual_seed(42)
+    rng = np.random.default_rng(17)
+    num_items = 40
+    codes = rng.integers(0, 8, size=(num_items, 3))
+    vtypes = ["AD" if i < 10 else "NORMAL" for i in range(num_items)]
+    sid_payload, _ = assign_semantic_ids(codes, vtypes, codebook_size=8)
+    trie = SemanticIDTrie.from_sid_payload(sid_payload)
+    tpi = int(sid_payload["tokens_per_item"])
+
+    uf = rng.normal(0.0, 1.0, size=(4, 8)).astype(np.float32)
+    model = GenRecDecoder(
+        vocab_size=int(sid_payload["vocab_size"]), d_model=32, n_heads=4, n_layers=2,
+        d_ff=64, max_seq_len=64, dropout=0.0, pad_token_id=PAD_TOKEN_ID,
+        user_feat_dim=8, use_pepnet_gate=True, use_dual_feedback_tokens=True,
+    ).eval()
+
+    u_ctx = {
+        0: [BOS_TOKEN_ID] + sid_payload["items"]["12"]["token_ids"],
+        1: [BOS_TOKEN_ID] + sid_payload["items"]["15"]["token_ids"] + sid_payload["items"]["2"]["token_ids"],
+    }
+    fb_ctx = {
+        0: [0] + [1] * tpi,
+        1: [0] + [1] * tpi + [2] * tpi,
+    }
+    for temp in (1.0, 0.7):
+        beams = extract_policy_candidate_beams(
+            model, u_ctx, trie, beam_size=12, tokens_per_item=tpi, temperature=temp,
+            device=torch.device("cpu"), user_features=uf, user_feedback_contexts=fb_ctx,
+        )
+        for uid in (0, 1):
+            for branch in ("org", "ad"):
+                cands = beams[uid][branch]
+                assert len(cands) > 0
+                toks = [sid_payload["items"][str(iid)]["token_ids"] for iid, _ in cands]
+                tf_scores = score_conditional_item_logprobs(
+                    model, [u_ctx[uid]], [toks], torch.device("cpu"), tokens_per_item=tpi,
+                    temperature=temp, user_features_list=[uf[uid]], feedback_contexts_list=[fb_ctx[uid]],
+                )[0].detach().cpu().numpy()
+                beam_scores = np.array([sc for _, sc in cands], dtype=np.float64)
+                max_diff = float(np.max(np.abs(tf_scores - beam_scores)))
+                assert max_diff < 1e-4, f"B1 mismatch (temp={temp}, branch={branch}): max_diff={max_diff}"
+
+
+def test_b2_agen_distillation_preserves_high_value_expanded_candidates() -> None:
+    """B2 regression: distiller must score full C_u BEFORE selecting top-M, keeping high-LCB expanded items."""
+    from models.genrec.model import GenRecDecoder
+    from models.rqvae.train_rqvae import BOS_TOKEN_ID, PAD_TOKEN_ID, assign_semantic_ids
+    from posttrain.v14_personalized import OnSupportListwiseDistiller
+
+    rng = np.random.default_rng(23)
+    num_items = 24
+    codes = rng.integers(0, 8, size=(num_items, 3))
+    vtypes = ["AD" if i < 4 else "NORMAL" for i in range(num_items)]
+    sid_payload, _ = assign_semantic_ids(codes, vtypes, codebook_size=8)
+    tpi = int(sid_payload["tokens_per_item"])
+    model = GenRecDecoder(
+        vocab_size=int(sid_payload["vocab_size"]), d_model=24, n_heads=2, n_layers=1,
+        d_ff=48, max_seq_len=48, pad_token_id=PAD_TOKEN_ID,
+    )
+
+    # Items 4..19 are base beams (low utility 0.0), items 20..23 are appended expanded items (high utility +15.0)
+    class _MockReranker:
+        def predict_lcb_and_aux(self, u_arr: np.ndarray, i_arr: np.ndarray, alpha: float = 0.5, oof_mode: bool = False):
+            util = np.where(i_arr >= 20, 15.0, 0.0).astype(np.float64)
+            z = np.zeros_like(util)
+            return util, util, z, z
+
+    cands = {0: {"org": [(i, -2.0 - 0.01 * i) for i in range(4, 24)], "ad": [(i, -2.0) for i in range(4)]}}
+    u_ctx = {0: [BOS_TOKEN_ID] + sid_payload["items"]["4"]["token_ids"]}
+    distiller = OnSupportListwiseDistiller(model, sid_payload["items"], device=torch.device("cpu"), tokens_per_item=tpi)
+    stats = distiller.distill(
+        _MockReranker(), cands, u_ctx, beta_org=0.5, beta_ad=0.5,
+        max_cands_per_branch=8, epochs=1, batch_size=2, lr=1e-3, seed=42,
+    )
+    assert stats["distilled"] is True
+    assert stats["kept_from_beyond_prefix_count"] >= 4, (
+        f"B2 failed: high-utility expanded candidates beyond prefix were dropped ({stats})"
+    )
+
+
+def test_b3_oof_std_zero_infold_leakage_and_w1_w2_fixes(tmp_path: Path) -> None:
+    """B3 regression: OOF mean_u, std_u & lcb must have exact 0.0 sensitivity to target users' rand_cal labels."""
+    from scripts.run_v14_cold_sid_rootcause import _prepare_smoke_cfg as _prep_b, run_v14_cold_sid_suite
+
+    data_dir = _make_smoke_data(tmp_path, seed=19)
+    items_df = pd.read_csv(data_dir / "items.csv")
+    train_df = pd.read_csv(data_dir / "train_interactions.csv")
+    rand_cal_df = pd.read_csv(data_dir / "rand_cal_interactions.csv")
+    uf = np.load(data_dir / "user_features.npy")
+    itf = np.load(data_dir / "item_features.npy")
+    is_ad = items_df["is_ad"].to_numpy(dtype=np.int64)
+
+    inter = TrainOnlyInteractionFeaturizer(len(uf), len(items_df), itf, svd_dim=12, seed=42)
+    inter_p = inter.fit(train_df, items_df=items_df)
+
+    rr_clean = PersonalizedKLLCBReranker(uf, itf, is_ad, inter, n_folds=3, n_boot_per_fold=3, max_iter=15, seed=42)
+    rr_clean.fit(rand_cal_df, train_max_ts=inter_p["train_max_ts"], source_split="rand_cal", n_bootstrap=20)
+    fold0_users = sorted(u for u, f in rr_clean.oof_user_fold_map.items() if f == 0)
+    assert len(fold0_users) >= 3
+
+    # Corrupt ONLY fold-0 users' reward labels in rand_cal_df -> fold-0 OOF mean_u, std_u & lcb must change by 0.0!
+    cal_mut = rand_cal_df.copy()
+    mask_f0 = cal_mut["user_id"].isin(set(fold0_users))
+    cal_mut.loc[mask_f0, "play_time"] = 5000.0
+    cal_mut.loc[mask_f0, "click"] = 1
+    rr_mut = PersonalizedKLLCBReranker(uf, itf, is_ad, inter, n_folds=3, n_boot_per_fold=3, max_iter=15, seed=42)
+    rr_mut.fit(cal_mut, train_max_ts=inter_p["train_max_ts"], source_split="rand_cal", n_bootstrap=20)
+
+    u_q = np.array(fold0_users[:8], dtype=np.int64)
+    i_q = np.arange(len(u_q), dtype=np.int64)
+    lcb_c, mean_c, clk_c, hte_c = rr_clean.predict_lcb_and_aux(u_q, i_q, alpha=0.5, oof_mode=True)
+    lcb_m, mean_m, clk_m, hte_m = rr_mut.predict_lcb_and_aux(u_q, i_q, alpha=0.5, oof_mode=True)
+    std_c = (mean_c - lcb_c) / 0.5
+    std_m = (mean_m - lcb_m) / 0.5
+    assert float(np.max(np.abs(mean_c - mean_m))) == 0.0
+    assert float(np.max(np.abs(std_c - std_m))) == 0.0
+    assert float(np.max(np.abs(lcb_c - lcb_m))) == 0.0
+    assert float(np.max(np.abs(clk_c - clk_m))) == 0.0
+    assert float(np.max(np.abs(hte_c - hte_m))) == 0.0
+
+    # W1 regression: strict derangement guarantees 0 fixed points across 200 draws
+    rng = np.random.default_rng(7)
+    n_u = 20
+    for _ in range(200):
+        order = rng.permutation(n_u)
+        perm = np.empty(n_u, dtype=np.int64)
+        perm[order] = np.roll(order, -1)
+        assert not np.any(perm == np.arange(n_u))
+
+    # W2 regression: default mode (fast_gate_only=False) also intercepts high collision rate BEFORE SFT
+    base_cfg = load_config("configs/p1_smoke.yaml")
+    dir_w2 = tmp_path / "w2_default_coll"
+    cfg_b = _prep_b(base_cfg, dir_w2)
+    sum_w2 = run_v14_cold_sid_suite(
+        cfg_b, dir_w2, smoke=True, fast_gate_only=False, max_collision_rate=-0.01, n_bootstrap=20, min_ess=1.0,
+    )
+    assert sum_w2["early_stop_signal"] == "EARLY_STOPPED_COLLISION_GATE"
+    assert sum_w2["subsets"] == {}
