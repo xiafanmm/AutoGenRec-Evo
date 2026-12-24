@@ -271,6 +271,18 @@ def _within_user_kendall_gain(
     }
 
 
+def filter_post_train_cal_df(
+    rand_cal_df: pd.DataFrame, train_max_ts: Optional[int]
+) -> Tuple[pd.DataFrame, bool]:
+    """Consistently filter `rand_cal_df` to rows strictly after `train_max_ts` (W3)."""
+    df = _normalize_ope_dataframe(rand_cal_df)
+    if train_max_ts is not None and "timestamp" in df.columns and len(df) > 0:
+        post_df = df[df["timestamp"] > int(train_max_ts)].reset_index(drop=True)
+        if len(post_df) >= 20:
+            return post_df, True
+    return df, False
+
+
 class PersonalizedKLLCBReranker:
     """v1.4 Contextual `A_LCB(u, i)` model with `u x i` interaction features & P0/P1 OOF gate."""
 
@@ -283,6 +295,7 @@ class PersonalizedKLLCBReranker:
         top_k: int = 10,
         utility_weights: Optional[Mapping[str, float]] = None,
         n_folds: int = 5,
+        n_boot_per_fold: int = 3,
         max_iter: int = 60,
         max_depth: int = 5,
         min_samples_leaf: int = 20,
@@ -298,6 +311,7 @@ class PersonalizedKLLCBReranker:
         self.top_k = max(1, int(top_k))
         self.utility_weights = dict(utility_weights or DEFAULT_UTILITY_WEIGHTS)
         self.n_folds = max(2, int(n_folds))
+        self.n_boot_per_fold = max(2, int(n_boot_per_fold))
         self.max_iter = int(max_iter)
         self.max_depth = int(max_depth)
         self.min_samples_leaf = int(min_samples_leaf)
@@ -312,6 +326,7 @@ class PersonalizedKLLCBReranker:
         self.active_i = i_act if i_act.size > 0 else np.array([0], dtype=np.int64)
 
         self.fold_util_models: List[Any] = []
+        self.fold_boot_util_models: List[List[Any]] = []
         self.fold_click_models: List[Any] = []
         self.fold_hate_models: List[Any] = []
         self.fold_item_eb: List[np.ndarray] = []
@@ -367,16 +382,9 @@ class PersonalizedKLLCBReranker:
         from sklearn.ensemble import HistGradientBoostingRegressor
         from sklearn.metrics import roc_auc_score
 
-        df = _normalize_ope_dataframe(rand_cal_df)
+        df, post_train_filter_applied = filter_post_train_cal_df(rand_cal_df, train_max_ts)
         if len(df) == 0:
             raise ValueError("Cannot fit PersonalizedKLLCBReranker on empty rand_cal DataFrame.")
-
-        post_train_filter_applied = False
-        if train_max_ts is not None and "timestamp" in df.columns:
-            post_df = df[df["timestamp"] > int(train_max_ts)].reset_index(drop=True)
-            if len(post_df) >= 20:
-                df = post_df
-                post_train_filter_applied = True
 
         # Causal H2 survival indicator strictly inside rand_cal second half
         if "timestamp" in df.columns and len(df) >= 10:
@@ -413,7 +421,8 @@ class PersonalizedKLLCBReranker:
         eff_leaf = max(2, min(self.min_samples_leaf, max(2, len(df) // (eff_k * 4))))
         eff_bdim = min(self.bilinear_dim, int(self.inter.user_svd.shape[1]), int(self.inter.item_svd.shape[1]))
 
-        self.fold_util_models, self.fold_click_models, self.fold_hate_models = [], [], []
+        self.fold_util_models, self.fold_boot_util_models = [], []
+        self.fold_click_models, self.fold_hate_models = [], []
         self.fold_item_eb, self.fold_user_eb, self.fold_bilinear_w = [], [], []
         oof_pers = np.zeros(len(df), dtype=np.float64)
         oof_base = np.zeros(len(df), dtype=np.float64)
@@ -468,6 +477,19 @@ class PersonalizedKLLCBReranker:
             self.fold_util_models.append(reg_p)
             self.fold_click_models.append(reg_c)
             self.fold_hate_models.append(reg_h)
+
+            # B3 fix: fold-local bootstrap ensemble strictly on tr_idx (zero va_idx user rows!)
+            boot_models_f: List[Any] = [reg_p]
+            b_rng = np.random.default_rng(self.seed + 997 * f)
+            for b_idx in range(1, self.n_boot_per_fold):
+                b_sel = b_rng.choice(len(tr_idx), size=len(tr_idx), replace=True)
+                reg_bm = HistGradientBoostingRegressor(
+                    max_iter=max(15, int(self.max_iter * 0.75)), max_depth=self.max_depth,
+                    min_samples_leaf=eff_leaf, l2_regularization=self.l2_regularization,
+                    learning_rate=0.06, random_state=self.seed + 31 * f + 7 * b_idx,
+                ).fit(x_tr_p[b_sel], util[tr_idx[b_sel]])
+                boot_models_f.append(reg_bm)
+            self.fold_boot_util_models.append(boot_models_f)
 
         var = float(np.var(util))
         mse_p = float(np.mean((util - oof_pers) ** 2))
@@ -527,32 +549,53 @@ class PersonalizedKLLCBReranker:
             return z, z, z, z
 
         k = len(self.fold_util_models)
-        u_preds = np.zeros((k, n), dtype=np.float64)
-        c_preds = np.zeros((k, n), dtype=np.float64)
-        h_preds = np.zeros((k, n), dtype=np.float64)
-        for f in range(k):
-            xf = self._featurize(u_arr, i_arr, f, include_ui=True)
-            u_preds[f] = self.fold_util_models[f].predict(xf)
-            c_preds[f] = np.clip(self.fold_click_models[f].predict(xf), 0.0, 1.0)
-            h_preds[f] = np.clip(self.fold_hate_models[f].predict(xf), 0.0, 1.0)
-
-        std_u = u_preds.std(axis=0)
         if oof_mode and self.oof_user_fold_map:
+            # Pure OOF: for each user u in fold f_u, BOTH mean_u and std_u come ONLY from fold f_u's
+            # out-of-fold bootstrap sub-ensemble (which NEVER saw any row of user u!).
             mean_u = np.empty(n, dtype=np.float64)
+            std_u = np.empty(n, dtype=np.float64)
             click_h = np.empty(n, dtype=np.float64)
             hate_h = np.empty(n, dtype=np.float64)
-            for idx in range(n):
-                f_u = self.oof_user_fold_map.get(int(u_arr[idx]), -1)
-                if 0 <= f_u < k:
-                    mean_u[idx] = u_preds[f_u, idx]
-                    click_h[idx] = c_preds[f_u, idx]
-                    hate_h[idx] = h_preds[f_u, idx]
-                else:
-                    mean_u[idx] = u_preds[:, idx].mean()
-                    click_h[idx] = c_preds[:, idx].mean()
-                    hate_h[idx] = h_preds[:, idx].mean()
+            user_folds = np.array([self.oof_user_fold_map.get(int(u), -1) for u in u_arr.tolist()], dtype=np.int64)
+            for f in range(k):
+                mask_f = user_folds == f
+                if not np.any(mask_f):
+                    continue
+                xf = self._featurize(u_arr[mask_f], i_arr[mask_f], f, include_ui=True)
+                b_preds = np.stack([bm.predict(xf) for bm in self.fold_boot_util_models[f]], axis=0)
+                mean_u[mask_f] = b_preds.mean(axis=0)
+                std_u[mask_f] = b_preds.std(axis=0)
+                click_h[mask_f] = np.clip(self.fold_click_models[f].predict(xf), 0.0, 1.0)
+                hate_h[mask_f] = np.clip(self.fold_hate_models[f].predict(xf), 0.0, 1.0)
+            unseen = user_folds < 0
+            if np.any(unseen):
+                u_all = np.stack(
+                    [self.fold_util_models[f].predict(self._featurize(u_arr[unseen], i_arr[unseen], f, include_ui=True)) for f in range(k)],
+                    axis=0,
+                )
+                c_all = np.stack(
+                    [np.clip(self.fold_click_models[f].predict(self._featurize(u_arr[unseen], i_arr[unseen], f, include_ui=True)), 0.0, 1.0) for f in range(k)],
+                    axis=0,
+                )
+                h_all = np.stack(
+                    [np.clip(self.fold_hate_models[f].predict(self._featurize(u_arr[unseen], i_arr[unseen], f, include_ui=True)), 0.0, 1.0) for f in range(k)],
+                    axis=0,
+                )
+                mean_u[unseen] = u_all.mean(axis=0)
+                std_u[unseen] = u_all.std(axis=0)
+                click_h[unseen] = c_all.mean(axis=0)
+                hate_h[unseen] = h_all.mean(axis=0)
         else:
+            u_preds = np.zeros((k, n), dtype=np.float64)
+            c_preds = np.zeros((k, n), dtype=np.float64)
+            h_preds = np.zeros((k, n), dtype=np.float64)
+            for f in range(k):
+                xf = self._featurize(u_arr, i_arr, f, include_ui=True)
+                u_preds[f] = self.fold_util_models[f].predict(xf)
+                c_preds[f] = np.clip(self.fold_click_models[f].predict(xf), 0.0, 1.0)
+                h_preds[f] = np.clip(self.fold_hate_models[f].predict(xf), 0.0, 1.0)
             mean_u = u_preds.mean(axis=0)
+            std_u = u_preds.std(axis=0)
             click_h = c_preds.mean(axis=0)
             hate_h = h_preds.mean(axis=0)
         lcb = mean_u - float(alpha) * std_u
@@ -632,6 +675,90 @@ def _flatten_candidate_pool(
     return np.asarray(flat_u, dtype=np.int64), np.asarray(flat_i, dtype=np.int64), slices
 
 
+def score_conditional_item_logprobs(
+    model: torch.nn.Module,
+    contexts: Sequence[Sequence[int]],
+    item_tokens_per_user: Sequence[Sequence[Sequence[int]]],
+    device: torch.device,
+    tokens_per_item: int = 5,
+    temperature: float = 1.0,
+    max_batch_size: int = 256,
+    user_features_list: Optional[Sequence[Any]] = None,
+    feedback_contexts_list: Optional[Sequence[Sequence[int]]] = None,
+) -> List[torch.Tensor]:
+    """B1 fix: Exact conditional log pi_0(t_1..t_{L-1} | ctx, t_0) sum matching Trie beam search."""
+    n_users = len(contexts)
+    if n_users == 0:
+        return []
+    inv_temp = 1.0 / max(float(temperature), 1e-5)
+    tpi = int(tokens_per_item)
+    cond_steps = max(1, tpi - 1)
+    max_ctx = max(1, int(model.max_seq_len) - tpi)
+    uf_dim = int(getattr(model, "user_feat_dim", 0))
+    use_uf = user_features_list is not None and uf_dim > 0
+    use_fb = feedback_contexts_list is not None and bool(getattr(model, "use_dual_feedback_tokens", False))
+
+    results: List[Optional[torch.Tensor]] = [None] * n_users
+    buckets: Dict[int, List[Tuple[int, List[int], Sequence[Sequence[int]]]]] = {}
+    for u_idx, (ctx_raw, items_toks) in enumerate(zip(contexts, item_tokens_per_user)):
+        if not items_toks:
+            results[u_idx] = torch.zeros(0, device=device)
+            continue
+        ctx = list(ctx_raw)[-max_ctx:]
+        buckets.setdefault(len(ctx), []).append((u_idx, ctx, items_toks))
+
+    step_bs = max(1, int(max_batch_size))
+    for ctx_len, entries in buckets.items():
+        all_inps: List[List[int]] = []
+        all_tgts: List[List[int]] = []
+        all_ufs: List[np.ndarray] = []
+        all_fbs: List[List[int]] = []
+        slices: List[Tuple[int, int, int]] = []
+        for u_idx, ctx, items_toks in entries:
+            s0 = len(all_inps)
+            u_feat = np.asarray(user_features_list[u_idx], dtype=np.float32)[:uf_dim] if (use_uf and user_features_list is not None) else None
+            if use_fb and feedback_contexts_list is not None:
+                fb_raw = list(feedback_contexts_list[u_idx])
+                fb_ctx = fb_raw[-ctx_len:] if len(fb_raw) >= ctx_len else [0] * ctx_len
+                u_fb = fb_ctx + [0] * cond_steps
+            else:
+                u_fb = None
+            for toks in items_toks:
+                t_list = [int(t) for t in toks]
+                all_inps.append(ctx + t_list[:-1])
+                all_tgts.append(t_list[1:])  # Exclude step-0 type token (<ORG>/<AD>) to match beam search!
+                if u_feat is not None:
+                    all_ufs.append(u_feat)
+                if u_fb is not None:
+                    all_fbs.append(u_fb)
+            slices.append((u_idx, s0, len(all_inps)))
+
+        chunks: List[torch.Tensor] = []
+        for start in range(0, len(all_inps), step_bs):
+            end = min(start + step_bs, len(all_inps))
+            inp_t = torch.tensor(all_inps[start:end], dtype=torch.long, device=device)
+            tgt_t = torch.tensor(all_tgts[start:end], dtype=torch.long, device=device)
+            fb_t = torch.tensor(all_fbs[start:end], dtype=torch.long, device=device) if use_fb else None
+            if use_uf:
+                uf_t = torch.from_numpy(np.stack(all_ufs[start:end], axis=0)).to(device)
+                logits, _ = model(inp_t, user_features=uf_t, feedback_ids=fb_t)
+            elif fb_t is not None:
+                logits, _ = model(inp_t, feedback_ids=fb_t)
+            else:
+                logits, _ = model(inp_t)
+            # Position ctx_len predicts t_1 given (ctx + [t_0]); sum over steps 1..tokens_per_item-1
+            step_logits = logits[:, ctx_len : ctx_len + cond_steps, :].float() * inv_temp
+            log_probs = F.log_softmax(step_logits, dim=-1)
+            gathered = log_probs.gather(dim=-1, index=tgt_t.unsqueeze(-1)).squeeze(-1)
+            chunks.append(gathered.sum(dim=-1))
+
+        flat = torch.cat(chunks, dim=0)
+        for u_idx, s0, s1 in slices:
+            results[u_idx] = flat[s0:s1]
+
+    return [r if r is not None else torch.zeros(0, device=device) for r in results]
+
+
 @torch.no_grad()
 def expand_candidate_pool_with_logprobs(
     model: torch.nn.Module,
@@ -646,39 +773,54 @@ def expand_candidate_pool_with_logprobs(
     svd_top_org: int = 32,
     svd_top_ad: int = 8,
     tokens_per_item: int = 5,
+    temperature: float = 1.0,
     device: torch.device | None = None,
     user_features: Optional[np.ndarray] = None,
     user_feedback_contexts: Optional[Mapping[int, Sequence[int]]] = None,
     top_k: int = 10,
     utility_weights: Optional[Mapping[str, float]] = None,
+    train_max_ts: Optional[int] = None,
+    oof_user_fold_map: Optional[Mapping[int, int]] = None,
 ) -> Tuple[Dict[int, Dict[str, List[Tuple[int, float]]]], Dict[str, Any]]:
-    """Expand candidate pool C_u = beam(pi0) U EB_top(rand_cal) U SVD_top(train) with exact log pi0."""
+    """Expand C_u = beam(pi0) U EB_top(rand_cal) U SVD_top(train) with aligned conditional log pi0."""
     model.eval()
     dev = device or next(model.parameters()).device
-    cal = _normalize_ope_dataframe(rand_cal_df)
+    cal, _ = filter_post_train_cal_df(rand_cal_df, train_max_ts)
     n_items = len(item_is_ad)
-    i_cal = cal["item_id"].to_numpy(dtype=np.int64)
-    u_cal = compute_item_slot_utility(
-        cal["play_time"].to_numpy(dtype=np.float64),
-        cal["ecpm_proxy"].to_numpy(dtype=np.float64),
-        cal["hate"].to_numpy(dtype=np.float64),
-        top_k=top_k, utility_weights=utility_weights,
-    )
-    cnt = np.bincount(i_cal, minlength=n_items).astype(np.float64)
-    g_m = float(u_cal.mean()) if len(u_cal) > 0 else 0.0
-    eb = (np.bincount(i_cal, weights=u_cal, minlength=n_items) + 20.0 * g_m) / (cnt + 20.0)
     org_ids = np.flatnonzero(item_is_ad == 0)
     ad_ids = np.flatnonzero(item_is_ad == 1)
-    eb_org = org_ids[np.argsort(-eb[org_ids])[: min(int(eb_top_org), len(org_ids))]].tolist()
-    eb_ad = ad_ids[np.argsort(-eb[ad_ids])[: min(int(eb_top_ad), len(ad_ids))]].tolist()
+
+    def _top_eb_from_df(sub_df: pd.DataFrame) -> Tuple[List[int], List[int]]:
+        if len(sub_df) == 0:
+            return [], []
+        ic = sub_df["item_id"].to_numpy(dtype=np.int64)
+        uc = compute_item_slot_utility(
+            sub_df["play_time"].to_numpy(dtype=np.float64),
+            sub_df["ecpm_proxy"].to_numpy(dtype=np.float64),
+            sub_df["hate"].to_numpy(dtype=np.float64),
+            top_k=top_k, utility_weights=utility_weights,
+        )
+        cnt = np.bincount(ic, minlength=n_items).astype(np.float64)
+        gm = float(uc.mean())
+        eb = (np.bincount(ic, weights=uc, minlength=n_items) + 20.0 * gm) / (cnt + 20.0)
+        eo = org_ids[np.argsort(-eb[org_ids])[: min(int(eb_top_org), len(org_ids))]].tolist()
+        ea = ad_ids[np.argsort(-eb[ad_ids])[: min(int(eb_top_ad), len(ad_ids))]].tolist()
+        return eo, ea
+
+    eb_org_global, eb_ad_global = _top_eb_from_df(cal)
+    eb_by_fold: Dict[int, Tuple[List[int], List[int]]] = {}
+    if oof_user_fold_map:
+        folds_present = sorted(set(int(v) for v in oof_user_fold_map.values()))
+        cal_u_folds = np.array([oof_user_fold_map.get(int(u), -1) for u in cal["user_id"].tolist()], dtype=np.int64)
+        for f in folds_present:
+            eb_by_fold[f] = _top_eb_from_df(cal[cal_u_folds != f])
 
     eval_users = sorted(int(u) for u in base_beams.keys())
     svd_map = inter.top_svd_candidates_for_users(eval_users, item_is_ad, top_org=svd_top_org, top_ad=svd_top_ad)
 
-    # Identify missing (extra) items per user to score via teacher-forcing log pi0(i|u)
     extra_per_user: Dict[int, List[int]] = {}
     ctxs_to_score: List[Sequence[int]] = []
-    slates_to_score: List[List[List[int]]] = []
+    toks_to_score: List[List[Sequence[int]]] = []
     uf_to_score: List[Any] = []
     fb_to_score: List[Sequence[int]] = []
     scored_uids: List[int] = []
@@ -690,17 +832,16 @@ def expand_candidate_pool_with_logprobs(
         b = base_beams[uid]
         seen_o = {int(i) for i, _ in b.get("org", [])}
         seen_a = {int(i) for i, _ in b.get("ad", [])}
-        add_o = [int(i) for i in dict.fromkeys(eb_org + svd_map[uid]["org"]) if int(i) not in seen_o and str(int(i)) in sid_items]
-        add_a = [int(i) for i in dict.fromkeys(eb_ad + svd_map[uid]["ad"]) if int(i) not in seen_a and str(int(i)) in sid_items]
+        f_u = oof_user_fold_map.get(uid, -1) if oof_user_fold_map else -1
+        eb_o, eb_a = eb_by_fold.get(f_u, (eb_org_global, eb_ad_global))
+        add_o = [int(i) for i in dict.fromkeys(eb_o + svd_map[uid]["org"]) if int(i) not in seen_o and str(int(i)) in sid_items]
+        add_a = [int(i) for i in dict.fromkeys(eb_a + svd_map[uid]["ad"]) if int(i) not in seen_a and str(int(i)) in sid_items]
         extras = add_o + add_a
         extra_per_user[uid] = extras
         if extras:
             scored_uids.append(uid)
             ctxs_to_score.append(user_contexts[uid])
-            toks_flat: List[int] = []
-            for iid in extras:
-                toks_flat.extend(sid_items[str(iid)]["token_ids"])
-            slates_to_score.append([toks_flat])
+            toks_to_score.append([sid_items[str(iid)]["token_ids"] for iid in extras])
             if use_uf and user_features is not None:
                 uf_to_score.append(user_features[uid])
             if use_fb and user_feedback_contexts is not None:
@@ -709,14 +850,14 @@ def expand_candidate_pool_with_logprobs(
     scored_lp: Dict[int, Dict[int, float]] = {}
     if scored_uids:
         with amp_autocast_context(dev):
-            lps = compute_multi_user_item_logprobs(
-                model, ctxs_to_score, slates_to_score, dev, tokens_per_item=tokens_per_item,
-                max_batch_size=256, user_features_list=uf_to_score if use_uf else None,
+            lps = score_conditional_item_logprobs(
+                model, ctxs_to_score, toks_to_score, dev, tokens_per_item=tokens_per_item,
+                temperature=temperature, max_batch_size=256,
+                user_features_list=uf_to_score if use_uf else None,
                 feedback_contexts_list=fb_to_score if use_fb else None,
             )
         for uid, lp_t in zip(scored_uids, lps):
-            # Scale average token log-prob by tokens_per_item to match beam-search cumulative sum scale
-            vals = (lp_t[0].float() * float(tokens_per_item)).cpu().tolist()
+            vals = lp_t.float().cpu().tolist()
             scored_lp[uid] = {iid: float(v) for iid, v in zip(extra_per_user[uid], vals)}
 
     expanded: Dict[int, Dict[str, List[Tuple[int, float]]]] = {}
@@ -758,6 +899,7 @@ def run_constrained_pareto_sweep(
     ad_slot_strategy: str = "fixed_interleave",
     utility_weights: Optional[Mapping[str, float]] = None,
     seed: int = 42,
+    train_max_ts: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Constrained Pareto sweep strictly on `(rand_cal OOF, val_df)` — ZERO `rand_ope`/`test` touch."""
     flat_u, flat_i, slices = _flatten_candidate_pool(candidates_by_user)
@@ -765,7 +907,7 @@ def run_constrained_pareto_sweep(
     std_u = mean_u - lcb0
     pre = {"slices": slices, "mean": mean_u, "std": std_u, "click": click_h, "hate": hate_h}
 
-    cal_norm = _normalize_ope_dataframe(rand_cal_df)
+    cal_norm, _ = filter_post_train_cal_df(rand_cal_df, train_max_ts)
     frontier: List[Dict[str, Any]] = []
     best_feasible: Optional[Dict[str, Any]] = None
     best_fallback: Optional[Dict[str, Any]] = None
@@ -865,33 +1007,52 @@ class OnSupportListwiseDistiller:
         if not users:
             return {"distilled": False, "reason": "no_users", "epochs_run": 0}
 
-        # Build teacher target distributions q_u on C_u (ORG & AD branches)
+        # B2 fix: score the ENTIRE branch candidate pool (beam + expanded) FIRST, then select top-M by teacher q_prob
         examples: List[Dict[str, Any]] = []
+        total_kept, kept_from_expanded = 0, 0
         for uid in users:
             b = candidates_by_user[uid]
             for branch, beta_b in (("org", beta_org), ("ad", beta_ad)):
-                cands = [(int(i), float(lp)) for i, lp in list(b.get(branch, []))[: int(max_cands_per_branch)] if str(int(i)) in self.sid_items]
-                if len(cands) < 2:
+                full_cands = [(int(i), float(lp)) for i, lp in b.get(branch, []) if str(int(i)) in self.sid_items]
+                if len(full_cands) < 2:
                     continue
-                i_arr = np.array([i for i, _ in cands], dtype=np.int64)
-                u_arr = np.full(len(cands), uid, dtype=np.int64)
+                i_arr = np.array([i for i, _ in full_cands], dtype=np.int64)
+                u_arr = np.full(len(full_cands), uid, dtype=np.int64)
                 lcb, _, clk, _ = reranker.predict_lcb_and_aux(u_arr, i_arr, alpha=alpha, oof_mode=False)
-                lp0 = np.array([lp for _, lp in cands], dtype=np.float64)
+                lp0 = np.array([lp for _, lp in full_cands], dtype=np.float64)
                 w0 = np.exp(lp0 - lp0.max())
                 w0 /= max(w0.sum(), 1e-12)
                 sc = lcb + float(lambda_rel) * clk
                 adv = sc - float(np.sum(w0 * sc))
                 inv_b = 0.0 if (not math.isfinite(beta_b) or beta_b >= 1e8) else 1.0 / max(float(beta_b), 1e-6)
                 logits_q = float(eta) * lp0 + inv_b * adv
-                q_prob = np.exp(logits_q - logits_q.max())
-                q_prob /= max(q_prob.sum(), 1e-12)
+                q_full = np.exp(logits_q - logits_q.max())
+                q_full /= max(q_full.sum(), 1e-12)
+
+                p0_top_idx = int(np.argmax(lp0))
+                m_keep = max(2, int(max_cands_per_branch))
+                if len(full_cands) > m_keep:
+                    top_idx = np.argsort(-q_full, kind="mergesort")[:m_keep].tolist()
+                    if p0_top_idx not in top_idx:
+                        top_idx[-1] = p0_top_idx
+                else:
+                    top_idx = list(range(len(full_cands)))
+                sft_anchor_pos = top_idx.index(p0_top_idx)
+                q_sub = q_full[top_idx]
+                q_sub = q_sub / max(float(q_sub.sum()), 1e-12)
+                p0_sub = w0[top_idx]
+                p0_sub = p0_sub / max(float(p0_sub.sum()), 1e-12)
+                total_kept += len(top_idx)
+                kept_from_expanded += sum(1 for orig_i in top_idx if orig_i >= m_keep)
                 examples.append({
                     "user_id": uid,
                     "ctx": list(user_contexts[uid]),
                     "fb": list(user_feedback_contexts[uid]) if (user_feedback_contexts and uid in user_feedback_contexts) else None,
-                    "cand_tokens": [list(self.sid_items[str(i)]["token_ids"]) for i, _ in cands],
-                    "q_prob": q_prob.astype(np.float32),
-                    "p0_prob": w0.astype(np.float32),
+                    "cand_tokens": [list(self.sid_items[str(full_cands[j][0])]["token_ids"]) for j in top_idx],
+                    "cand_ids": [full_cands[j][0] for j in top_idx],
+                    "q_prob": q_sub.astype(np.float32),
+                    "p0_prob": p0_sub.astype(np.float32),
+                    "sft_anchor_pos": int(sft_anchor_pos),
                 })
 
         if not examples:
@@ -913,27 +1074,26 @@ class OnSupportListwiseDistiller:
             for s in range(0, len(order), bs):
                 chunk = [examples[idx] for idx in order[s : s + bs]]
                 ctxs = [ex["ctx"] for ex in chunk]
-                slates = [[sum(ex["cand_tokens"], [])] for ex in chunk]
+                toks_list = [ex["cand_tokens"] for ex in chunk]
                 ufs = [self.user_features[ex["user_id"]] for ex in chunk] if (use_uf and self.user_features is not None) else None
                 fbs = [ex["fb"] if ex["fb"] is not None else [0] * len(ex["ctx"]) for ex in chunk] if use_fb else None
                 opt.zero_grad(set_to_none=True)
                 with amp_autocast_context(self.device):
-                    lps = compute_multi_user_item_logprobs(
-                        self.policy, ctxs, slates, self.device, tokens_per_item=self.tokens_per_item,
-                        max_batch_size=256, user_features_list=ufs, feedback_contexts_list=fbs,
+                    lps = score_conditional_item_logprobs(
+                        self.policy, ctxs, toks_list, self.device, tokens_per_item=self.tokens_per_item,
+                        temperature=1.0, max_batch_size=256, user_features_list=ufs, feedback_contexts_list=fbs,
                     )
                     batch_loss = torch.zeros((), device=self.device)
                     batch_kl = torch.zeros((), device=self.device)
                     for ex, lp_t in zip(chunk, lps):
-                        scores = lp_t[0].float() * float(self.tokens_per_item)
-                        log_pi = F.log_softmax(scores, dim=-1)
+                        log_pi = F.log_softmax(lp_t.float(), dim=-1)
                         pi_p = torch.exp(log_pi)
                         q_t = torch.from_numpy(ex["q_prob"]).to(self.device)
                         p0_t = torch.from_numpy(ex["p0_prob"]).to(self.device).clamp_min(1e-8)
                         kl_q = torch.sum(q_t * (torch.log(q_t.clamp_min(1e-8)) - log_pi))
                         kl_0 = torch.sum(pi_p * (log_pi - torch.log(p0_t)))
-                        # SFT replay term: preserve top base-policy item probability
-                        sft_nll = -log_pi[0]
+                        # SFT replay term: preserve true pi0 top-1 item probability
+                        sft_nll = -log_pi[ex["sft_anchor_pos"]]
                         batch_loss = batch_loss + kl_q + float(rho_kl) * kl_0 + float(mu_sft) * sft_nll
                         batch_kl = batch_kl + kl_0.detach()
                     batch_loss = batch_loss / float(len(chunk))
@@ -953,6 +1113,8 @@ class OnSupportListwiseDistiller:
         return {
             "distilled": True,
             "num_examples": int(len(examples)),
+            "kept_from_beyond_prefix_count": int(kept_from_expanded),
+            "kept_from_beyond_prefix_ratio": round(float(kept_from_expanded / max(1, total_kept)), 4),
             "epochs_run": int(len(ep_logs)),
             "early_stopped_kl": bool(stopped_kl),
             "epoch_logs": ep_logs,
