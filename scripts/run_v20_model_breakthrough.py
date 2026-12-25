@@ -31,11 +31,13 @@ from data.preprocess import generate_synthetic_smoke
 from eval_locked.train_simulator import train_and_freeze_simulator
 from eval_ope.gate_audit import build_global_top10_floor_recommendations
 from eval_ope.unbiased_ope import (
+    OPEEvalContext,
     compute_paired_ope_comparison,
     compute_real_test_ranking_metrics,
     evaluate_policy_unbiased_ope,
     fit_histgbdt_crossfit_direct_model,
     load_rand_ope_readonly,
+    prepare_ope_eval_context,
     select_eval_users,
 )
 from eval_ope.v14_guardrails import (
@@ -61,6 +63,7 @@ from models.genrec.v20_unified import (
     extract_backbone_user_hidden,
     extract_rqvae_codebook_init,
     fit_train_d2q_and_logq_stats,
+    resolve_v20_backbone_arch,
     select_soft_awr_hyperparams_on_cal_val,
     train_v20_causal_debiased_sft,
 )
@@ -85,19 +88,20 @@ def _eval_arm_split_causal(
     min_ess: float,
     seed: int,
     n_perms: int = 5,
+    ope_ctx: Optional[OPEEvalContext] = None,
 ) -> Dict[str, Any]:
     """Evaluate strictly causal split-matched slates (`recs_ope` on rand_ope, `recs_test` on test_df)."""
     ope = evaluate_policy_unbiased_ope(
         recs_ope, rand_ope_df, test_df=None, direct_model=dm, top_k=top_k,
-        utility_weights=uw, n_bootstrap=n_bootstrap, seed=seed, min_ess=min_ess,
+        utility_weights=uw, n_bootstrap=n_bootstrap, seed=seed, min_ess=min_ess, ope_ctx=ope_ctx,
     )
     ope["real_test"] = compute_real_test_ranking_metrics(recs_test, test_df, k=top_k, n_bootstrap=n_bootstrap, seed=seed)
     slot_ope = analyze_ad_slot_distribution(recs_ope, item_is_ad)
     slot_test = analyze_ad_slot_distribution(recs_test, item_is_ad)
-    pos = compute_position_weighted_ope(recs_ope, rand_ope_df, dm, top_k=top_k, utility_weights=uw, n_bootstrap=n_bootstrap, min_ess=min_ess, seed=seed)
-    emp = compute_empirical_propensity_sensitivity(recs_ope, rand_ope_df, dm, top_k=top_k, utility_weights=uw, n_bootstrap=max(20, n_bootstrap // 2), min_ess=min_ess, seed=seed)
-    pg = compute_permgain(recs_ope, rand_ope_df, dm, top_k=top_k, utility_weights=uw, n_perms=n_perms, n_bootstrap=n_bootstrap, seed=seed)
-    wr = compute_watch_ratio_and_hate_guardrail(recs_ope, rand_ope_df, items_df, top_k=top_k)
+    pos = compute_position_weighted_ope(recs_ope, rand_ope_df, dm, top_k=top_k, utility_weights=uw, n_bootstrap=n_bootstrap, min_ess=min_ess, seed=seed, ope_ctx=ope_ctx)
+    emp = compute_empirical_propensity_sensitivity(recs_ope, rand_ope_df, dm, top_k=top_k, utility_weights=uw, n_bootstrap=max(20, n_bootstrap // 2), min_ess=min_ess, seed=seed, ope_ctx=ope_ctx)
+    pg = compute_permgain(recs_ope, rand_ope_df, dm, top_k=top_k, utility_weights=uw, n_perms=n_perms, n_bootstrap=n_bootstrap, seed=seed, ope_ctx=ope_ctx)
+    wr = compute_watch_ratio_and_hate_guardrail(recs_ope, rand_ope_df, items_df, top_k=top_k, ope_ctx=ope_ctx)
     return {
         "ad_ratio": round(float(slot_ope["ad_ratio_mean"]), 4),
         "ad_ratio_test": round(float(slot_test["ad_ratio_mean"]), 4),
@@ -156,6 +160,12 @@ def run_v20_model_breakthrough_suite(
     n_bootstrap: int = 200,
     min_ess: float = 20.0,
     max_eval_users: Optional[int] = None,
+    d_model: Optional[int] = None,
+    n_heads: Optional[int] = None,
+    n_layers: Optional[int] = None,
+    d_ff: Optional[int] = None,
+    sft_epochs: Optional[int] = None,
+    sft_lr: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Run v2.0 Phase 1+2 progressive ablation: sft_v15 -> P0 -> P0+P1 -> P0+P1+P2 vs global floor."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -218,6 +228,7 @@ def run_v20_model_breakthrough_suite(
     )
     sft_ckpt = Path(cfg["posttrain"].get("sft_ckpt", gen_dir / "genrec_sft.pt"))
     sft_model = _load_decoder(cfg, int(sid_payload["vocab_size"]), user_features, sft_ckpt, device)
+    sft_v15_num_params = int(sum(p.numel() for p in sft_model.parameters()))
     u_ctx_v15 = {u: histories.get(u, [BOS_TOKEN_ID]) for u in eval_users}
     fb_ctx_v15 = {u: fb_histories.get(u, [FEEDBACK_NEUTRAL]) for u in eval_users} if fb_histories is not None else None
     sft_v15_recs = trie_constrained_mix_decode_batch(
@@ -252,22 +263,23 @@ def run_v20_model_breakthrough_suite(
     )
 
     sft_examples = build_causal_sft_examples(b_train, max_examples_per_user=12 if smoke else 24, seed=seed)
-    d_model = 64 if smoke else int(min(256, max(128, int(gcfg.get("d_model", 128)))))
-    n_heads = 4
-    n_layers = 2 if smoke else 3
-    d_ff = d_model * 2
-    sft_ep = 3 if smoke else 6
-    sft_bs = 64 if smoke else 256
+    arch = resolve_v20_backbone_arch(
+        cfg, smoke=smoke, d_model=d_model, n_heads=n_heads, n_layers=n_layers,
+        d_ff=d_ff, epochs=sft_epochs, lr=sft_lr,
+    )
+    dm_v20, nh_v20, nl_v20, ff_v20 = arch["d_model"], arch["n_heads"], arch["n_layers"], arch["d_ff"]
+    sft_ep, sft_bs, eff_lr = arch["epochs"], arch["batch_size"], arch["lr"]
 
     # 4. Arm P0: Causal Rolling Context + dt/4-state Feedback + D2Q/Log-Q Debiased SFT (plain item emb)
     set_seed(seed)
     p0_model = V20UnifiedGenRec(
-        num_items=num_items, d_model=d_model, n_heads=n_heads, n_layers=n_layers, d_ff=d_ff,
+        num_items=num_items, d_model=dm_v20, n_heads=nh_v20, n_layers=nl_v20, d_ff=ff_v20,
         max_seq_len=roll_len, dropout=0.1, user_feat_dim=uf_dim, use_hybrid_sid_head=False,
     )
+    p0_num_params = int(sum(p.numel() for p in p0_model.parameters()))
     p0_train_stats = train_v20_causal_debiased_sft(
         p0_model, sft_examples, d2q_stats["log_q"], device=device, user_features=uf_slice,
-        epochs=sft_ep, batch_size=sft_bs, lr=2e-3, seed=seed,
+        epochs=sft_ep, batch_size=sft_bs, lr=eff_lr, allow_fp16=True, seed=seed,
     )
     p0_val_recs = decode_hybrid_mix_slate_batch(p0_model, val_ctxs, item_is_ad, device, uf_slice, top_k=top_k, target_ad_slots=target_ads, ad_slot_strategy=ad_strat)
     p0_val_ndcg = float(compute_real_test_ranking_metrics(p0_val_recs, val_df, k=top_k, n_bootstrap=20, seed=seed)["ndcg_at_10"])
@@ -287,14 +299,15 @@ def run_v20_model_breakthrough_suite(
 
     set_seed(seed)
     p1_model = V20UnifiedGenRec(
-        num_items=num_items, d_model=d_model, n_heads=n_heads, n_layers=n_layers, d_ff=d_ff,
+        num_items=num_items, d_model=dm_v20, n_heads=nh_v20, n_layers=nl_v20, d_ff=ff_v20,
         max_seq_len=roll_len, dropout=0.1, user_feat_dim=uf_dim, use_hybrid_sid_head=True,
         item_codes=item_codes, codebook_size=int(sid_payload["codebook_size"]),
         rqvae_codebook_weights=cb_weights, item_semantic_features=sem_item_feats, item_is_ad=item_is_ad,
     )
+    p1_num_params = int(sum(p.numel() for p in p1_model.parameters()))
     p1_train_stats = train_v20_causal_debiased_sft(
         p1_model, sft_examples, d2q_stats["log_q"], device=device, user_features=uf_slice,
-        epochs=sft_ep, batch_size=sft_bs, lr=2e-3, seed=seed,
+        epochs=sft_ep, batch_size=sft_bs, lr=eff_lr, allow_fp16=True, seed=seed,
     )
     p1_val_recs = decode_hybrid_mix_slate_batch(p1_model, val_ctxs, item_is_ad, device, uf_slice, top_k=top_k, target_ad_slots=target_ads, ad_slot_strategy=ad_strat)
     p1_val_ndcg = float(compute_real_test_ranking_metrics(p1_val_recs, val_df, k=top_k, n_bootstrap=20, seed=seed)["ndcg_at_10"])
@@ -302,10 +315,10 @@ def run_v20_model_breakthrough_suite(
     p1_recs_ope = decode_hybrid_mix_slate_batch(p1_model, ope_ctxs, item_is_ad, device, uf_slice, top_k=top_k, target_ad_slots=target_ads, ad_slot_strategy=ad_strat)
     p0_p1_val_warning = bool(max(p0_val_ndcg, p1_val_ndcg) <= sft_v15_val_ndcg)
 
-    # 6. Arm P0+P1+P2: Backbone Hidden-State Neural Residual Critic + Full-Catalog Soft-AWR/DR E2E
+    # 6. Arm P0+P1+P2: Backbone Hidden-State Neural Residual Critic + Hate-Guardrail Full-Catalog Soft-AWR/DR E2E
     cal_h_map, p1_item_embs = extract_backbone_user_hidden(p1_model, cal_ctxs, device, user_features=uf_slice)
     critic = BackboneNeuralResidualCritic(
-        num_items=num_items, d_model=d_model, top_k=top_k, utility_weights=uw,
+        num_items=num_items, d_model=dm_v20, top_k=top_k, utility_weights=uw,
         n_folds=3 if smoke else 5, n_boot_per_fold=3, rank=16 if smoke else 32,
         epochs=6 if smoke else 12, batch_size=128 if smoke else 512, lr=2e-3, seed=seed,
     )
@@ -313,12 +326,18 @@ def run_v20_model_breakthrough_suite(
         cal_df_post, cal_h_map, p1_item_embs, device=device, train_max_ts=train_max_ts,
         source_split="rand_cal", n_bootstrap=30 if smoke else 100,
     )
+    p1_cal_recs = decode_hybrid_mix_slate_batch(p1_model, cal_ctxs, item_is_ad, device, uf_slice, top_k=top_k, target_ad_slots=target_ads, ad_slot_strategy=ad_strat)
+    ref_cal_hate_snips = float(compute_watch_ratio_and_hate_guardrail(p1_cal_recs, cal_df_post, items_df, top_k=top_k)["hate_snips"])
+    hate_snips_cap = float(1.25 * ref_cal_hate_snips) if ref_cal_hate_snips > 0.0 else 0.0022
     pareto_p2 = select_soft_awr_hyperparams_on_cal_val(
         p1_model, critic, cal_ctxs, val_ctxs, cal_df_post, val_df, item_is_ad, device,
         user_features=uf_slice,
         gamma_grid=(0.0, 0.5, 1.0) if smoke else (0.0, 0.25, 0.5, 0.75, 1.0),
         beta_org_grid=(0.45, 0.80) if smoke else (0.35, 0.55, 0.80, 1.20),
-        beta_ad_grid=(0.20, 0.35), val_ndcg_floor=float(val_ndcg_floor),
+        beta_ad_grid=(0.20, 0.35),
+        lambda_hate_grid=(0.0, 20.0, 60.0) if smoke else (0.0, 20.0, 50.0, 100.0),
+        hate_snips_cap=hate_snips_cap,
+        val_ndcg_floor=float(val_ndcg_floor),
         top_k=top_k, target_ad_slots=target_ads, ad_slot_strategy=ad_strat,
         utility_weights=uw, train_max_ts=train_max_ts, seed=seed,
     )
@@ -328,9 +347,10 @@ def run_v20_model_breakthrough_suite(
     p2_align_stats = aligner.align(
         critic, cal_ctxs, cal_df_post, sft_examples,
         gamma=sel_p2["gamma"], beta_org=sel_p2["beta_org"], beta_ad=sel_p2["beta_ad"],
+        lambda_hate=sel_p2.get("lambda_hate", 0.0),
         w_org=0.80, w_ad=0.20, epochs=2 if smoke else 4,
         batch_size=32 if smoke else 128, lr=5e-4, train_max_ts=train_max_ts,
-        utility_weights=uw, top_k=top_k, seed=seed,
+        utility_weights=uw, top_k=top_k, allow_fp16=True, seed=seed,
     )
     p2_recs_test = decode_hybrid_mix_slate_batch(p2_model, test_ctxs, item_is_ad, device, uf_slice, top_k=top_k, target_ad_slots=target_ads, ad_slot_strategy=ad_strat)
     p2_recs_ope = decode_hybrid_mix_slate_batch(p2_model, ope_ctxs, item_is_ad, device, uf_slice, top_k=top_k, target_ad_slots=target_ads, ad_slot_strategy=ad_strat)
@@ -346,6 +366,9 @@ def run_v20_model_breakthrough_suite(
         cal_df_post, user_features, item_features, item_is_ad, top_k=top_k, utility_weights=uw,
         n_folds=3 if smoke else 5, max_iter=25 if smoke else 80, seed=seed, source_split="rand_cal",
     )
+    ope_ctx = prepare_ope_eval_context(
+        rand_ope_df, eval_users, direct_model=dm_cal, top_k=top_k, utility_weights=uw
+    )
     arm_pairs = {
         "sft_v15_baseline": (sft_v15_recs, sft_v15_recs),
         "v20_p0_causal_debiased_sft": (p0_recs_ope, p0_recs_test),
@@ -357,14 +380,14 @@ def run_v20_model_breakthrough_suite(
     policies = {
         name: _eval_arm_split_causal(
             r_ope, r_test, rand_ope_df, test_df, items_df, item_is_ad, dm_cal,
-            top_k, uw, n_bootstrap, min_ess, seed, n_perms,
+            top_k, uw, n_bootstrap, min_ess, seed, n_perms, ope_ctx=ope_ctx,
         )
         for name, (r_ope, r_test) in arm_pairs.items()
     }
     paired = {
         name: compute_paired_ope_comparison(
             r_ope, sft_v15_recs, rand_ope_df, test_df=None, direct_model=dm_cal,
-            top_k=top_k, utility_weights=uw, n_bootstrap=n_bootstrap, min_ess=min_ess, seed=seed,
+            top_k=top_k, utility_weights=uw, n_bootstrap=n_bootstrap, min_ess=min_ess, seed=seed, ope_ctx=ope_ctx,
         )
         for name, (r_ope, _) in arm_pairs.items() if name != "sft_v15_baseline"
     }
@@ -378,11 +401,18 @@ def run_v20_model_breakthrough_suite(
         overall_sig = "COMPLETED_NEEDS_FULL_SCALE"
 
     summary: Dict[str, Any] = {
-        "version": "v2.0-phase1-2-breakthrough",
+        "version": "v2.1-equal-capacity-hate-guardrail-fast-ope",
         "mode": "smoke" if smoke else "kuairand",
         "seed": seed, "device": str(device), "num_eval_users": int(len(eval_users)),
         "overall_signal": overall_sig,
+        "v20_arch": arch,
+        "model_param_counts": {
+            "sft_v15_baseline": sft_v15_num_params,
+            "v20_p0": p0_num_params,
+            "v20_p0_p1": p1_num_params,
+        },
         "rqvae_codebook_init_loaded": rqvae_cb_loaded,
+        "hate_guardrail_cal_ref": {"ref_cal_hate_snips": round(ref_cal_hate_snips, 6), "hate_snips_cap": round(hate_snips_cap, 6)},
         "audit_flags": {
             "train_strictly_before_eval": bool(temporal["train_strictly_before_eval"]),
             "post_train_filter_applied": bool(post_filter_applied),
@@ -418,6 +448,12 @@ def main() -> None:
     parser.add_argument("--n-bootstrap", type=int, default=200)
     parser.add_argument("--min-ess", type=float, default=20.0)
     parser.add_argument("--max-eval-users", type=int, default=None, help="Override genrec.max_eval_users (<=0 uses all users)")
+    parser.add_argument("--d-model", type=int, default=None, help="Override V20UnifiedGenRec d_model")
+    parser.add_argument("--n-heads", type=int, default=None, help="Override V20UnifiedGenRec n_heads")
+    parser.add_argument("--n-layers", type=int, default=None, help="Override V20UnifiedGenRec n_layers")
+    parser.add_argument("--d-ff", type=int, default=None, help="Override V20UnifiedGenRec d_ff")
+    parser.add_argument("--sft-epochs", type=int, default=None, help="Override V20 SFT epochs")
+    parser.add_argument("--sft-lr", type=float, default=None, help="Override V20 SFT learning rate")
     args = parser.parse_args()
 
     out_dir = Path(args.output_dir or ("artifacts/v20_breakthrough_smoke" if args.smoke else "artifacts/v20_breakthrough"))
@@ -427,6 +463,8 @@ def main() -> None:
         cfg=cfg, out_dir=out_dir, smoke=bool(args.smoke),
         val_ndcg_floor=float(args.val_ndcg_floor), n_bootstrap=int(args.n_bootstrap), min_ess=float(args.min_ess),
         max_eval_users=args.max_eval_users,
+        d_model=args.d_model, n_heads=args.n_heads, n_layers=args.n_layers,
+        d_ff=args.d_ff, sft_epochs=args.sft_epochs, sft_lr=args.sft_lr,
     )
     print((out_dir / "v20_breakthrough_report.md").read_text(encoding="utf-8"))
 
