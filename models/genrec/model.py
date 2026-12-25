@@ -58,11 +58,17 @@ class CausalSelfAttention(nn.Module):
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
 
+        attn_mask: Optional[torch.Tensor] = None
         if past_kv is not None:
             pk, pv = past_kv
+            past_len = pk.shape[2]
             k = torch.cat([pk, k], dim=2)
             v = torch.cat([pv, v], dim=2)
-            is_causal = False if seq_len == 1 else True
+            is_causal = False
+            if seq_len > 1:
+                attn_mask = torch.ones(
+                    (seq_len, past_len + seq_len), dtype=torch.bool, device=q.device
+                ).tril(diagonal=past_len)
         else:
             is_causal = True
 
@@ -71,6 +77,7 @@ class CausalSelfAttention(nn.Module):
             q,
             k,
             v,
+            attn_mask=attn_mask,
             dropout_p=self.dropout if self.training else 0.0,
             is_causal=is_causal,
         )

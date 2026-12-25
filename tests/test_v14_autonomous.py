@@ -488,3 +488,135 @@ def test_b3_oof_std_zero_infold_leakage_and_w1_w2_fixes(tmp_path: Path) -> None:
     )
     assert sum_w2["early_stop_signal"] == "EARLY_STOPPED_COLLISION_GATE"
     assert sum_w2["subsets"] == {}
+
+
+def test_v141_kv_cache_logprob_exact_equivalence_and_grad() -> None:
+    """v1.4.1: Prefix KV-cache scoring must match full-sequence logprobs AND gradients (< 1e-4)."""
+    from models.genrec.model import GenRecDecoder
+    from models.rqvae.train_rqvae import BOS_TOKEN_ID, PAD_TOKEN_ID, assign_semantic_ids
+    from posttrain.v14_personalized import score_conditional_item_logprobs
+
+    torch.manual_seed(123)
+    rng = np.random.default_rng(29)
+    num_items = 48
+    codes = rng.integers(0, 8, size=(num_items, 3))
+    vtypes = ["AD" if i < 10 else "NORMAL" for i in range(num_items)]
+    sid_payload, _ = assign_semantic_ids(codes, vtypes, codebook_size=8)
+    tpi = int(sid_payload["tokens_per_item"])
+
+    uf = rng.normal(0.0, 1.0, size=(3, 8)).astype(np.float32)
+    model = GenRecDecoder(
+        vocab_size=int(sid_payload["vocab_size"]), d_model=32, n_heads=4, n_layers=2,
+        d_ff=64, max_seq_len=64, dropout=0.0, pad_token_id=PAD_TOKEN_ID,
+        user_feat_dim=8, use_pepnet_gate=True, use_dual_feedback_tokens=True,
+    ).eval()
+
+    ctxs = [
+        [BOS_TOKEN_ID] + sid_payload["items"]["11"]["token_ids"],
+        [BOS_TOKEN_ID] + sid_payload["items"]["12"]["token_ids"] + sid_payload["items"]["3"]["token_ids"],
+        [BOS_TOKEN_ID] + sid_payload["items"]["14"]["token_ids"] + sid_payload["items"]["15"]["token_ids"] + sid_payload["items"]["2"]["token_ids"],
+    ]
+    fbs = [[0] + [1] * tpi, [0] + [1] * tpi + [2] * tpi, [0] + [1] * (2 * tpi) + [2] * tpi]
+    toks_per_u = [
+        [sid_payload["items"][str(i)]["token_ids"] for i in range(10, 26)],
+        [sid_payload["items"][str(i)]["token_ids"] for i in range(0, 12)],
+        [sid_payload["items"][str(i)]["token_ids"] for i in range(20, 38)],
+    ]
+
+    for temp in (1.0, 0.7):
+        lp_kv = score_conditional_item_logprobs(
+            model, ctxs, toks_per_u, torch.device("cpu"), tokens_per_item=tpi, temperature=temp,
+            max_batch_size=11, user_features_list=uf, feedback_contexts_list=fbs,
+            use_kv_cache=True, prefill_batch_size=2,
+        )
+        lp_ref = score_conditional_item_logprobs(
+            model, ctxs, toks_per_u, torch.device("cpu"), tokens_per_item=tpi, temperature=temp,
+            max_batch_size=11, user_features_list=uf, feedback_contexts_list=fbs, use_kv_cache=False,
+        )
+        for u_i, (a, b) in enumerate(zip(lp_kv, lp_ref)):
+            diff = float((a - b).abs().max().item())
+            assert diff < 1e-4, f"KV-cache mismatch for user {u_i} (temp={temp}): max_diff={diff}"
+
+    # Verify backward gradient equivalence between KV-cache and full-sequence paths
+    model.zero_grad(set_to_none=True)
+    loss_kv = sum(t.sum() for t in score_conditional_item_logprobs(
+        model, ctxs, toks_per_u, torch.device("cpu"), tokens_per_item=tpi, max_batch_size=10,
+        user_features_list=uf, feedback_contexts_list=fbs, use_kv_cache=True, prefill_batch_size=2,
+    ))
+    loss_kv.backward()
+    grads_kv = [p.grad.detach().clone() for p in model.parameters() if p.grad is not None]
+
+    model.zero_grad(set_to_none=True)
+    loss_ref = sum(t.sum() for t in score_conditional_item_logprobs(
+        model, ctxs, toks_per_u, torch.device("cpu"), tokens_per_item=tpi, max_batch_size=10,
+        user_features_list=uf, feedback_contexts_list=fbs, use_kv_cache=False,
+    ))
+    loss_ref.backward()
+    grads_ref = [p.grad.detach().clone() for p in model.parameters() if p.grad is not None]
+    for g1, g2 in zip(grads_kv, grads_ref):
+        assert float((g1 - g2).abs().max().item()) < 1e-4
+
+
+def test_v141_distill_batch_size_grad_accum_and_stage7_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """v1.4.1: distill_batch_size=32 matches full-batch gradients AND Stage 1~7 persists before Stage 8 crash."""
+    import copy
+    from models.genrec.model import GenRecDecoder
+    from models.rqvae.train_rqvae import BOS_TOKEN_ID, PAD_TOKEN_ID, assign_semantic_ids
+    from posttrain.v14_personalized import OnSupportListwiseDistiller
+    from scripts.run_v14_personalized_kl_lcb import _prepare_smoke_cfg as _prep_a, run_v14_personalized_suite
+
+    # 1. Exact equivalence of micro-batch grad_accum (distill_batch_size=32 vs 512)
+    torch.manual_seed(7)
+    rng = np.random.default_rng(31)
+    num_items = 28
+    codes = rng.integers(0, 8, size=(num_items, 3))
+    vtypes = ["AD" if i < 6 else "NORMAL" for i in range(num_items)]
+    sid_payload, _ = assign_semantic_ids(codes, vtypes, codebook_size=8)
+    tpi = int(sid_payload["tokens_per_item"])
+    base_m = GenRecDecoder(
+        vocab_size=int(sid_payload["vocab_size"]), d_model=24, n_heads=2, n_layers=1,
+        d_ff=48, max_seq_len=48, dropout=0.0, pad_token_id=PAD_TOKEN_ID,
+    )
+    m_small = copy.deepcopy(base_m)
+    m_full = copy.deepcopy(base_m)
+
+    class _MockRR:
+        def predict_lcb_and_aux(self, u_arr: np.ndarray, i_arr: np.ndarray, alpha: float = 0.5, oof_mode: bool = False):
+            sc = np.sin(u_arr * 0.5 + i_arr * 0.3).astype(np.float64)
+            return sc, sc, np.zeros_like(sc), np.zeros_like(sc)
+
+    cands = {
+        u: {"org": [(i, -1.0 - 0.05 * i) for i in range(6, 22)], "ad": [(i, -1.0 - 0.1 * i) for i in range(6)]}
+        for u in range(6)
+    }
+    u_ctx = {u: [BOS_TOKEN_ID] + sid_payload["items"][str(6 + u)]["token_ids"] for u in range(6)}
+    st_s = OnSupportListwiseDistiller(m_small, sid_payload["items"], torch.device("cpu"), tokens_per_item=tpi).distill(
+        _MockRR(), cands, u_ctx, max_cands_per_branch=12, epochs=1, batch_size=6, distill_batch_size=32, lr=1e-3, seed=42,
+    )
+    st_f = OnSupportListwiseDistiller(m_full, sid_payload["items"], torch.device("cpu"), tokens_per_item=tpi).distill(
+        _MockRR(), cands, u_ctx, max_cands_per_branch=12, epochs=1, batch_size=6, distill_batch_size=512, lr=1e-3, seed=42,
+    )
+    assert st_s["distill_batch_size"] == 32
+    assert abs(st_s["epoch_logs"][0]["loss"] - st_f["epoch_logs"][0]["loss"]) < 1e-4
+    for p1, p2 in zip(m_small.parameters(), m_full.parameters()):
+        assert float((p1 - p2).abs().max().item()) < 1e-4
+
+    # 2. Stage 1~7 checkpoint persistence BEFORE Stage 8 (even when Stage 8 raises OOM!)
+    def _boom(*args, **kwargs):
+        raise RuntimeError("Simulated T4 OOM in Stage 8")
+
+    monkeypatch.setattr(OnSupportListwiseDistiller, "distill", _boom)
+    ckpt_dir = tmp_path / "stage7_ckpt_test"
+    cfg_a = _prep_a(load_config("configs/p1_smoke.yaml"), ckpt_dir)
+    with pytest.raises(RuntimeError, match="Simulated T4 OOM in Stage 8"):
+        run_v14_personalized_suite(
+            cfg_a, ckpt_dir, smoke=True, min_delta_r2=-1.0, target_ndcg=0.0, kill_dr_threshold=-999.0,
+            enable_distill=True, distill_batch_size=32, n_bootstrap=20, min_ess=1.0,
+        )
+    assert (ckpt_dir / "v14_personalized_kl_lcb_summary.json").exists()
+    assert (ckpt_dir / "v14_personalized_kl_lcb_report.md").exists()
+    assert (ckpt_dir / "stage7_candidate_pool_cache.pt").exists()
+    saved = load_json(ckpt_dir / "v14_personalized_kl_lcb_summary.json")
+    assert saved["stage7_checkpoint_saved"] is True
+    for arm in ("sft", "v13_item_only_kl_lcb", "v14_personalized_kl_lcb", "global_top10_floor"):
+        assert arm in saved["policies_rand_ope"]

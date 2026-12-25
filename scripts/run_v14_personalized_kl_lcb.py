@@ -125,6 +125,40 @@ def _eval_arm_full(
     }
 
 
+def _write_v14_summary_and_report(summary: Dict[str, Any], out_dir: Path) -> None:
+    """Persist v1.4 Track A+ summary JSON and markdown report atomically."""
+    save_json(summary, out_dir / "v14_personalized_kl_lcb_summary.json")
+    p1_gate = summary["p0_p1_gate"]
+    pool_diag = summary["candidate_pool_diag"]
+    sel = summary["pareto_sweep"]["selected"]
+    policies = summary["policies_rand_ope"]
+    paired_vs_sft = summary["paired_vs_sft"]
+    lines = [
+        "# v1.4 Track A+: Full-Support Personalized Contextual KL-LCB Report",
+        "",
+        f"- Mode: `{summary['mode']}` | Eval Users: `{summary['num_eval_users']}` | Signal: **`{summary['early_stop_signal']}`**",
+        f"- Causality & Leakage: `train_strictly_before_eval={summary['audit_flags']['train_strictly_before_eval']}`, "
+        f"`post_train_filter_applied={summary['audit_flags']['post_train_filter_applied']}`, "
+        f"`rand_ope_touched={summary['audit_flags']['rand_ope_touched']}`, `test_touched={summary['audit_flags']['test_touched']}`",
+        f"- P0/P1 OOF Gate: `R2_pers={p1_gate['oof_r2_personalized']:.4f}` vs `R2_v13={p1_gate['oof_r2_item_only_v13']:.4f}` "
+        f"(`delta_R2={p1_gate['delta_r2']:+.4f}`, `AUC={p1_gate['oof_click_auc']:.4f}`, `passed={p1_gate['p1_gate_passed']}`)",
+        f"- Candidate Pool: `base={pool_diag['mean_base_pool_size']}` -> `expanded={pool_diag['mean_expanded_pool_size']}` | "
+        f"Selected: `beta_org={sel['beta_org']}, beta_ad={sel['beta_ad']}, lam_rel={sel['lambda_rel']}, alpha={sel['alpha']}`",
+        "",
+        "| Policy | ESS | item_dr | item_snips | pos_dr | PermGain | Real NDCG@10 | AdRatio | DM-Free Gain? |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+    ]
+    for arm, res in policies.items():
+        p = paired_vs_sft.get(arm)
+        dm_ok_s = ("Y" if p["strict_dm_free_gain_passed"] else "N") if p else "anchor"
+        lines.append(
+            f"| {arm} | {res['ope']['ess']:.1f} | {res['ope']['item_dr']:.4f} | {res['ope']['item_snips']:.4f} | "
+            f"{res['pos_ope']['pos_dr']:.4f} | {res['permgain']['permgain_dr']:+.4f} | "
+            f"{res['ope']['real_test']['ndcg_at_10']:.4f} | {res['ad_ratio']:.3f} | {dm_ok_s} |"
+        )
+    (out_dir / "v14_personalized_kl_lcb_report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def run_v14_personalized_suite(
     cfg: Dict[str, Any],
     out_dir: Path,
@@ -135,6 +169,7 @@ def run_v14_personalized_suite(
     target_ndcg: float = 0.033,
     kill_dr_threshold: float = 2.30,
     enable_distill: bool = False,
+    distill_batch_size: int = 32,
     n_bootstrap: int = 200,
     min_ess: float = 20.0,
 ) -> Dict[str, Any]:
@@ -267,6 +302,7 @@ def run_v14_personalized_suite(
         device=device, prefill_batch_size=int(gcfg.get("eval_batch_size", 64)),
         user_features=uf_slice, user_feedback_contexts=fb_ctx,
     )
+    lp_score_cache: Dict[int, Dict[int, float]] = {}
     oof_expanded_pool, _ = expand_candidate_pool_with_logprobs(
         sft_model, base_beams, u_ctx, sid_payload["items"], cal_df_post, inter, item_is_ad,
         eb_top_org=16 if smoke else 100, eb_top_ad=6 if smoke else 24,
@@ -274,6 +310,7 @@ def run_v14_personalized_suite(
         tokens_per_item=tpi, temperature=decode_temp, device=device, user_features=uf_slice,
         user_feedback_contexts=fb_ctx, top_k=top_k, utility_weights=uw,
         train_max_ts=train_max_ts, oof_user_fold_map=reranker.oof_user_fold_map,
+        score_cache=lp_score_cache, use_kv_cache=True,
     )
     expanded_pool, pool_diag = expand_candidate_pool_with_logprobs(
         sft_model, base_beams, u_ctx, sid_payload["items"], cal_df_post, inter, item_is_ad,
@@ -281,6 +318,7 @@ def run_v14_personalized_suite(
         svd_top_org=12 if smoke else 64, svd_top_ad=4 if smoke else 16,
         tokens_per_item=tpi, temperature=decode_temp, device=device, user_features=uf_slice,
         user_feedback_contexts=fb_ctx, top_k=top_k, utility_weights=uw, train_max_ts=train_max_ts,
+        score_cache=lp_score_cache, use_kv_cache=True,
     )
 
     # 5. Constrained Pareto sweep strictly on (rand_cal OOF, val_df) — ZERO rand_ope/test peek
@@ -317,30 +355,8 @@ def run_v14_personalized_suite(
         "test_touched": False,
     }
 
-    # 7. Conditional A-GEN On-Support Listwise Distillation BEFORE any rand_ope/test read!
-    dist_recs: Optional[Dict[int, List[int]]] = None
-    distill_stats: Dict[str, Any] = {
-        "distilled": False,
-        "skipped_reason": "EARLY_STOP_KILL_RULE_TRIGGERED" if not pre_distill_passed else "distill_flag_disabled",
-        "rand_ope_touched": False,
-    }
-    if enable_distill and pre_distill_passed:
-        dist_model = _load_decoder(cfg, int(sid_payload["vocab_size"]), user_features, sft_ckpt, device)
-        distiller = OnSupportListwiseDistiller(dist_model, sid_payload["items"], device=device, user_features=uf_slice, tokens_per_item=tpi)
-        distill_stats = distiller.distill(
-            reranker, expanded_pool, u_ctx, user_feedback_contexts=fb_ctx,
-            beta_org=sel["beta_org"], beta_ad=sel["beta_ad"], alpha=sel["alpha"], lambda_rel=sel["lambda_rel"],
-            max_cands_per_branch=12 if smoke else 24, epochs=1 if smoke else 2,
-            batch_size=8 if smoke else 16, lr=5e-5, seed=seed,
-        )
-        dist_recs = trie_constrained_mix_decode_batch(
-            dist_model, u_ctx, sft_trie, top_k=top_k, beam_size=int(gcfg.get("beam_size", 16)),
-            tokens_per_item=tpi, temperature=decode_temp,
-            target_ad_slots=target_ads, ad_slot_min=int(gcfg.get("ad_slot_min", 1)),
-            ad_slot_max=int(gcfg.get("ad_slot_max", 2)), device=device,
-            prefill_batch_size=int(gcfg.get("eval_batch_size", 64)), ad_slot_strategy=ad_strat,
-            user_features=uf_slice, user_feedback_contexts=fb_ctx,
-        )
+    # Lock Stage 8 execution decision STRICTLY on (rand_cal OOF, val_df) BEFORE any rand_ope/test read!
+    should_run_distill = bool(enable_distill and pre_distill_passed)
 
     # v1.3 item-only baseline & static floor (also strictly on post-train cal_df_post)
     v13_rr = UnbiasedKLLCBReranker(
@@ -356,7 +372,7 @@ def run_v14_personalized_suite(
         top_k=top_k, target_ad_slots=target_ads, utility_weights=uw,
     )
 
-    # 8. Final single-touch read-only confirmation on held-out rand_ope & test_df
+    # 7. Evaluate Stage 1~7 arms on held-out rand_ope & test_df and CHECKPOINT BEFORE Stage 8!
     dm_cal = fit_histgbdt_crossfit_direct_model(
         cal_df_post, user_features, item_features, item_is_ad, top_k=top_k, utility_weights=uw,
         n_folds=3 if smoke else 5, max_iter=25 if smoke else 80, seed=seed, source_split="rand_cal",
@@ -367,8 +383,6 @@ def run_v14_personalized_suite(
         "v14_personalized_kl_lcb": pers_recs,
         "global_top10_floor": floor_recs,
     }
-    if dist_recs is not None:
-        arms_recs["v14_agen_distilled"] = dist_recs
     n_perms = 4 if smoke else 10
     policies: Dict[str, Any] = {
         name: _eval_arm_full(recs, rand_ope_df, test_df, items_df, item_is_ad, dm_cal, top_k, uw, n_bootstrap, min_ess, seed, n_perms)
@@ -382,7 +396,6 @@ def run_v14_personalized_suite(
         for name, recs in arms_recs.items() if name != "sft"
     }
 
-    # Final held-out confirmation gate (strictly requires NDCG>=target, DR>kill_threshold, AND strict_dm_free_gain_passed)
     best_dr = float(policies["v14_personalized_kl_lcb"]["ope"]["item_dr"])
     best_ndcg = float(policies["v14_personalized_kl_lcb"]["ope"]["real_test"]["ndcg_at_10"])
     dm_free_ok = bool(paired_vs_sft["v14_personalized_kl_lcb"]["strict_dm_free_gain_passed"])
@@ -394,14 +407,20 @@ def run_v14_personalized_suite(
     )
     early_stop_signal = "EARLY_STOP_KILL_RULE_TRIGGERED" if pareto_kill_triggered else "PASSED"
 
-    summary = {
-        "version": "v1.4-track-a-plus",
+    distill_stats: Dict[str, Any] = {
+        "distilled": False,
+        "skipped_reason": "pending_stage8" if should_run_distill else ("EARLY_STOP_KILL_RULE_TRIGGERED" if not pre_distill_passed else "distill_flag_disabled"),
+        "rand_ope_touched": False,
+    }
+    summary: Dict[str, Any] = {
+        "version": "v1.4.1-track-a-plus",
         "mode": "smoke" if smoke else "kuairand",
         "seed": seed, "device": str(device), "num_eval_users": int(len(eval_users)),
+        "stage7_checkpoint_saved": True,
         "audit_flags": {
             "train_strictly_before_eval": bool(temporal["train_strictly_before_eval"]),
             "post_train_filter_applied": bool(post_filter_applied),
-            "rand_ope_touched": bool(rr_prov["rand_ope_touched"] or inter_prov["rand_ope_touched"] or pareto["rand_ope_touched"] or pre_distill_gate["rand_ope_touched"] or distill_stats.get("rand_ope_touched", False)),
+            "rand_ope_touched": bool(rr_prov["rand_ope_touched"] or inter_prov["rand_ope_touched"] or pareto["rand_ope_touched"] or pre_distill_gate["rand_ope_touched"]),
             "test_touched": bool(rr_prov["test_touched"] or inter_prov["test_touched"] or pareto["test_touched"] or pre_distill_gate["test_touched"]),
             "proxy_simulator_used": False,
             "rand_ope_touch_count": int(len(policies)),
@@ -424,32 +443,43 @@ def run_v14_personalized_suite(
         "policies_rand_ope": policies,
         "paired_vs_sft": paired_vs_sft,
     }
-    save_json(summary, out_dir / "v14_personalized_kl_lcb_summary.json")
+    # Mandatory Stage 1~7 persistence BEFORE Stage 8 (protects unbiased rand_ope results from any Stage 8 error)
+    torch.save(
+        {"expanded_pool": expanded_pool, "selected_pareto": sel, "pre_distill_gate": pre_distill_gate, "eval_users": eval_users, "seed": seed},
+        out_dir / "stage7_candidate_pool_cache.pt",
+    )
+    _write_v14_summary_and_report(summary, out_dir)
 
-    lines = [
-        "# v1.4 Track A+: Full-Support Personalized Contextual KL-LCB Report",
-        "",
-        f"- Mode: `{summary['mode']}` | Eval Users: `{len(eval_users)}` | Signal: **`{early_stop_signal}`**",
-        f"- Causality & Leakage: `train_strictly_before_eval={summary['audit_flags']['train_strictly_before_eval']}`, "
-        f"`post_train_filter_applied={summary['audit_flags']['post_train_filter_applied']}`, "
-        f"`rand_ope_touched={summary['audit_flags']['rand_ope_touched']}`, `test_touched={summary['audit_flags']['test_touched']}`",
-        f"- P0/P1 OOF Gate: `R2_pers={p1_gate['oof_r2_personalized']:.4f}` vs `R2_v13={p1_gate['oof_r2_item_only_v13']:.4f}` "
-        f"(`delta_R2={p1_gate['delta_r2']:+.4f}`, `AUC={p1_gate['oof_click_auc']:.4f}`, `passed={p1_gate['p1_gate_passed']}`)",
-        f"- Candidate Pool: `base={pool_diag['mean_base_pool_size']}` -> `expanded={pool_diag['mean_expanded_pool_size']}` | "
-        f"Selected: `beta_org={sel['beta_org']}, beta_ad={sel['beta_ad']}, lam_rel={sel['lambda_rel']}, alpha={sel['alpha']}`",
-        "",
-        "| Policy | ESS | item_dr | item_snips | pos_dr | PermGain | Real NDCG@10 | AdRatio | DM-Free Gain? |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
-    ]
-    for arm, res in policies.items():
-        p = paired_vs_sft.get(arm)
-        dm_ok_s = ("Y" if p["strict_dm_free_gain_passed"] else "N") if p else "anchor"
-        lines.append(
-            f"| {arm} | {res['ope']['ess']:.1f} | {res['ope']['item_dr']:.4f} | {res['ope']['item_snips']:.4f} | "
-            f"{res['pos_ope']['pos_dr']:.4f} | {res['permgain']['permgain_dr']:+.4f} | "
-            f"{res['ope']['real_test']['ndcg_at_10']:.4f} | {res['ad_ratio']:.3f} | {dm_ok_s} |"
+    # 8. Conditional A-GEN On-Support Listwise Distillation (strictly gated by Stage 6 `should_run_distill`)
+    if should_run_distill:
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        dist_model = _load_decoder(cfg, int(sid_payload["vocab_size"]), user_features, sft_ckpt, device)
+        distiller = OnSupportListwiseDistiller(dist_model, sid_payload["items"], device=device, user_features=uf_slice, tokens_per_item=tpi)
+        distill_stats = distiller.distill(
+            reranker, expanded_pool, u_ctx, user_feedback_contexts=fb_ctx,
+            beta_org=sel["beta_org"], beta_ad=sel["beta_ad"], alpha=sel["alpha"], lambda_rel=sel["lambda_rel"],
+            max_cands_per_branch=12 if smoke else 24, epochs=1 if smoke else 2,
+            batch_size=8 if smoke else 16, distill_batch_size=int(distill_batch_size), lr=5e-5, seed=seed,
         )
-    (out_dir / "v14_personalized_kl_lcb_report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        dist_recs = trie_constrained_mix_decode_batch(
+            dist_model, u_ctx, sft_trie, top_k=top_k, beam_size=int(gcfg.get("beam_size", 16)),
+            tokens_per_item=tpi, temperature=decode_temp,
+            target_ad_slots=target_ads, ad_slot_min=int(gcfg.get("ad_slot_min", 1)),
+            ad_slot_max=int(gcfg.get("ad_slot_max", 2)), device=device,
+            prefill_batch_size=int(gcfg.get("eval_batch_size", 64)), ad_slot_strategy=ad_strat,
+            user_features=uf_slice, user_feedback_contexts=fb_ctx,
+        )
+        policies["v14_agen_distilled"] = _eval_arm_full(dist_recs, rand_ope_df, test_df, items_df, item_is_ad, dm_cal, top_k, uw, n_bootstrap, min_ess, seed, n_perms)
+        paired_vs_sft["v14_agen_distilled"] = compute_paired_ope_comparison(
+            dist_recs, sft_recs, rand_ope_df, test_df=test_df, direct_model=dm_cal,
+            top_k=top_k, utility_weights=uw, n_bootstrap=n_bootstrap, min_ess=min_ess, seed=seed,
+        )
+        summary["distillation"] = distill_stats
+        summary["audit_flags"]["rand_ope_touch_count"] = int(len(policies))
+        summary["audit_flags"]["rand_ope_touched"] = bool(summary["audit_flags"]["rand_ope_touched"] or distill_stats.get("rand_ope_touched", False))
+        _write_v14_summary_and_report(summary, out_dir)
+
     return summary
 
 
@@ -464,6 +494,7 @@ def main() -> None:
     parser.add_argument("--target-ndcg", type=float, default=0.033)
     parser.add_argument("--kill-dr-threshold", type=float, default=2.30)
     parser.add_argument("--enable-distill", action="store_true")
+    parser.add_argument("--distill-batch-size", type=int, default=32)
     parser.add_argument("--n-bootstrap", type=int, default=200)
     parser.add_argument("--min-ess", type=float, default=20.0)
     args = parser.parse_args()
@@ -478,6 +509,7 @@ def main() -> None:
         min_delta_r2=float(args.min_delta_r2), min_oof_r2=float(args.min_oof_r2),
         target_ndcg=float(args.target_ndcg),
         kill_dr_threshold=float(args.kill_dr_threshold), enable_distill=bool(args.enable_distill),
+        distill_batch_size=int(args.distill_batch_size),
         n_bootstrap=int(args.n_bootstrap), min_ess=float(args.min_ess),
     )
     print((out_dir / "v14_personalized_kl_lcb_report.md").read_text(encoding="utf-8"))
