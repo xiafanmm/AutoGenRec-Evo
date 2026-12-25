@@ -221,6 +221,9 @@ def test_v20_breakthrough_smoke_cli_end_to_end(tmp_path: Path) -> None:
     assert flags["train_strictly_before_eval"] is True
     assert flags["post_train_filter_applied"] is True
     assert flags["causal_rolling_strict_lt_verified"] is True
+    assert flags["rqvae_codebook_init_loaded"] is True
+    assert summary["rqvae_codebook_init_loaded"] is True
+    assert summary["p2_align_stats"]["critic_oof_mode"] is True
     assert flags["rand_ope_touched"] is False
     assert flags["test_touched"] is False
     assert flags["proxy_simulator_used"] is False
@@ -246,17 +249,21 @@ def test_v20_counterfactual_rand_ope_test_disk_corruption_zero_diff(tmp_path: Pa
     cfg_a["data"]["num_items"] = 40
     cfg_a["data"]["num_interactions"] = 1000
     cfg_a["data"]["num_rand_interactions"] = 1000
+    cfg_a["genrec"]["max_eval_users"] = 25
     generate_synthetic_smoke(cfg_a, Path(cfg_a["paths"]["data_dir"]))
     sum_a = run_v20_model_breakthrough_suite(cfg_a, out_a, smoke=True, val_ndcg_floor=0.0, n_bootstrap=20, min_ess=1.0)
 
-    # Copy exact data dir, then heavily corrupt ALL labels in rand_ope & test on disk
+    # Copy exact data dir, then heavily corrupt ALL labels & drop 5 users in rand_ope & test on disk (W1)
     out_b = tmp_path / "run_corrupted"
     cfg_b = _prepare_smoke_cfg(base_cfg, out_b)
+    cfg_b["genrec"]["max_eval_users"] = 25
     import shutil
     shutil.copytree(Path(cfg_a["paths"]["data_dir"]), Path(cfg_b["paths"]["data_dir"]))
     for fname in ("rand_ope_interactions.csv", "test_interactions.csv"):
         p = Path(cfg_b["paths"]["data_dir"]) / fname
         df = pd.read_csv(p)
+        drop_u = set(sorted(df["user_id"].unique().tolist())[:5])
+        df = df[~df["user_id"].isin(drop_u)].copy()
         df["click"] = 0
         df["play_time"] = 0.0
         df["hate"] = 1
@@ -269,3 +276,85 @@ def test_v20_counterfactual_rand_ope_test_disk_corruption_zero_diff(tmp_path: Pa
     assert sum_a["p2_critic_gate"]["delta_r2"] == sum_b["p2_critic_gate"]["delta_r2"]
     assert sum_a["p2_pareto_selection"]["selected"] == sum_b["p2_pareto_selection"]["selected"]
     assert sum_a["p2_align_stats"]["epoch_logs"] == sum_b["p2_align_stats"]["epoch_logs"]
+
+
+def test_v20_b1_millisecond_timestamp_normalization() -> None:
+    """B1: Millisecond timestamps (>1e11) must normalize to seconds for dt/rec buckets & recency hours."""
+    offsets_sec = [0, 30, 300, 7200, 86400]
+    base_s = 1_650_000_000
+    rows_s = [
+        {"user_id": 0, "item_id": k, "timestamp": base_s + dt, "click": 1, "play_time": 25.0, "hate": 0, "ecpm_proxy": 0.0}
+        for k, dt in enumerate(offsets_sec)
+    ]
+    rows_ms = [{**r, "timestamp": int(r["timestamp"]) * 1000} for r in rows_s]
+    df_s, df_ms = pd.DataFrame(rows_s), pd.DataFrame(rows_ms)
+    d2q = fit_train_d2q_and_logq_stats(df_s, num_items=10)
+    b_s = CausalRollingContextBuilder(d2q, max_history_len=16).ingest_dataframes([df_s])
+    b_ms = CausalRollingContextBuilder(d2q, max_history_len=16).ingest_dataframes([df_ms])
+    assert b_s.ts_unit_scale == 1.0 and b_ms.ts_unit_scale == 1000.0
+
+    cutoff_s = base_s + offsets_sec[-1] + 86400  # exactly 24h after last event
+    ctxs_s, diag_s = b_s.build_eval_contexts([0], global_cutoff_ts=cutoff_s)
+    ctxs_ms, diag_ms = b_ms.build_eval_contexts([0], global_cutoff_ts=cutoff_s * 1000)
+    assert np.array_equal(ctxs_s[0]["dt"], ctxs_ms[0]["dt"])
+    assert np.array_equal(ctxs_s[0]["rec"], ctxs_ms[0]["rec"])
+    assert int(ctxs_ms[0]["dt"].min()) < 15 and int(ctxs_ms[0]["rec"].min()) < 15
+    assert diag_ms["ts_unit"] == "ms"
+    assert diag_ms["median_recency_gap_hours"] == pytest.approx(24.0, abs=1e-3)
+    assert diag_s["median_recency_gap_hours"] == pytest.approx(24.0, abs=1e-3)
+
+
+def test_v20_b2_rqvae_codebook_init_quantizers_and_legacy(tmp_path: Path) -> None:
+    """B2: extract_rqvae_codebook_init loads quantizers.{l}.embedding.weight, legacy codebooks, & warns on mismatch."""
+    rng = np.random.default_rng(7)
+    codes = rng.integers(0, 16, size=(24, 4))
+    sid_payload, _ = assign_semantic_ids(codes, ["NORMAL"] * 24, codebook_size=16)
+    w_true = rng.normal(0.0, 1.0, size=(4, 16, 12)).astype(np.float32)
+
+    p_real = tmp_path / "rqvae_real.pt"
+    torch.save({f"quantizers.{l}.embedding.weight": torch.from_numpy(w_true[l]) for l in range(4)}, p_real)
+    _, cb_real = extract_rqvae_codebook_init(sid_payload, num_items=24, rqvae_ckpt_path=p_real, strict=True)
+    assert cb_real is not None and cb_real.shape == (4, 16, 12) and np.allclose(cb_real, w_true)
+
+    p_leg = tmp_path / "rqvae_legacy.pt"
+    torch.save({f"codebooks.{l}.weight": torch.from_numpy(w_true[l]) for l in range(4)}, p_leg)
+    _, cb_leg = extract_rqvae_codebook_init(sid_payload, num_items=24, rqvae_ckpt_path=p_leg, strict=True)
+    assert cb_leg is not None and np.allclose(cb_leg, w_true)
+
+    p_bad = tmp_path / "rqvae_bad.pt"
+    torch.save({"unrelated.weight": torch.zeros(16, 12)}, p_bad)
+    with pytest.warns(RuntimeWarning, match="Failed to extract"):
+        _, cb_bad = extract_rqvae_codebook_init(sid_payload, num_items=24, rqvae_ckpt_path=p_bad, strict=False)
+    assert cb_bad is None
+    with pytest.raises(RuntimeError, match="Failed to extract"):
+        extract_rqvae_codebook_init(sid_payload, num_items=24, rqvae_ckpt_path=p_bad, strict=True)
+
+
+def test_v20_b3_chunked_float32_1d_stage1_parity() -> None:
+    """B3: Pooled Stage-1 stays 1D float32 and chunked Stage-2 streaming matches unchunked exactly."""
+    rng = np.random.default_rng(19)
+    n_u, n_i, d = 18, 30, 16
+    rows = [
+        {"user_id": int(u), "item_id": int(rng.integers(0, n_i)), "timestamp": 2000 + k,
+         "click": 1, "play_time": float(rng.uniform(2.0, 50.0)), "hate": 0, "ecpm_proxy": 0.0, "propensity": 1.0 / n_i}
+        for u in range(n_u) for k in range(12)
+    ]
+    h_map = {u: rng.normal(0.0, 1.0, size=d).astype(np.float32) for u in range(n_u)}
+    e_all = rng.normal(0.0, 1.0, size=(n_i, d)).astype(np.float32)
+    critic = BackboneNeuralResidualCritic(n_i, d_model=d, n_folds=3, n_boot_per_fold=2, rank=8, epochs=3, seed=42)
+    critic.fit(pd.DataFrame(rows), h_map, e_all, torch.device("cpu"), source_split="rand_cal", n_bootstrap=10)
+
+    h_arr = np.stack([h_map[u] for u in range(n_u)], axis=0)
+    u_ids = list(range(n_u))
+    d_big = critic.predict_full_catalog_decomposed(h_arr, oof_mode=False, chunk_size=64)
+    d_chk = critic.predict_full_catalog_decomposed(h_arr, oof_mode=False, chunk_size=5)
+    assert d_big["s1_mu"].shape == (n_i,) and d_big["s1_mu"].dtype == np.float32
+    assert d_big["s1_std"].shape == (n_i,) and d_big["hate"].shape == (n_i,)
+    assert d_big["s2_mu"].shape == (n_u, n_i) and d_big["s2_mu"].dtype == np.float32
+    for k in ("s1_mu", "s1_std", "s2_mu", "s2_std", "hate"):
+        assert float(np.max(np.abs(d_big[k] - d_chk[k]))) < 1e-6
+
+    lcb_big = critic.predict_full_catalog_lcb(h_arr, user_ids=u_ids, oof_mode=True, chunk_size=64)
+    lcb_chk = critic.predict_full_catalog_lcb(h_arr, user_ids=u_ids, oof_mode=True, chunk_size=5)
+    assert lcb_chk.dtype == np.float32 and lcb_chk.shape == (n_u, n_i)
+    assert float(np.max(np.abs(lcb_big - lcb_chk))) < 1e-6
