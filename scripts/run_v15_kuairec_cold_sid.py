@@ -30,6 +30,7 @@ from torch.utils.data import DataLoader, TensorDataset
 from data.kuairec_loader import (
     compare_kuairec_dense_paired,
     discover_kuairec_dir,
+    download_kuairec_dataset,
     encode_kuairec_chinese_text_embeddings,
     evaluate_kuairec_dense_oracle,
     generate_synthetic_kuairec_smoke,
@@ -394,6 +395,8 @@ def run_v15_kuairec_suite(
     fast_gate_only: bool = False,
     encoder_mode: str = "auto",
     n_bootstrap: int = 200,
+    auto_download: bool = False,
+    download_url: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run KuaiRec 2.0 Cold-30% Text-Semantic SID benchmark across 1..3 seeds with fast-gate early stop."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -401,15 +404,19 @@ def run_v15_kuairec_suite(
     if smoke:
         data_dir = generate_synthetic_kuairec_smoke(out_dir / "synthetic_kuairec", num_users=64, num_items=180, seed=int(seeds[0]))
     else:
-        found = discover_kuairec_dir(raw_dir)
+        found = discover_kuairec_dir(raw_dir, require_caption=True)
+        if found is None and (auto_download or download_url):
+            dest = Path(raw_dir) if raw_dir is not None else Path("data/raw/KuaiRec")
+            found = download_kuairec_dataset(dest, url=download_url)
         if found is None:
             raise FileNotFoundError(
-                f"KuaiRec 2.0 not found (checked raw_dir={raw_dir} and default paths). "
-                "Place small_matrix.csv, big_matrix.csv, kuairec_caption_category.csv there or pass --smoke."
+                f"KuaiRec 2.0 not found (checked raw_dir={raw_dir} and default paths; requires "
+                "small_matrix.csv, big_matrix.csv, and kuairec_caption_category.csv). "
+                "Pass --auto-download / --download-url / KUAIREC_DOWNLOAD_URL, or --smoke for synthetic mode."
             )
         data_dir = found
 
-    big_df, small_df, cap_df, ds_meta = load_kuairec_dataset(data_dir)
+    big_df, small_df, cap_df, ds_meta = load_kuairec_dataset(data_dir, require_captions=True)
     seed_results: List[Dict[str, Any]] = []
     for idx, s in enumerate(seeds):
         res = run_kuairec_single_seed(
@@ -441,13 +448,25 @@ def run_v15_kuairec_suite(
         agg["delta_sid_minus_rid_watch_mean"] = round(float(np.mean(d_rid)), 6)
         agg["delta_sid_minus_uniform_watch_mean"] = round(float(np.mean(d_uni)), 6)
 
-    overall_sig = seed_results[-1]["early_stop_signal"] if seed_results else "NO_SEEDS"
+    # Aggregate overall signal across ALL completed seeds (never just seed_results[-1]!)
+    if not seed_results:
+        overall_sig = "NO_SEEDS"
+    elif any(r["early_stop_signal"] == "EARLY_STOPPED_COLLISION_GATE" for r in seed_results):
+        overall_sig = "EARLY_STOPPED_COLLISION_GATE"
+    else:
+        n_pos = sum(1 for r in seed_results if r["early_stop_signal"] == "PASSED_COLD_GATE")
+        mean_d = float(agg.get("delta_sid_minus_rid_watch_mean", 0.0))
+        if mean_d > 0.0 and n_pos > len(seed_results) / 2.0:
+            overall_sig = "PASSED_COLD_GATE"
+        else:
+            overall_sig = "EARLY_STOPPED_COLD_SEED_NEGATIVE"
     summary = {
         "version": "v1.5-track-b-kuairec-cold-sid",
         "mode": "smoke" if smoke else "kuairec2",
         "dataset_meta": ds_meta,
         "seeds_requested": [int(s) for s in seeds],
         "seeds_completed": [int(r["seed"]) for r in seed_results],
+        "seeds_passed_cold_gate": int(sum(1 for r in seed_results if r["early_stop_signal"] == "PASSED_COLD_GATE")),
         "early_stop_signal": overall_sig,
         "aggregate_cold_30": agg,
         "per_seed": seed_results,
@@ -491,6 +510,8 @@ def main() -> None:
     parser.add_argument("--fast-gate-only", action="store_true")
     parser.add_argument("--encoder-mode", type=str, default="auto", choices=("auto", "bge", "tfidf"))
     parser.add_argument("--n-bootstrap", type=int, default=200)
+    parser.add_argument("--auto-download", action="store_true")
+    parser.add_argument("--download-url", type=str, default=None)
     args = parser.parse_args()
 
     out_dir = Path(args.output_dir or ("artifacts/v15_kuairec_smoke" if args.smoke else "artifacts/v15_kuairec"))
@@ -500,6 +521,7 @@ def main() -> None:
         cold_ratio=float(args.cold_ratio), max_collision_rate=float(args.max_collision_rate),
         skip_collision_gate=bool(args.skip_collision_gate), fast_gate_only=bool(args.fast_gate_only),
         encoder_mode=str(args.encoder_mode), n_bootstrap=int(args.n_bootstrap),
+        auto_download=bool(args.auto_download), download_url=args.download_url,
     )
     print((out_dir / "v15_kuairec_cold_sid_report.md").read_text(encoding="utf-8"))
 

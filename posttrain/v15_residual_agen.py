@@ -106,7 +106,15 @@ class ResidualKLLCBReranker:
         i_act = np.flatnonzero(self.item_features.std(axis=0) > 1e-8)
         self.active_i = i_act if i_act.size > 0 else np.array([0], dtype=np.int64)
 
-        # Per-fold Stage 1 (item-only) & Stage 2 (pure u x i residual) artifacts
+        # User-centered train_df embeddings so E_u[u_c . i] == 0 identically for every item i (strict orthogonality)
+        self._u_svd_c = (
+            self.inter.user_svd - self.inter.user_svd.mean(axis=0, keepdims=True)
+        ).astype(np.float32)
+        self._u_cent_c = (
+            self.inter.user_content_centroid - self.inter.user_content_centroid.mean(axis=0, keepdims=True)
+        ).astype(np.float32)
+
+        # Per-fold Stage 1 (item-only) & Stage 2 (pure orthogonal u x i residual) artifacts
         self.fold_s1_eb_mu: List[np.ndarray] = []
         self.fold_s1_eb_se: List[np.ndarray] = []
         self.fold_s1_hate: List[np.ndarray] = []
@@ -114,6 +122,7 @@ class ResidualKLLCBReranker:
         self.fold_s1_models: List[List[Any]] = []
         self.fold_s2_bilinear: List[np.ndarray] = []
         self.fold_s2_models: List[List[Any]] = []
+        self.fold_s2_item_offsets: List[np.ndarray] = []  # (n_boot, num_items) per-item de-meaning offsets
         self.oof_user_fold_map: Dict[int, int] = {}
         self.p0_residual_gate: Dict[str, Any] = {}
         self.provenance: Dict[str, Any] = {}
@@ -128,23 +137,56 @@ class ResidualKLLCBReranker:
 
     def _bilinear_score(self, u_ids: np.ndarray, i_ids: np.ndarray, w_mat: np.ndarray) -> np.ndarray:
         du, di = w_mat.shape
-        return np.sum((self.inter.user_svd[u_ids, :du] @ w_mat) * self.inter.item_svd[i_ids, :di], axis=1, dtype=np.float32)
+        return np.sum((self._u_svd_c[u_ids, :du] @ w_mat) * self.inter.item_svd[i_ids, :di], axis=1, dtype=np.float32)
 
     def _featurize_stage2_ui(
-        self, u_ids: np.ndarray, i_ids: np.ndarray, item_eb_tbl: np.ndarray, w_bi: np.ndarray
+        self, u_ids: np.ndarray, i_ids: np.ndarray, w_bi: np.ndarray
     ) -> np.ndarray:
-        """Pure `u x i` residual features (strictly from train_df + fold item_eb; ZERO rand_cal user_eb!)."""
-        ui = self.inter.featurize_pairs(u_ids, i_ids)  # (N, 8) strictly train_df
-        ieb = item_eb_tbl[i_ids]
-        b_sc = self._bilinear_score(u_ids, i_ids, w_bi)[:, None]
-        cross = np.column_stack([
-            ui[:, 0] * ieb[:, 4],  # svd_dot * item_eb_util
-            ui[:, 1] * ieb[:, 4],  # content_cos * item_eb_util
-            ui[:, 5] * ieb[:, 4],  # train_log_hist * item_eb_util
-            ui[:, 6] * ieb[:, 0],  # train_ctr * item_eb_click
-            self.item_is_ad[i_ids].astype(np.float32),
+        """Pure orthogonal `u x i` residual features (ZERO rand_cal item_eb/user_eb, ZERO item main effects!)."""
+        u = np.clip(np.asarray(u_ids, dtype=np.int64), 0, self.inter.num_users - 1)
+        i = np.clip(np.asarray(i_ids, dtype=np.int64), 0, self.inter.num_items - 1)
+        ui = self.inter.featurize_pairs(u, i)  # (N, 8) strictly train_df
+        # Replace raw dot/cos with user-centered versions so item-level mean across users == 0
+        svd_dot_c = np.sum(self._u_svd_c[u] * self.inter.item_svd[i], axis=1, dtype=np.float32)
+        cent_cos_c = np.sum(self._u_cent_c[u] * self.inter.item_norm[i], axis=1, dtype=np.float32)
+        b_sc = self._bilinear_score(u, i, w_bi)
+        # Centered user-activity x centered affinity interactions (still zero-mean across users per item)
+        u_act_c = ui[:, 5:8] - self.inter.user_train_stats.mean(axis=0, keepdims=True)
+        return np.column_stack([
+            svd_dot_c,
+            cent_cos_c,
+            b_sc,
+            ui[:, 2],  # user-author click affinity (train_df only)
+            ui[:, 3],  # user-author play affinity (train_df only)
+            ui[:, 4],  # has_author_history (train_df only)
+            svd_dot_c * u_act_c[:, 0],
+            cent_cos_c * u_act_c[:, 1],
         ]).astype(np.float32)
-        return np.concatenate([ui, b_sc, cross], axis=1)
+
+    def _estimate_item_offsets(
+        self,
+        boot_models: Sequence[Any],
+        w_bi: np.ndarray,
+        num_users: int,
+        num_items: int,
+        rng: np.random.Generator,
+        max_ref_users: int = 128,
+    ) -> np.ndarray:
+        """Compute per-item prediction mean E_{u in train_user_pop}[bm(u, i)] for exact orthogonality (0 label leak)."""
+        n_b = len(boot_models)
+        if num_users == 0 or num_items == 0:
+            return np.zeros((n_b, num_items), dtype=np.float64)
+        all_u = np.arange(int(num_users), dtype=np.int64)
+        u_ref = all_u if len(all_u) <= max_ref_users else np.sort(rng.choice(all_u, size=max_ref_users, replace=False))
+        n_u = len(u_ref)
+        u_grid = np.repeat(u_ref, num_items)
+        i_grid = np.tile(np.arange(num_items, dtype=np.int64), n_u)
+        x_grid = self._featurize_stage2_ui(u_grid, i_grid, w_bi)
+        offsets = np.zeros((n_b, num_items), dtype=np.float64)
+        for b_i, bm in enumerate(boot_models):
+            preds = bm.predict(x_grid).reshape(n_u, num_items)
+            offsets[b_i] = preds.mean(axis=0)
+        return offsets
 
     def fit(
         self,
@@ -187,18 +229,18 @@ class ResidualKLLCBReranker:
 
         self.fold_s1_eb_mu, self.fold_s1_eb_se, self.fold_s1_hate = [], [], []
         self.fold_s1_item_eb, self.fold_s1_models = [], []
-        self.fold_s2_bilinear, self.fold_s2_models = [], []
+        self.fold_s2_bilinear, self.fold_s2_models, self.fold_s2_item_offsets = [], [], []
         oof_s1 = np.zeros(len(df), dtype=np.float64)
         oof_s2 = np.zeros(len(df), dtype=np.float64)
 
         for f in range(eff_k):
             va_idx = np.flatnonzero(row_folds == f)
             tr_idx = np.flatnonzero(row_folds != f)
-            if tr_idx.size < 8 or va_idx.size == 0:
+            if tr_idx.size < 9 or va_idx.size == 0:
                 tr_idx = np.arange(len(df))
                 va_idx = np.arange(len(df))
 
-            # Stage 1: item-only EB + split-bagged HistGBDT strictly on tr_idx
+            # Stage 1 outer-fold tables strictly on tr_idx (used ONLY for va_idx / inference, NEVER for tr_idx!)
             eb_mu, eb_se, hate_eb = _compute_item_only_eb_and_se(
                 i_ids[tr_idx], y_mat[tr_idx], util[tr_idx], num_items=num_items, eb_prior=self.eb_prior
             )
@@ -207,64 +249,84 @@ class ResidualKLLCBReranker:
                 num_users=num_users, num_items=num_items, eb_prior=self.eb_prior,
             )
 
-            # Nested 2-way split inside tr_idx so Stage 1 trees & Stage 2 residual target have ZERO in-sample EB leak!
+            # Nested 3-way user-disjoint inner split (b0, b1, b2) inside tr_idx:
+            # For every row r in b_j, BOTH s1_tr_oof[r] AND x_tr_s2[r] depend STRICTLY on (b_p, b_q) != b_j!
             f_rng = np.random.default_rng(self.seed + 131 * f)
-            tr_perm = f_rng.permutation(tr_idx)
-            half = max(2, len(tr_perm) // 2)
-            bag_a, bag_b = tr_perm[:half], tr_perm[half:] if half < len(tr_perm) else tr_perm
+            tr_u_uniq = np.sort(np.unique(u_ids[tr_idx]))
+            if len(tr_u_uniq) >= 3:
+                u_perm = f_rng.permutation(tr_u_uniq)
+                u_bag = {int(u): int(idx % 3) for idx, u in enumerate(u_perm.tolist())}
+                tr_inner_f = np.array([u_bag[int(u)] for u in u_ids[tr_idx].tolist()], dtype=np.int64)
+            else:
+                tr_inner_f = f_rng.permutation(len(tr_idx)) % 3
+            bags = [tr_idx[tr_inner_f == j] for j in range(3)]
+            iebs = [
+                _compute_fold_eb_tables(u_ids[b], i_ids[b], y_mat[b], util[b], num_users, num_items, self.eb_prior)[0]
+                for b in bags
+            ]
+            eb_mus_bag = [
+                _compute_item_only_eb_and_se(i_ids[b], y_mat[b], util[b], num_items=num_items, eb_prior=self.eb_prior)[0]
+                for b in bags
+            ]
 
-            ieb_a, _ = _compute_fold_eb_tables(u_ids[bag_a], i_ids[bag_a], y_mat[bag_a], util[bag_a], num_users, num_items, self.eb_prior)
-            ieb_b, _ = _compute_fold_eb_tables(u_ids[bag_b], i_ids[bag_b], y_mat[bag_b], util[bag_b], num_users, num_items, self.eb_prior)
-
-            reg_s1_ab = HistGradientBoostingRegressor(
-                max_iter=self.max_iter_stage1, max_depth=4, min_samples_leaf=eff_leaf,
-                l2_regularization=1.0, learning_rate=0.06, random_state=self.seed + 37 * f,
-            ).fit(self._featurize_stage1_item(i_ids[bag_b], ieb_a), util[bag_b])
-            reg_s1_ba = HistGradientBoostingRegressor(
-                max_iter=self.max_iter_stage1, max_depth=4, min_samples_leaf=eff_leaf,
-                l2_regularization=1.0, learning_rate=0.06, random_state=self.seed + 37 * f + 1,
-            ).fit(self._featurize_stage1_item(i_ids[bag_a], ieb_b), util[bag_a])
-
-            # Strictly out-of-bag Stage 1 prediction for EVERY row in tr_idx -> pure OOF residual target!
+            s1_inner_models: List[Any] = []
+            w_bi_inner: List[np.ndarray] = []
             s1_tr_oof = np.empty(len(tr_idx), dtype=np.float64)
-            tr_pos = {int(row_i): pos for pos, row_i in enumerate(tr_idx.tolist())}
-            pred_on_a = 0.5 * eb_mu[i_ids[bag_a]] + 0.5 * reg_s1_ab.predict(self._featurize_stage1_item(i_ids[bag_a], ieb_b))
-            pred_on_b = 0.5 * eb_mu[i_ids[bag_b]] + 0.5 * reg_s1_ba.predict(self._featurize_stage1_item(i_ids[bag_b], ieb_a))
-            for r_i, val in zip(bag_a.tolist(), pred_on_a.tolist()):
-                s1_tr_oof[tr_pos[int(r_i)]] = val
-            for r_i, val in zip(bag_b.tolist(), pred_on_b.tolist()):
-                s1_tr_oof[tr_pos[int(r_i)]] = val
-            res_target_tr = util[tr_idx] - s1_tr_oof
+            x_tr_s2 = np.empty((len(tr_idx), 8), dtype=np.float32)
 
-            # Stage 2: fit bilinear residual on bag_a, fit shallow u x i bootstrap ensemble on res_target_tr
-            a_mask_in_tr = np.isin(tr_idx, bag_a)
-            w_bi = _fit_dual_tower_bilinear(
-                self.inter.user_svd[u_ids[tr_idx[a_mask_in_tr]], :eff_bdim],
-                self.inter.item_svd[i_ids[tr_idx[a_mask_in_tr]], :eff_bdim],
-                res_target_tr[a_mask_in_tr], ridge=30.0,
-            )
-            x_tr_s2 = self._featurize_stage2_ui(u_ids[tr_idx], i_ids[tr_idx], full_tr_ieb, w_bi)
+            for j in range(3):
+                p, q = (j + 1) % 3, (j + 2) % 3
+                other_j = np.concatenate([bags[p], bags[q]])
+                eb_mu_other, _, _ = _compute_item_only_eb_and_se(
+                    i_ids[other_j], y_mat[other_j], util[other_j], num_items=num_items, eb_prior=self.eb_prior
+                )
+                # Fit Stage-1 tree on (b_q, ieb_p) -> 0 in-sample EB leak AND 0 rows from b_j!
+                reg_pq = HistGradientBoostingRegressor(
+                    max_iter=self.max_iter_stage1, max_depth=4, min_samples_leaf=eff_leaf,
+                    l2_regularization=1.0, learning_rate=0.06, random_state=self.seed + 37 * f + j,
+                ).fit(self._featurize_stage1_item(i_ids[bags[q]], iebs[p]), util[bags[q]])
+                s1_inner_models.append(reg_pq)
+
+                # Fit bilinear residual strictly on (b_q, util[b_q] - eb_mu_p[b_q]) -> 0 rows from b_j!
+                w_bi_j = _fit_dual_tower_bilinear(
+                    self._u_svd_c[u_ids[bags[q]], :eff_bdim],
+                    self.inter.item_svd[i_ids[bags[q]], :eff_bdim],
+                    util[bags[q]] - eb_mus_bag[p][i_ids[bags[q]]], ridge=30.0,
+                )
+                w_bi_inner.append(w_bi_j)
+
+                mask_j = tr_inner_f == j
+                bj = bags[j]
+                s1_tr_oof[mask_j] = (
+                    0.5 * eb_mu_other[i_ids[bj]]
+                    + 0.5 * reg_pq.predict(self._featurize_stage1_item(i_ids[bj], iebs[p]))
+                )
+                x_tr_s2[mask_j] = self._featurize_stage2_ui(u_ids[bj], i_ids[bj], w_bi_j)
+
+            res_target_tr = util[tr_idx] - s1_tr_oof
+            w_bi_fold = np.mean(w_bi_inner, axis=0).astype(np.float32)
+
             s2_boot: List[Any] = []
             for b_i in range(self.n_boot_per_fold):
                 sel = np.arange(len(tr_idx)) if b_i == 0 else f_rng.choice(len(tr_idx), size=len(tr_idx), replace=True)
                 reg_s2 = HistGradientBoostingRegressor(
-                    max_iter=self.max_iter_stage2, max_depth=3, min_samples_leaf=max(eff_leaf, 10),
-                    l2_regularization=2.0, learning_rate=0.05, random_state=self.seed + 503 * f + 11 * b_i,
+                    max_iter=self.max_iter_stage2, max_depth=3, min_samples_leaf=max(eff_leaf, 12),
+                    l2_regularization=4.0, learning_rate=0.05, random_state=self.seed + 503 * f + 11 * b_i,
                 ).fit(x_tr_s2[sel], res_target_tr[sel])
                 s2_boot.append(reg_s2)
+
+            item_offsets = self._estimate_item_offsets(s2_boot, w_bi_fold, num_users, num_items, f_rng)
 
             self.fold_s1_eb_mu.append(eb_mu)
             self.fold_s1_eb_se.append(eb_se)
             self.fold_s1_hate.append(hate_eb)
             self.fold_s1_item_eb.append(full_tr_ieb)
-            self.fold_s1_models.append([reg_s1_ab, reg_s1_ba])
-            self.fold_s2_bilinear.append(w_bi)
+            self.fold_s1_models.append(s1_inner_models)
+            self.fold_s2_bilinear.append(w_bi_fold)
             self.fold_s2_models.append(s2_boot)
+            self.fold_s2_item_offsets.append(item_offsets)
 
-            x_va_s1 = self._featurize_stage1_item(i_ids[va_idx], full_tr_ieb)
-            s1_va = 0.5 * eb_mu[i_ids[va_idx]] + 0.25 * (reg_s1_ab.predict(x_va_s1) + reg_s1_ba.predict(x_va_s1))
-            x_va_s2 = self._featurize_stage2_ui(u_ids[va_idx], i_ids[va_idx], full_tr_ieb, w_bi)
-            s2_va = np.mean([bm.predict(x_va_s2) for bm in s2_boot], axis=0)
+            s1_va, _, s2_va, _, _ = self._eval_fold_components(u_ids[va_idx], i_ids[va_idx], f)
             oof_s1[va_idx] = s1_va
             oof_s2[va_idx] = s2_va
 
@@ -279,6 +341,17 @@ class ResidualKLLCBReranker:
         res_r2 = float(1.0 - np.mean((res_true - oof_s2) ** 2) / max(float(np.var(res_true)), 1e-12))
         tau_info = _within_user_kendall_gain(u_ids, util, oof_s1 + oof_s2, oof_s1, n_bootstrap=n_bootstrap, seed=self.seed)
 
+        # Between-item variance share of oof_s2 (orthogonality diagnostic: should stay near 0 on pure-item data)
+        tot_s2_var = float(np.var(oof_s2))
+        if tot_s2_var > 1e-12:
+            cnt_i = np.bincount(i_ids, minlength=num_items).astype(np.float64)
+            sum_i = np.bincount(i_ids, weights=oof_s2, minlength=num_items)
+            mean_i = np.divide(sum_i, np.maximum(cnt_i, 1.0))
+            between_var = float(np.var(mean_i[i_ids]))
+            between_item_var_share = float(between_var / tot_s2_var)
+        else:
+            between_item_var_share = 0.0
+
         p0_passed = bool((delta_r2 >= float(min_delta_r2)) or (tau_info["delta_tau_ci_95"][0] > 0.0))
         self.p0_residual_gate = {
             "user_disjoint_folds": int(eff_k),
@@ -286,6 +359,7 @@ class ResidualKLLCBReranker:
             "oof_r2_stage1_plus_residual": round(r2_comb, 6),
             "delta_r2": round(delta_r2, 6),
             "residual_target_r2": round(res_r2, 6),
+            "s2_between_item_var_share": round(between_item_var_share, 6),
             "within_user_kendall": tau_info,
             "min_delta_r2": float(min_delta_r2),
             "residual_signal_passed": p0_passed,
@@ -311,16 +385,18 @@ class ResidualKLLCBReranker:
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         ieb = self.fold_s1_item_eb[f]
         x1 = self._featurize_stage1_item(i_arr, ieb)
-        m_ab, m_ba = self.fold_s1_models[f]
         p_eb = self.fold_s1_eb_mu[f][i_arr]
-        p_ab = m_ab.predict(x1)
-        p_ba = m_ba.predict(x1)
-        s1_mu = 0.5 * p_eb + 0.25 * (p_ab + p_ba)
-        s1_se = np.sqrt(self.fold_s1_eb_se[f][i_arr] ** 2 + 0.25 * ((p_ab - p_ba) ** 2))
+        s1_preds = np.stack([m.predict(x1) for m in self.fold_s1_models[f]], axis=0)
+        s1_mu = 0.5 * p_eb + 0.5 * s1_preds.mean(axis=0)
+        s1_se = np.sqrt(self.fold_s1_eb_se[f][i_arr] ** 2 + s1_preds.var(axis=0))
         hate_i = self.fold_s1_hate[f][i_arr]
 
-        x2 = self._featurize_stage2_ui(u_arr, i_arr, ieb, self.fold_s2_bilinear[f])
-        b_preds = np.stack([bm.predict(x2) for bm in self.fold_s2_models[f]], axis=0)
+        x2 = self._featurize_stage2_ui(u_arr, i_arr, self.fold_s2_bilinear[f])
+        item_offs = self.fold_s2_item_offsets[f]  # (n_boot, num_items)
+        b_preds = np.stack(
+            [bm.predict(x2) - item_offs[b_i, i_arr] for b_i, bm in enumerate(self.fold_s2_models[f])],
+            axis=0,
+        )
         s2_mu = b_preds.mean(axis=0)
         s2_std = b_preds.std(axis=0)
         return s1_mu, s1_se, s2_mu, s2_std, hate_i
@@ -549,7 +625,7 @@ def _compute_anchor_token_forward_kl(
         clipped_ctxs.append(cc)
         buckets.setdefault(len(cc), []).append(idx)
 
-    per_ex_kls: List[torch.Tensor] = []
+    ordered_kls: List[Optional[torch.Tensor]] = [None] * len(ctxs)
     for ctx_len, idxs in buckets.items():
         b_inps = [clipped_ctxs[i] + [int(t) for t in anchor_toks[i]][:-1] for i in idxs]
         inp_t = torch.tensor(b_inps, dtype=torch.long, device=device)
@@ -584,9 +660,10 @@ def _compute_anchor_token_forward_kl(
             pol_logits, _ = policy(inp_t)
         pol_lp = F.log_softmax(pol_logits[:, ctx_len : ctx_len + cond_steps, :].float(), dim=-1)
         kl = (ref_p * (ref_lp - pol_lp)).sum(dim=-1).mean(dim=-1)  # (B_bucket,)
-        per_ex_kls.append(kl)
+        for pos, orig_idx in enumerate(idxs):
+            ordered_kls[orig_idx] = kl[pos]
 
-    return torch.cat(per_ex_kls, dim=0)
+    return torch.stack([t for t in ordered_kls if t is not None], dim=0)
 
 
 class AGENPlusDistiller:
@@ -637,6 +714,9 @@ class AGENPlusDistiller:
         seed: int = 42,
     ) -> Dict[str, Any]:
         """Distill strong teacher into GenRecDecoder with 8:2 ORG/AD weights & 4-ep full-Trie Token-KL."""
+        torch.manual_seed(int(seed))
+        if self.device.type == "cuda":
+            torch.cuda.manual_seed_all(int(seed))
         configure_cuda_perf(self.device)
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
