@@ -13,8 +13,10 @@ Provides:
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
+import re
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -26,10 +28,20 @@ from sklearn.decomposition import TruncatedSVD
 from sklearn.feature_extraction.text import TfidfVectorizer
 
 REQUIRED_KUAIREC_FILES = ("small_matrix.csv", "big_matrix.csv", "kuairec_caption_category.csv")
+OPTIONAL_KUAIREC_META_FILES = ("item_categories.csv", "item_daily_features.csv")
+
+STATIC_DAILY_NUMERIC_COLS = ("video_duration", "server_width", "server_height", "video_width", "video_height")
+STATIC_DAILY_DATE_COLS = ("upload_dt",)
+STATIC_DAILY_CAT_COLS = (
+    "author_id", "video_type", "upload_type", "visible_status", "music_id", "video_tag_id", "video_tag_name",
+)
+STATIC_DAILY_WHITELIST = frozenset(
+    {"video_id", *STATIC_DAILY_NUMERIC_COLS, *STATIC_DAILY_DATE_COLS, *STATIC_DAILY_CAT_COLS}
+)
 
 KUAIREC_MIRROR_URLS = (
-    "https://zenodo.org/records/12528589/files/KuaiRec%202.0.zip?download=1",
-    "https://nas.chongminggao.top:4430/datasets/KuaiRec.zip",
+    "https://zenodo.org/records/18164998/files/KuaiRec.zip?download=1",
+    "https://zenodo.org/records/18164998/files/KuaiRec.zip",
 )
 
 KUAIREC_SEARCH_PATHS = (
@@ -105,8 +117,7 @@ def download_kuairec_dataset(
                         break
                     fout.write(chunk)
             with zipfile.ZipFile(zip_path, "r") as zf:
-                want = set(REQUIRED_KUAIREC_FILES)
-                extracted = 0
+                want = set(REQUIRED_KUAIREC_FILES) | set(OPTIONAL_KUAIREC_META_FILES)
                 for info in zf.infolist():
                     base = Path(info.filename).name
                     if base in want and not info.is_dir():
@@ -117,11 +128,10 @@ def download_kuairec_dataset(
                                 if not buf:
                                     break
                                 dst.write(buf)
-                        extracted += 1
             if zip_path.exists():
                 zip_path.unlink()
             found = discover_kuairec_dir(target, require_caption=True)
-            if found is not None and extracted >= len(REQUIRED_KUAIREC_FILES):
+            if found is not None:
                 return found
             errors.append(f"{candidate_url}: archive missing required files {REQUIRED_KUAIREC_FILES}")
         except Exception as exc:
@@ -172,6 +182,35 @@ def generate_synthetic_kuairec_smoke(
             "third_level_category_name": p1,
         })
     pd.DataFrame(cap_rows).to_csv(out / "kuairec_caption_category.csv", index=False)
+
+    # Static item_categories.csv & item_daily_features.csv (includes decoy interaction cols to test whitelist!)
+    cat_rows = [
+        {"video_id": int(iid), "feat": f"[{int(item_topics[iid])}, {int((item_topics[iid] + iid % 4) % 31)}]"}
+        for iid in range(num_items)
+    ]
+    pd.DataFrame(cat_rows).to_csv(out / "item_categories.csv", index=False)
+    daily_rows: List[Dict[str, Any]] = []
+    for iid in range(num_items):
+        day_off = int(rng.integers(1, 28))
+        daily_rows.append({
+            "video_id": int(iid),
+            "date": 20200701,
+            "author_id": int(rng.integers(1000, 1000 + max(30, num_items // 2))),
+            "video_type": "NORMAL",
+            "upload_dt": f"2020-06-{day_off:02d}",
+            "upload_type": ["ShortCamera", "LongImport", "Kmovie"][iid % 3],
+            "visible_status": 0,
+            "video_duration": int(rng.integers(6_000, 180_000)),
+            "server_width": int([720, 1080][iid % 2]),
+            "server_height": int([1280, 1920][iid % 2]),
+            "music_id": int(rng.integers(5000, 5000 + max(40, num_items))),
+            "video_tag_id": int(item_topics[iid] * 10 + (iid % 7)),
+            # Decoy interaction columns that MUST NEVER be read by the static loader
+            "play_cnt": int(rng.integers(10, 50_000)),
+            "like_cnt": int(rng.integers(0, 5_000)),
+            "show_cnt": int(rng.integers(50, 200_000)),
+        })
+    pd.DataFrame(daily_rows).to_csv(out / "item_daily_features.csv", index=False)
 
     # Topic-grounded latent user preferences -> realistic correlated watch_ratio matrix
     u_pref = rng.normal(0.0, 1.0, size=(num_users, n_topics))
@@ -281,6 +320,31 @@ def load_kuairec_dataset(
     else:
         cap_c = pd.DataFrame({"video_id": all_videos, "item_id": np.arange(len(all_videos), dtype=np.int64)})
 
+    # Optional strictly-static non-interaction item metadata (ZERO play/click/like/show stats!)
+    cat_path = rdir / "item_categories.csv"
+    daily_path = rdir / "item_daily_features.csv"
+    static_cols_loaded: List[str] = []
+    if cat_path.exists():
+        ic_raw = pd.read_csv(cat_path, usecols=lambda c: c in {"video_id", "feat"})
+        if "video_id" in ic_raw.columns and "feat" in ic_raw.columns:
+            ic_raw["video_id"] = pd.to_numeric(ic_raw["video_id"], errors="coerce")
+            ic_raw = ic_raw.dropna(subset=["video_id"]).copy()
+            ic_raw["video_id"] = ic_raw["video_id"].astype(int)
+            ic_al = ic_raw.drop_duplicates(subset=["video_id"], keep="first").set_index("video_id").reindex(all_videos)
+            cap_c["item_cat_feat"] = ic_al["feat"].to_numpy()
+            static_cols_loaded.append("item_cat_feat")
+    if daily_path.exists():
+        id_raw = pd.read_csv(daily_path, usecols=lambda c: c in STATIC_DAILY_WHITELIST)
+        if "video_id" in id_raw.columns and len(id_raw.columns) > 1:
+            id_raw["video_id"] = pd.to_numeric(id_raw["video_id"], errors="coerce")
+            id_raw = id_raw.dropna(subset=["video_id"]).copy()
+            id_raw["video_id"] = id_raw["video_id"].astype(int)
+            id_al = id_raw.drop_duplicates(subset=["video_id"], keep="first").set_index("video_id").reindex(all_videos)
+            for col in id_al.columns:
+                if col not in cap_c.columns:
+                    cap_c[col] = id_al[col].to_numpy()
+                    static_cols_loaded.append(str(col))
+
     n_su = int(small_df["user_id"].nunique())
     n_si = int(small_df["item_id"].nunique())
     density = float(len(small_df) / max(1, n_su * n_si))
@@ -294,6 +358,9 @@ def load_kuairec_dataset(
         "small_density": round(density, 6),
         "big_rows": int(len(big_df)),
         "has_caption_file": bool(cap_path.exists()),
+        "has_item_categories": bool(cat_path.exists()),
+        "has_item_daily_static": bool(daily_path.exists()),
+        "static_meta_cols_loaded": static_cols_loaded,
     }
     return big_df, small_df, cap_c, meta
 
@@ -400,6 +467,104 @@ def _compose_chinese_text_corpus(
     return texts, coverage
 
 
+def _hash_feature_into_vec(vec: np.ndarray, key: str, weight: float = 1.0) -> None:
+    """Deterministic BLAKE2b 2-bucket signed feature hashing (0 cold-vocab leakage)."""
+    dim = int(vec.shape[0])
+    if dim == 0:
+        return
+    digest = hashlib.blake2b(key.encode("utf-8"), digest_size=8).digest()
+    h1 = int.from_bytes(digest[:4], "little")
+    h2 = int.from_bytes(digest[4:], "little")
+    vec[h1 % dim] += weight if ((h1 >> 31) & 1) == 0 else -weight
+    vec[h2 % dim] += (0.5 * weight) if ((h2 >> 31) & 1) == 0 else -(0.5 * weight)
+
+
+def encode_kuairec_static_metadata(
+    caption_df: pd.DataFrame,
+    num_items: int,
+    warm_item_mask: Optional[np.ndarray] = None,
+    hash_dim: int = 16,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Encode strictly static non-interaction KuaiRec item metadata (0 interaction leakage)."""
+    n = int(num_items)
+    warm_idx = np.flatnonzero(warm_item_mask) if warm_item_mask is not None else np.arange(n)
+    if warm_idx.size < 2:
+        warm_idx = np.arange(n)
+
+    used_cols: List[str] = []
+    num_blocks: List[np.ndarray] = []
+
+    for col in STATIC_DAILY_NUMERIC_COLS:
+        if col not in caption_df.columns:
+            continue
+        raw = pd.to_numeric(caption_df[col].iloc[:n], errors="coerce").to_numpy(dtype=np.float64)
+        if len(raw) < n:
+            raw = np.pad(raw, (0, n - len(raw)), constant_values=np.nan)
+        vals = np.log1p(np.clip(np.where(np.isfinite(raw), raw, np.nan), 0.0, None))
+        w_vals = vals[warm_idx]
+        fin_w = w_vals[np.isfinite(w_vals)]
+        if fin_w.size == 0:
+            continue
+        med = float(np.median(fin_w))
+        filled = np.where(np.isfinite(vals), vals, med)
+        mu = float(np.mean(filled[warm_idx]))
+        sd = max(float(np.std(filled[warm_idx])), 1e-4)
+        num_blocks.append(np.clip((filled - mu) / sd, -4.0, 4.0).astype(np.float32)[:, None])
+        used_cols.append(col)
+
+    for col in STATIC_DAILY_DATE_COLS:
+        if col not in caption_df.columns:
+            continue
+        dt_ser = pd.to_datetime(caption_df[col].iloc[:n], errors="coerce")
+        ord_vals = np.where(dt_ser.notna(), dt_ser.astype("int64").to_numpy(dtype=np.float64) / 8.64e13, np.nan)
+        if len(ord_vals) < n:
+            ord_vals = np.pad(ord_vals, (0, n - len(ord_vals)), constant_values=np.nan)
+        fin_w = ord_vals[warm_idx][np.isfinite(ord_vals[warm_idx])]
+        if fin_w.size == 0:
+            continue
+        med = float(np.median(fin_w))
+        filled = np.where(np.isfinite(ord_vals), ord_vals, med)
+        mu = float(np.mean(filled[warm_idx]))
+        sd = max(float(np.std(filled[warm_idx])), 1e-4)
+        num_blocks.append(np.clip((filled - mu) / sd, -4.0, 4.0).astype(np.float32)[:, None])
+        used_cols.append(col)
+
+    h_mat = np.zeros((n, int(hash_dim)), dtype=np.float32)
+    cat_cols = [c for c in STATIC_DAILY_CAT_COLS if c in caption_df.columns]
+    feat_col = "item_cat_feat" if "item_cat_feat" in caption_df.columns else ("feat" if "feat" in caption_df.columns else None)
+    if cat_cols or feat_col is not None:
+        used_cols.extend(cat_cols)
+        if feat_col is not None:
+            used_cols.append(feat_col)
+        for idx in range(min(n, len(caption_df))):
+            row = caption_df.iloc[idx]
+            for col in cat_cols:
+                v = row[col]
+                if pd.notna(v):
+                    s = str(v).strip()
+                    if s and s.lower() not in ("nan", "none", "unknown", "-1", "-1.0"):
+                        _hash_feature_into_vec(h_mat[idx], f"{col}={s}", weight=1.0)
+            if feat_col is not None and pd.notna(row[feat_col]):
+                for tok in re.findall(r"-?\d+", str(row[feat_col])):
+                    _hash_feature_into_vec(h_mat[idx], f"cat={tok}", weight=0.8)
+
+    if not used_cols:
+        return np.zeros((n, 0), dtype=np.float32), {"static_meta_active": False, "static_meta_cols_used": []}
+
+    parts: List[np.ndarray] = []
+    if num_blocks:
+        n_mat = np.concatenate(num_blocks, axis=1)
+        n_norm = np.linalg.norm(n_mat, axis=1, keepdims=True)
+        parts.append(np.where(n_norm > 1e-6, n_mat / np.maximum(n_norm, 1e-6), 0.0).astype(np.float32))
+    if cat_cols or feat_col is not None:
+        h_norm = np.linalg.norm(h_mat, axis=1, keepdims=True)
+        parts.append(np.where(h_norm > 1e-6, h_mat / np.maximum(h_norm, 1e-6), 0.0).astype(np.float32))
+    meta_emb = np.concatenate(parts, axis=1)
+    m_norm = np.linalg.norm(meta_emb, axis=1, keepdims=True)
+    meta_emb = np.where(m_norm > 1e-6, meta_emb / np.maximum(m_norm, 1e-6), 0.0).astype(np.float32)
+    return meta_emb, {"static_meta_active": True, "static_meta_cols_used": used_cols, "static_meta_dim": int(meta_emb.shape[1])}
+
+
 def encode_kuairec_chinese_text_embeddings(
     caption_df: pd.DataFrame,
     num_items: int,
@@ -409,6 +574,8 @@ def encode_kuairec_chinese_text_embeddings(
     dim: int = 64,
     seed: int = 42,
     min_valid_coverage: float = 0.50,
+    meta_weight: float = 0.20,
+    meta_hash_dim: int = 16,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Build high-entropy Chinese semantic text embeddings with ZERO cold-interaction leakage."""
     texts, valid_cov = _compose_chinese_text_corpus(caption_df, num_items, min_valid_coverage=min_valid_coverage)
@@ -452,16 +619,41 @@ def encode_kuairec_chinese_text_embeddings(
             emb = x_tfidf.toarray().astype(np.float32)
 
     norms = np.linalg.norm(emb, axis=1, keepdims=True)
-    emb_norm = (emb / np.maximum(norms, 1e-6)).astype(np.float32)
+    text_emb_norm = (emb / np.maximum(norms, 1e-6)).astype(np.float32)
+    text_unique_cnt = int(len({row.tobytes() for row in np.round(text_emb_norm, 4)}))
+
+    meta_fused = False
+    meta_diag: Dict[str, Any] = {"static_meta_active": False, "static_meta_cols_used": []}
+    eff_w = max(0.0, float(meta_weight))
+    if eff_w > 0.0:
+        meta_emb, meta_diag = encode_kuairec_static_metadata(
+            caption_df, num_items=num_items, warm_item_mask=warm_item_mask, hash_dim=int(meta_hash_dim)
+        )
+        if meta_diag.get("static_meta_active", False) and meta_emb.shape[1] > 0:
+            fused = np.concatenate([text_emb_norm, (eff_w * meta_emb).astype(np.float32)], axis=1)
+            f_norms = np.linalg.norm(fused, axis=1, keepdims=True)
+            emb_norm = (fused / np.maximum(f_norms, 1e-6)).astype(np.float32)
+            meta_fused = True
+        else:
+            emb_norm = text_emb_norm
+    else:
+        emb_norm = text_emb_norm
+
     rounded = np.round(emb_norm, 4)
     n_unique = int(len({row.tobytes() for row in rounded}))
     diag = {
         "encoder_backend": used_backend,
         "embedding_dim": int(emb_norm.shape[1]),
         "num_items": int(num_items),
+        "text_only_unique_count": text_unique_cnt,
+        "text_only_unique_ratio": round(float(text_unique_cnt / max(1, num_items)), 6),
         "unique_embedding_count": n_unique,
         "unique_embedding_ratio": round(float(n_unique / max(1, num_items)), 6),
         "valid_text_coverage": round(float(valid_cov), 6),
+        "static_meta_fused": bool(meta_fused),
+        "static_meta_weight": float(eff_w if meta_fused else 0.0),
+        "text_cosine_share": round(float(1.0 / (1.0 + eff_w * eff_w)) if meta_fused else 1.0, 6),
+        "static_meta_cols_used": list(meta_diag.get("static_meta_cols_used", [])),
         "interaction_data_touched": False,
     }
     return emb_norm, diag
