@@ -14,6 +14,7 @@ import pytest
 import torch
 
 from data.kuairec_loader import (
+    KUAIREC_MIRROR_URLS,
     compare_kuairec_dense_paired,
     discover_kuairec_dir,
     download_kuairec_dataset,
@@ -26,6 +27,7 @@ from data.kuairec_loader import (
 from data.preprocess import generate_synthetic_smoke
 from eval_ope.unbiased_ope import load_rand_ope_readonly
 from models.genrec.model import GenRecDecoder
+from models.rqvae.letter_rqvae import train_letter_rqvae_pipeline
 from models.rqvae.train_rqvae import BOS_TOKEN_ID, PAD_TOKEN_ID, assign_semantic_ids
 from models.utils import load_config, load_json
 from posttrain.v14_personalized import TrainOnlyInteractionFeaturizer
@@ -360,3 +362,71 @@ def test_v15_b3_kuairec_missing_captions_reject_and_local_zip_download(tmp_path:
     no_cols_cap = pd.DataFrame({"video_id": np.arange(20)})
     with pytest.raises(ValueError, match="none of the required"):
         encode_kuairec_chinese_text_embeddings(no_cols_cap, num_items=20, encoder_mode="tfidf", dim=8, seed=42)
+
+
+def test_v15_1_duplicate_captions_static_meta_fusion_and_zero_leak(tmp_path: Path) -> None:
+    """v1.5.1: Zenodo 18164998 default, duplicate-caption de-collision (<5%), & 0 dynamic/cold leak."""
+    assert "18164998" in KUAIREC_MIRROR_URLS[0]
+
+    raw_dir = generate_synthetic_kuairec_smoke(tmp_path / "kuairec_dup", num_users=50, num_items=180, seed=42)
+    # Inject 15% exact duplicate captions (mirroring real KuaiRec 2.0's 8.6% duplicate captions)
+    cap_csv = pd.read_csv(raw_dir / "kuairec_caption_category.csv")
+    dup_template = cap_csv.iloc[0].copy()
+    for idx in range(1, 28):
+        for col in ("manual_cover_text", "caption", "topic_tag", "first_level_category_name", "second_level_category_name", "third_level_category_name"):
+            cap_csv.at[idx, col] = dup_template[col]
+    cap_csv.to_csv(raw_dir / "kuairec_caption_category.csv", index=False)
+
+    big_df, small_df, cap_df, meta = load_kuairec_dataset(raw_dir, require_captions=True)
+    assert meta["has_item_categories"] is True and meta["has_item_daily_static"] is True
+    for forbidden in ("play_cnt", "like_cnt", "show_cnt", "date"):
+        assert forbidden not in cap_df.columns
+
+    cold_ids, _, warm_big, split_diag = split_kuairec_cold_items_and_mask(big_df, small_df, meta["num_items"], cold_ratio=0.30, seed=42)
+    assert split_diag["cold_interactions_leaked"] == 0
+    warm_mask = np.ones(meta["num_items"], dtype=np.bool_)
+    warm_mask[cold_ids] = False
+
+    # Pure text vs fused text+static-meta: unique_emb jumps from <=0.88 to >=0.99 & RQ-VAE collision < 5%
+    _, diag_text_only = encode_kuairec_chinese_text_embeddings(cap_df, meta["num_items"], warm_mask, encoder_mode="tfidf", dim=32, seed=42, meta_weight=0.0)
+    emb_fused, diag_fused = encode_kuairec_chinese_text_embeddings(cap_df, meta["num_items"], warm_mask, encoder_mode="tfidf", dim=32, seed=42, meta_weight=0.20)
+    assert diag_text_only["unique_embedding_ratio"] <= 0.88
+    assert diag_fused["static_meta_fused"] is True
+    assert diag_fused["unique_embedding_ratio"] >= 0.99
+    assert diag_fused["text_cosine_share"] > 0.95
+
+    items_meta_dir = tmp_path / "items_meta"
+    items_meta_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({"item_id": np.arange(meta["num_items"]), "video_type": ["NORMAL"] * meta["num_items"], "is_ad": 0}).to_csv(items_meta_dir / "items.csv", index=False)
+    rq_cfg = {
+        "seed": 42, "device": "cpu", "paths": {"data_dir": str(items_meta_dir)},
+        "rqvae": {"num_layers": 4, "codebook_size": 64, "hidden_dim": 64, "latent_dim": 32, "commitment_cost": 0.25, "sinkhorn_eps": 0.05, "sinkhorn_iters": 3, "batch_size": 32, "epochs": 80, "lr": 3e-3, "kmeans_init": True},
+    }
+    rq_stats = train_letter_rqvae_pipeline(
+        rq_cfg, symmetric_features=emb_fused, warm_collab_targets=np.zeros((meta["num_items"], 16), np.float32),
+        active_warm_mask=np.zeros(meta["num_items"], dtype=bool), cold_item_ids=cold_ids,
+        output_dir=tmp_path / "rq_out", lambda_cf=0.02, lambda_div=0.002, sinkhorn_last_layer_only=True,
+    )
+    assert rq_stats["raw_collision_rate"] < 0.05
+
+    # Counterfactual 1: corrupt decoy interaction cols in item_daily_features.csv & cold rows in big_matrix.csv -> diff == 0.0
+    daily_mut = pd.read_csv(raw_dir / "item_daily_features.csv")
+    daily_mut["play_cnt"] = 999_999_999
+    daily_mut["like_cnt"] = 888_888_888
+    daily_mut["show_cnt"] = 777_777_777
+    daily_mut.to_csv(raw_dir / "item_daily_features.csv", index=False)
+    big_mut = pd.read_csv(raw_dir / "big_matrix.csv")
+    big_mut.loc[big_mut["video_id"].isin(set(cold_ids.tolist())), "watch_ratio"] = 4.99
+    big_mut.to_csv(raw_dir / "big_matrix.csv", index=False)
+    _, _, cap_mut_loaded, _ = load_kuairec_dataset(raw_dir, require_captions=True)
+    emb_after_inter_mut, _ = encode_kuairec_chinese_text_embeddings(cap_mut_loaded, meta["num_items"], warm_mask, encoder_mode="tfidf", dim=32, seed=42, meta_weight=0.20)
+    assert float(np.max(np.abs(emb_fused - emb_after_inter_mut))) == 0.0
+
+    # Counterfactual 2: corrupt cold items' static metadata -> warm items' embeddings diff == 0.0
+    cap_cold_mut = cap_df.copy()
+    c_mask = cap_cold_mut["item_id"].isin(set(cold_ids.tolist()))
+    cap_cold_mut.loc[c_mask, "video_duration"] = 999_999
+    cap_cold_mut.loc[c_mask, "author_id"] = 9_999_999
+    cap_cold_mut.loc[c_mask, "music_id"] = 8_888_888
+    emb_after_cold_mut, _ = encode_kuairec_chinese_text_embeddings(cap_cold_mut, meta["num_items"], warm_mask, encoder_mode="tfidf", dim=32, seed=42, meta_weight=0.20)
+    assert float(np.max(np.abs(emb_fused[warm_mask] - emb_after_cold_mut[warm_mask]))) == 0.0

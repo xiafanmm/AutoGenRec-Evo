@@ -221,6 +221,7 @@ def run_kuairec_single_seed(
     max_collision_rate: float = 0.05,
     skip_collision_gate: bool = False,
     encoder_mode: str = "auto",
+    meta_weight: float = 0.20,
     n_bootstrap: int = 200,
     device: torch.device | None = None,
 ) -> Dict[str, Any]:
@@ -238,10 +239,11 @@ def run_kuairec_single_seed(
     warm_mask = np.ones(num_items, dtype=np.bool_)
     warm_mask[cold_ids] = False
 
-    # 2. High-entropy Chinese text embeddings (strictly 0 interaction touch) + warm-only SVD targets
+    # 2. High-entropy Chinese text embeddings + low-weight static non-interaction metadata (0 interaction touch)
     text_emb, text_diag = encode_kuairec_chinese_text_embeddings(
         caption_df, num_items=num_items, warm_item_mask=warm_mask,
-        encoder_mode="tfidf" if smoke else encoder_mode, dim=32 if smoke else 64, seed=seed,
+        encoder_mode="tfidf" if smoke else encoder_mode, dim=32 if smoke else 64,
+        seed=seed, meta_weight=float(meta_weight),
     )
     warm_svd, active_warm = _build_warm_svd_targets(
         warm_big, num_items=num_items, warm_mask=warm_mask, collab_dim=16 if smoke else 24, seed=seed
@@ -394,6 +396,7 @@ def run_v15_kuairec_suite(
     skip_collision_gate: bool = False,
     fast_gate_only: bool = False,
     encoder_mode: str = "auto",
+    meta_weight: float = 0.20,
     n_bootstrap: int = 200,
     auto_download: bool = False,
     download_url: Optional[str] = None,
@@ -424,7 +427,7 @@ def run_v15_kuairec_suite(
             num_items=int(ds_meta["num_items"]), out_dir=out_dir, seed=int(s),
             smoke=smoke, cold_ratio=cold_ratio, max_collision_rate=max_collision_rate,
             skip_collision_gate=skip_collision_gate, encoder_mode=encoder_mode,
-            n_bootstrap=n_bootstrap, device=dev,
+            meta_weight=float(meta_weight), n_bootstrap=n_bootstrap, device=dev,
         )
         seed_results.append(res)
         if fast_gate_only and idx == 0 and res["early_stop_signal"] != "PASSED_COLD_GATE":
@@ -485,7 +488,8 @@ def run_v15_kuairec_suite(
         sd = r["split_diag"]
         lines.append(
             f"- Seed `{r['seed']}`: signal=`{r['early_stop_signal']}`, `raw_collision_rate={cg['raw_collision_rate']:.4f}`, "
-            f"`encoder={td['encoder_backend']}`, `unique_emb={td['unique_embedding_ratio']:.4f}`, "
+            f"`encoder={td['encoder_backend']}`, `unique_emb={td['unique_embedding_ratio']:.4f}` "
+            f"(text_only=`{td.get('text_only_unique_ratio', td['unique_embedding_ratio']):.4f}`, meta_fused=`{td.get('static_meta_fused', False)}`), "
             f"`cold_leaked={sd['cold_interactions_leaked']}`, `small_overlap={sd['small_matrix_pair_overlap']}`"
         )
         if "cold_30" in r["subsets"]:
@@ -509,6 +513,7 @@ def main() -> None:
     parser.add_argument("--skip-collision-gate", action="store_true")
     parser.add_argument("--fast-gate-only", action="store_true")
     parser.add_argument("--encoder-mode", type=str, default="auto", choices=("auto", "bge", "tfidf"))
+    parser.add_argument("--meta-weight", type=float, default=0.20)
     parser.add_argument("--n-bootstrap", type=int, default=200)
     parser.add_argument("--auto-download", action="store_true")
     parser.add_argument("--download-url", type=str, default=None)
@@ -520,8 +525,8 @@ def main() -> None:
         out_dir=out_dir, raw_dir=args.raw_dir, smoke=bool(args.smoke), seeds=seeds,
         cold_ratio=float(args.cold_ratio), max_collision_rate=float(args.max_collision_rate),
         skip_collision_gate=bool(args.skip_collision_gate), fast_gate_only=bool(args.fast_gate_only),
-        encoder_mode=str(args.encoder_mode), n_bootstrap=int(args.n_bootstrap),
-        auto_download=bool(args.auto_download), download_url=args.download_url,
+        encoder_mode=str(args.encoder_mode), meta_weight=float(args.meta_weight),
+        n_bootstrap=int(args.n_bootstrap), auto_download=bool(args.auto_download), download_url=args.download_url,
     )
     print((out_dir / "v15_kuairec_cold_sid_report.md").read_text(encoding="utf-8"))
 
