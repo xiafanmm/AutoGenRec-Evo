@@ -26,13 +26,15 @@ import torch.nn.functional as F
 
 from eval_ope.unbiased_ope import (
     DEFAULT_UTILITY_WEIGHTS,
+    _compute_policy_pi_probs,
     compute_item_slot_utility,
     compute_real_test_ranking_metrics,
     evaluate_policy_unbiased_ope,
+    prepare_ope_eval_context,
 )
 from models.genrec.model import DecoderBlock, PEPNetGateNU, RMSNorm
 from models.genrec.trie import _interleave_mix_slate
-from models.utils import amp_autocast_context, build_adamw, configure_cuda_perf
+from models.utils import amp_autocast_context, build_adamw, build_grad_scaler, configure_cuda_perf
 from posttrain.v14_personalized import _within_user_kendall_gain, filter_post_train_cal_df
 from posttrain.v15_residual_agen import _compute_item_only_eb_and_se
 
@@ -526,6 +528,40 @@ class V20UnifiedGenRec(nn.Module):
         return (q_u @ k_i.t()) / self.logit_temp + self.item_bias.unsqueeze(0)
 
 
+def resolve_v20_backbone_arch(
+    cfg: Mapping[str, Any],
+    smoke: bool = False,
+    d_model: Optional[int] = None,
+    n_heads: Optional[int] = None,
+    n_layers: Optional[int] = None,
+    d_ff: Optional[int] = None,
+    epochs: Optional[int] = None,
+    batch_size: Optional[int] = None,
+    lr: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Resolve v2.1 backbone architecture matching ~19.5M sft_v15 capacity in full mode & lightweight in smoke."""
+    gcfg = cfg.get("genrec", {}) if isinstance(cfg, Mapping) else {}
+    vcfg = cfg.get("v20", {}) if isinstance(cfg, Mapping) else {}
+    if smoke:
+        dm = int(d_model) if d_model is not None else 64
+        nh = int(n_heads) if n_heads is not None else 4
+        nl = int(n_layers) if n_layers is not None else 2
+        ff = int(d_ff) if d_ff is not None else dm * 2
+        ep = int(epochs) if epochs is not None else 3
+        bs = int(batch_size) if batch_size is not None else 64
+        lr_v = float(lr) if lr is not None else 2e-3
+    else:
+        dm = int(d_model if d_model is not None else vcfg.get("d_model", gcfg.get("d_model", 384)))
+        nh = int(n_heads if n_heads is not None else vcfg.get("n_heads", gcfg.get("n_heads", 6)))
+        default_nl = max(1, int(gcfg.get("n_layers", 8)) - 1) if int(gcfg.get("n_layers", 8)) >= 6 else int(gcfg.get("n_layers", 6))
+        nl = int(n_layers if n_layers is not None else vcfg.get("n_layers", default_nl))
+        ff = int(d_ff if d_ff is not None else vcfg.get("d_ff", gcfg.get("d_ff", dm * 4)))
+        ep = int(epochs if epochs is not None else vcfg.get("epochs", gcfg.get("epochs", 12)))
+        bs = int(batch_size if batch_size is not None else vcfg.get("batch_size", 256))
+        lr_v = float(lr if lr is not None else vcfg.get("lr", 1e-3))
+    return {"d_model": dm, "n_heads": nh, "n_layers": nl, "d_ff": ff, "epochs": ep, "batch_size": bs, "lr": lr_v}
+
+
 def train_v20_causal_debiased_sft(
     model: V20UnifiedGenRec,
     examples: Sequence[Mapping[str, Any]],
@@ -537,19 +573,21 @@ def train_v20_causal_debiased_sft(
     lr: float = 2e-3,
     tau_logq: float = 0.50,
     lambda_neg: float = 0.15,
+    allow_fp16: bool = True,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """Train V20UnifiedGenRec with per-item D2Q weights, Log-Q exposure debiasing & skip-neg contrast."""
+    """Train V20UnifiedGenRec with per-item D2Q weights, Log-Q exposure debiasing, skip-neg contrast & T4-safe AMP."""
     torch.manual_seed(int(seed))
     if device.type == "cuda":
         torch.cuda.manual_seed_all(int(seed))
     configure_cuda_perf(device)
     model = model.to(device)
     if not examples:
-        return {"epochs_run": 0, "final_loss": 0.0, "num_examples": 0}
+        return {"epochs_run": 0, "final_loss": 0.0, "num_examples": 0, "amp_fp16_enabled": False}
 
     log_q_t = torch.from_numpy(np.asarray(log_q, dtype=np.float32)).to(device)
     opt = build_adamw(model.parameters(), lr=float(lr), weight_decay=1e-2, device=device)
+    scaler = build_grad_scaler(device, allow_fp16=bool(allow_fp16))
     rng = np.random.default_rng(int(seed))
     bs = max(1, int(batch_size))
     n_ep = max(1, int(epochs))
@@ -582,7 +620,7 @@ def train_v20_causal_debiased_sft(
             uf_t = torch.from_numpy(np.stack([user_features[int(e["user_id"])] for e in chunk], axis=0).astype(np.float32)).to(device) if use_uf else None
 
             opt.zero_grad(set_to_none=True)
-            with amp_autocast_context(device):
+            with amp_autocast_context(device, allow_fp16=bool(allow_fp16)):
                 all_embs = model.get_all_item_embeddings()
                 h_u = model.encode_user_hidden(it_t, fb_t, dt_t, rec_t, d2q_t, lens, user_features=uf_t, all_item_embs=all_embs)
                 raw_logits = model.score_full_catalog(h_u, all_item_embs=all_embs)
@@ -600,9 +638,11 @@ def train_v20_causal_debiased_sft(
                     neg_loss = torch.zeros((), device=device)
                 loss = ce_loss + float(lambda_neg) * neg_loss
 
-            loss.backward()
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
+            scaler.step(opt)
+            scaler.update()
             sum_loss += float(loss.detach().item())
             sum_ce += float(ce_loss.detach().item())
             sum_neg += float(neg_loss.detach().item())
@@ -614,7 +654,11 @@ def train_v20_causal_debiased_sft(
             "ce_loss": round(sum_ce / max(1, n_st), 5),
             "neg_loss": round(sum_neg / max(1, n_st), 5),
         })
-    return {"epochs_run": n_ep, "num_examples": int(len(examples)), "final_loss": ep_logs[-1]["loss"], "epoch_logs": ep_logs}
+    return {
+        "epochs_run": n_ep, "num_examples": int(len(examples)),
+        "final_loss": ep_logs[-1]["loss"], "amp_fp16_enabled": bool(scaler.is_enabled()),
+        "epoch_logs": ep_logs,
+    }
 
 
 @torch.no_grad()
@@ -649,8 +693,9 @@ def decode_hybrid_mix_slate_batch(
         ctxs = [user_contexts[u] for u in u_chunk]
         it_t, fb_t, dt_t, rec_t, d2q_t, lens = collate_causal_contexts(ctxs, model.max_seq_len, device)
         uf_t = torch.from_numpy(np.stack([user_features[u] for u in u_chunk], axis=0).astype(np.float32)).to(device) if use_uf else None
-        h_u = model.encode_user_hidden(it_t, fb_t, dt_t, rec_t, d2q_t, lens, user_features=uf_t, all_item_embs=all_embs)
-        logits = model.score_full_catalog(h_u, all_item_embs=all_embs).float()
+        with amp_autocast_context(device, allow_fp16=True):
+            h_u = model.encode_user_hidden(it_t, fb_t, dt_t, rec_t, d2q_t, lens, user_features=uf_t, all_item_embs=all_embs)
+            logits = model.score_full_catalog(h_u, all_item_embs=all_embs).float()
         if exclude_seen:
             for row, c in enumerate(ctxs):
                 if len(c["item"]) > 0:
@@ -692,7 +737,8 @@ def extract_backbone_user_hidden(
         ctxs = [user_contexts[u] for u in u_chunk]
         it_t, fb_t, dt_t, rec_t, d2q_t, lens = collate_causal_contexts(ctxs, model.max_seq_len, device)
         uf_t = torch.from_numpy(np.stack([user_features[u] for u in u_chunk], axis=0).astype(np.float32)).to(device) if use_uf else None
-        h_u = model.encode_user_hidden(it_t, fb_t, dt_t, rec_t, d2q_t, lens, user_features=uf_t, all_item_embs=all_embs)
+        with amp_autocast_context(device, allow_fp16=True):
+            h_u = model.encode_user_hidden(it_t, fb_t, dt_t, rec_t, d2q_t, lens, user_features=uf_t, all_item_embs=all_embs)
         h_np = h_u.detach().float().cpu().numpy()
         for row, uid in enumerate(u_chunk):
             h_map[uid] = h_np[row]
@@ -1076,6 +1122,8 @@ def select_soft_awr_hyperparams_on_cal_val(
     gamma_grid: Sequence[float] = (0.0, 0.5, 1.0),
     beta_org_grid: Sequence[float] = (0.35, 0.55, 0.80, 1.20),
     beta_ad_grid: Sequence[float] = (0.20, 0.35),
+    lambda_hate_grid: Sequence[float] = (0.0, 20.0, 50.0, 100.0),
+    hate_snips_cap: Optional[float] = None,
     alpha_item: float = 0.5,
     alpha_res: float = 0.5,
     val_ndcg_floor: float = 0.0315,
@@ -1086,7 +1134,7 @@ def select_soft_awr_hyperparams_on_cal_val(
     train_max_ts: Optional[int] = None,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """Select (gamma, beta_org, beta_ad) strictly on `(rand_cal OOF, val_df)` (ZERO rand_ope/test touch!)."""
+    """Select (gamma, lambda_hate, beta_org, beta_ad) strictly on `(rand_cal OOF, val_df)` (ZERO rand_ope/test touch!)."""
     if any(float(b) < 0.10 for b in beta_ad_grid):
         raise ValueError(f"v2.0 forbids beta_ad < 0.10 Dirac spikes; got {list(beta_ad_grid)}")
 
@@ -1097,9 +1145,10 @@ def select_soft_awr_hyperparams_on_cal_val(
     k_o = min(len(org_idx), max(top_k, top_k - target_ad_slots + 2))
     k_a = min(len(ad_idx), max(target_ad_slots + 2, 4))
     eff_gammas = (0.0,) if critic.p0_critic_gate.get("recommended_fallback_gamma0", False) else tuple(float(g) for g in gamma_grid)
+    lambdas_h = tuple(float(lh) for lh in lambda_hate_grid) if lambda_hate_grid else (0.0,)
     betas_o = tuple(float(b) for b in beta_org_grid)
     betas_a = tuple(float(b) for b in beta_ad_grid)
-    cfgs = [(g, bo, ba) for g in eff_gammas for bo in betas_o for ba in betas_a]
+    cfgs = [(g, lh, bo, ba) for g in eff_gammas for lh in lambdas_h for bo in betas_o for ba in betas_a]
 
     def _row_topk(scores: np.ndarray, k_top: int) -> Tuple[np.ndarray, np.ndarray]:
         n_rows, n_cols = scores.shape
@@ -1116,9 +1165,9 @@ def select_soft_awr_hyperparams_on_cal_val(
 
     def _stream_decode_split(
         u_ctxs: Mapping[int, Mapping[str, np.ndarray]], oof: bool, chunk_size: int = 1024
-    ) -> Dict[Tuple[float, float, float], Dict[int, List[int]]]:
+    ) -> Dict[Tuple[float, float, float, float], Dict[int, List[int]]]:
         """Stream users in float32 chunks (peak RAM < 0.5 GiB even at 27k x 7.5k)."""
-        recs_by_cfg: Dict[Tuple[float, float, float], Dict[int, List[int]]] = {c: {} for c in cfgs}
+        recs_by_cfg: Dict[Tuple[float, float, float, float], Dict[int, List[int]]] = {c: {} for c in cfgs}
         users = sorted(int(u) for u in u_ctxs.keys())
         if not users:
             return recs_by_cfg
@@ -1133,73 +1182,99 @@ def select_soft_awr_hyperparams_on_cal_val(
                 ub = u_chunk[b0 : b0 + 256]
                 it_t, fb_t, dt_t, rec_t, d2q_t, lens = collate_causal_contexts([u_ctxs[u] for u in ub], ref_model.max_seq_len, device)
                 uf_t = torch.from_numpy(np.stack([user_features[u] for u in ub], axis=0).astype(np.float32)).to(device) if use_uf else None
-                hb = ref_model.encode_user_hidden(it_t, fb_t, dt_t, rec_t, d2q_t, lens, user_features=uf_t, all_item_embs=all_e)
+                with amp_autocast_context(device, allow_fp16=True):
+                    hb = ref_model.encode_user_hidden(it_t, fb_t, dt_t, rec_t, d2q_t, lens, user_features=uf_t, all_item_embs=all_e)
+                    lg_b = ref_model.score_full_catalog(hb, all_item_embs=all_e)
                 h_list.append(hb.detach().float().cpu().numpy())
-                lg_list.append(ref_model.score_full_catalog(hb, all_item_embs=all_e).float().cpu().numpy())
+                lg_list.append(lg_b.detach().float().cpu().numpy())
             h_arr = np.concatenate(h_list, axis=0)
             base_l = np.concatenate(lg_list, axis=0)
             dec = critic.predict_full_catalog_decomposed(h_arr, user_ids=u_chunk, oof_mode=oof, chunk_size=cs)
             s1_base = (dec["s1_mu"] - float(alpha_item) * dec["s1_std"]).astype(np.float32, copy=False)
             s2_base = (dec["s2_mu"] - float(alpha_res) * dec["s2_std"]).astype(np.float32, copy=False)
+            dec_hate = dec["hate"].astype(np.float32, copy=False)
             lo = base_l[:, org_idx]
             po = np.exp(lo - lo.max(axis=1, keepdims=True)); po /= np.maximum(po.sum(axis=1, keepdims=True), 1e-12)
             la = base_l[:, ad_idx]
             pa = np.exp(la - la.max(axis=1, keepdims=True)); pa /= np.maximum(pa.sum(axis=1, keepdims=True), 1e-12)
 
             for gam in eff_gammas:
-                lcb = s1_base + float(gam) * s2_base
-                lcb_o = lcb[:, org_idx]
-                ao = lcb_o - np.sum(po * lcb_o, axis=1, keepdims=True)
-                lcb_a = lcb[:, ad_idx]
-                aa = lcb_a - np.sum(pa * lcb_a, axis=1, keepdims=True)
-                org_top = {bo: _row_topk(lo + (1.0 / max(bo, 1e-6)) * ao, k_o) for bo in betas_o}
-                ad_top = {ba: _row_topk(la + (1.0 / max(ba, 1e-6)) * aa, k_a) for ba in betas_a}
-                for bo in betas_o:
-                    oi, ov = org_top[bo]
-                    for ba in betas_a:
-                        ai, av = ad_top[ba]
-                        dst = recs_by_cfg[(gam, bo, ba)]
-                        for r, uid in enumerate(u_chunk):
-                            dst[uid] = _interleave_mix_slate(
-                                org_cands=[(int(org_idx[j]), float(sc)) for j, sc in zip(oi[r].tolist(), ov[r].tolist())],
-                                ad_cands=[(int(ad_idx[j]), float(sc)) for j, sc in zip(ai[r].tolist(), av[r].tolist())],
-                                top_k=int(top_k), target_ad_slots=int(target_ad_slots),
-                                ad_slot_min=min(1, int(target_ad_slots)), ad_slot_max=int(target_ad_slots),
-                                ad_slot_strategy=ad_slot_strategy,
-                            )
+                lcb_g = s1_base + float(gam) * s2_base
+                for lh in lambdas_h:
+                    lcb = lcb_g - float(lh) * dec_hate if lh != 0.0 else lcb_g
+                    lcb_o = lcb[:, org_idx]
+                    ao = lcb_o - np.sum(po * lcb_o, axis=1, keepdims=True)
+                    lcb_a = lcb[:, ad_idx]
+                    aa = lcb_a - np.sum(pa * lcb_a, axis=1, keepdims=True)
+                    org_top = {bo: _row_topk(lo + (1.0 / max(bo, 1e-6)) * ao, k_o) for bo in betas_o}
+                    ad_top = {ba: _row_topk(la + (1.0 / max(ba, 1e-6)) * aa, k_a) for ba in betas_a}
+                    for bo in betas_o:
+                        oi, ov = org_top[bo]
+                        for ba in betas_a:
+                            ai, av = ad_top[ba]
+                            dst = recs_by_cfg[(gam, lh, bo, ba)]
+                            for r, uid in enumerate(u_chunk):
+                                dst[uid] = _interleave_mix_slate(
+                                    org_cands=[(int(org_idx[j]), float(sc)) for j, sc in zip(oi[r].tolist(), ov[r].tolist())],
+                                    ad_cands=[(int(ad_idx[j]), float(sc)) for j, sc in zip(ai[r].tolist(), av[r].tolist())],
+                                    top_k=int(top_k), target_ad_slots=int(target_ad_slots),
+                                    ad_slot_min=min(1, int(target_ad_slots)), ad_slot_max=int(target_ad_slots),
+                                    ad_slot_strategy=ad_slot_strategy,
+                                )
         return recs_by_cfg
 
     cal_recs_all = _stream_decode_split(cal_contexts, oof=True)
     val_recs_all = _stream_decode_split(val_contexts, oof=False)
+    cal_users_sorted = sorted(int(u) for u in cal_contexts.keys())
+    cal_ope_ctx = prepare_ope_eval_context(
+        cal_norm, cal_users_sorted, direct_model=None, top_k=top_k, utility_weights=utility_weights
+    )
     frontier: List[Dict[str, Any]] = []
     best_feas: Optional[Dict[str, Any]] = None
+    best_hate_fb: Optional[Dict[str, Any]] = None
     best_fb: Optional[Dict[str, Any]] = None
 
-    for gam, bo, ba in cfgs:
+    for gam, lh, bo, ba in cfgs:
+        c_recs = cal_recs_all[(gam, lh, bo, ba)]
         cal_ope = evaluate_policy_unbiased_ope(
-            cal_recs_all[(gam, bo, ba)], cal_norm, test_df=None, direct_model=None,
+            c_recs, cal_norm, test_df=None, direct_model=None,
             top_k=top_k, utility_weights=utility_weights, n_bootstrap=20, seed=seed, min_ess=1.0,
+            ope_ctx=cal_ope_ctx,
         )
-        val_rk = compute_real_test_ranking_metrics(val_recs_all[(gam, bo, ba)], val_df, k=top_k, n_bootstrap=20, seed=seed)
+        if len(cal_ope_ctx.u_arr) > 0:
+            pi_p = _compute_policy_pi_probs(c_recs, cal_ope_ctx.u_arr, cal_ope_ctx.i_arr, top_k=cal_ope_ctx.top_k, ui_keys=cal_ope_ctx.ui_keys)
+            w_h = pi_p / cal_ope_ctx.props
+            w_h_sum = float(np.sum(w_h))
+            cal_hate_snips = float(np.sum(w_h * cal_ope_ctx.hates) / w_h_sum) if w_h_sum > 1e-12 else 0.0
+        else:
+            cal_hate_snips = 0.0
+        val_rk = compute_real_test_ranking_metrics(val_recs_all[(gam, lh, bo, ba)], val_df, k=top_k, n_bootstrap=20, seed=seed)
+        feas_ndcg = bool(val_rk["ndcg_at_10"] >= float(val_ndcg_floor))
+        feas_hate = True if hate_snips_cap is None else bool(cal_hate_snips <= float(hate_snips_cap) + 1e-12)
         row = {
-            "gamma": float(gam), "beta_org": float(bo), "beta_ad": float(ba),
+            "gamma": float(gam), "lambda_hate": float(lh), "beta_org": float(bo), "beta_ad": float(ba),
             "cal_oof_snips": round(float(cal_ope["item_snips"]), 6),
+            "cal_oof_hate_snips": round(float(cal_hate_snips), 6),
             "cal_oof_ess": round(float(cal_ope["ess"]), 2),
             "val_ndcg_at_10": round(float(val_rk["ndcg_at_10"]), 6),
-            "feasible_val_ndcg": bool(val_rk["ndcg_at_10"] >= float(val_ndcg_floor)),
+            "feasible_val_ndcg": feas_ndcg,
+            "feasible_hate_guardrail": feas_hate,
         }
         frontier.append(row)
-        if row["feasible_val_ndcg"] and (best_feas is None or row["cal_oof_snips"] > best_feas["cal_oof_snips"]):
+        if feas_ndcg and feas_hate and (best_feas is None or row["cal_oof_snips"] > best_feas["cal_oof_snips"]):
             best_feas = row
-        if best_fb is None or (row["val_ndcg_at_10"], row["cal_oof_snips"]) > (best_fb["val_ndcg_at_10"], best_fb["cal_oof_snips"]):
+        if feas_hate and (best_hate_fb is None or (row["val_ndcg_at_10"], row["cal_oof_snips"]) > (best_hate_fb["val_ndcg_at_10"], best_hate_fb["cal_oof_snips"])):
+            best_hate_fb = row
+        if best_fb is None or (row["val_ndcg_at_10"], -row["cal_oof_hate_snips"], row["cal_oof_snips"]) > (best_fb["val_ndcg_at_10"], -best_fb["cal_oof_hate_snips"], best_fb["cal_oof_snips"]):
             best_fb = row
 
-    selected = best_feas if best_feas is not None else best_fb
+    selected = best_feas if best_feas is not None else (best_hate_fb if best_hate_fb is not None else best_fb)
     assert selected is not None
     return {
         "selection_splits": ["rand_cal_oof", "val_df"],
         "rand_ope_touched": False, "test_touched": False,
         "val_ndcg_floor": float(val_ndcg_floor),
+        "hate_snips_cap": None if hate_snips_cap is None else round(float(hate_snips_cap), 6),
         "feasible_found": bool(best_feas is not None),
         "selected": selected,
         "frontier": frontier,
@@ -1236,6 +1311,7 @@ class FullCatalogSoftAWRAligner:
         beta_ad: float = 0.25,
         alpha_item: float = 0.5,
         alpha_res: float = 0.5,
+        lambda_hate: float = 0.0,
         w_org: float = 0.80,
         w_ad: float = 0.20,
         rho_kl: float = 0.12,
@@ -1247,6 +1323,7 @@ class FullCatalogSoftAWRAligner:
         train_max_ts: Optional[int] = None,
         utility_weights: Optional[Mapping[str, float]] = None,
         top_k: int = 10,
+        allow_fp16: bool = True,
         seed: int = 42,
     ) -> Dict[str, Any]:
         """Align V20UnifiedGenRec end-to-end on full catalog using rand_cal Soft-AWR + Listwise KL."""
@@ -1278,10 +1355,11 @@ class FullCatalogSoftAWRAligner:
             cal_df["hate"].to_numpy(dtype=np.float64),
             top_k=top_k, utility_weights=uw,
         )
+        cal_h_arr = cal_df["hate"].to_numpy(dtype=np.float64)
         cal_u_set = set(users)
         awr_rows = [
-            (int(u), int(it), float(r))
-            for u, it, r in zip(cal_u_arr.tolist(), cal_i_arr.tolist(), cal_util.tolist())
+            (int(u), int(it), float(r), float(h))
+            for u, it, r, h in zip(cal_u_arr.tolist(), cal_i_arr.tolist(), cal_util.tolist(), cal_h_arr.tolist())
             if int(u) in cal_u_set
         ]
         cal_mean_r = float(np.mean(cal_util)) if len(cal_util) > 0 else 0.0
@@ -1289,6 +1367,7 @@ class FullCatalogSoftAWRAligner:
         w_sum = max(float(w_org) + float(w_ad), 1e-6)
         nw_org, nw_ad = 2.0 * float(w_org) / w_sum, 2.0 * float(w_ad) / w_sum
         opt = build_adamw(self.policy.parameters(), lr=float(lr), weight_decay=1e-2, device=self.device)
+        scaler = build_grad_scaler(self.device, allow_fp16=bool(allow_fp16))
         rng = np.random.default_rng(int(seed))
         bs = max(1, int(batch_size))
         n_ep = max(1, int(epochs))
@@ -1309,14 +1388,15 @@ class FullCatalogSoftAWRAligner:
                 h_ref_np = np.stack([ref_h_map[u] for u in u_chunk], axis=0)
                 lcb_np = critic.predict_full_catalog_lcb(
                     h_ref_np, gamma=gamma, alpha_item=alpha_item, alpha_res=alpha_res,
-                    user_ids=u_chunk, oof_mode=True,
+                    lambda_hate=float(lambda_hate), user_ids=u_chunk, oof_mode=True,
                 )
                 lcb_t = torch.from_numpy(lcb_np).to(self.device)
                 with torch.no_grad():
-                    ref_logits = self.ref_policy.score_full_catalog(torch.from_numpy(h_ref_np).to(self.device), all_item_embs=ref_all_e).float()
+                    with amp_autocast_context(self.device, allow_fp16=bool(allow_fp16)):
+                        ref_logits = self.ref_policy.score_full_catalog(torch.from_numpy(h_ref_np).to(self.device), all_item_embs=ref_all_e).float()
 
                 opt.zero_grad(set_to_none=True)
-                with amp_autocast_context(self.device):
+                with amp_autocast_context(self.device, allow_fp16=bool(allow_fp16)):
                     pol_e = self.policy.get_all_item_embeddings()
                     h_pol = self.policy.encode_user_hidden(it_t, fb_t, dt_t, rec_t, d2q_t, lens, user_features=uf_t, all_item_embs=pol_e)
                     pol_logits = self.policy.score_full_catalog(h_pol, all_item_embs=pol_e).float()
@@ -1350,8 +1430,9 @@ class FullCatalogSoftAWRAligner:
                         lp_o = F.log_softmax(lg_a[:, org_idx_t], dim=-1)
                         lp_a = F.log_softmax(lg_a[:, ad_idx_t], dim=-1)
                         w_sum_a, nll_acc = 0.0, torch.zeros((), device=self.device)
-                        for row_i, (_, it_id, r_val) in enumerate(a_batch):
-                            w_i = min(10.0, math.exp(max(-3.0, min(3.0, (r_val - cal_mean_r) / max(float(beta_org), 0.25)))))
+                        for row_i, (_, it_id, r_val, h_val) in enumerate(a_batch):
+                            adv_val = (r_val - cal_mean_r) - float(lambda_hate) * h_val
+                            w_i = min(10.0, math.exp(max(-3.0, min(3.0, adv_val / max(float(beta_org), 0.25)))))
                             if it_id in org_pos_map:
                                 nll_acc = nll_acc - (w_i * nw_org) * lp_o[row_i, org_pos_map[it_id]]
                                 w_sum_a += w_i * nw_org
@@ -1374,9 +1455,11 @@ class FullCatalogSoftAWRAligner:
 
                     loss = list_loss + float(lambda_awr) * awr_loss + float(mu_replay) * rep_loss
 
-                loss.backward()
+                scaler.scale(loss).backward()
+                scaler.unscale_(opt)
                 torch.nn.utils.clip_grad_norm_(self.policy.parameters(), 1.0)
-                opt.step()
+                scaler.step(opt)
+                scaler.update()
                 tot_l += float(loss.detach().item())
                 tot_fkl += float(fkl_val.detach().item())
                 tot_awr += float(awr_loss.detach().item())
@@ -1391,9 +1474,11 @@ class FullCatalogSoftAWRAligner:
 
         return {
             "aligned": True, "method": "v20_full_catalog_soft_awr_dr_e2e",
-            "gamma": float(gamma), "beta_org": float(beta_org), "beta_ad_effective": float(eff_beta_ad),
+            "gamma": float(gamma), "lambda_hate": float(lambda_hate),
+            "beta_org": float(beta_org), "beta_ad_effective": float(eff_beta_ad),
             "branch_weights": {"org": float(w_org), "ad": float(w_ad), "norm_org": round(nw_org, 4), "norm_ad": round(nw_ad, 4)},
             "epochs_run": int(len(ep_logs)), "epoch_logs": ep_logs,
+            "amp_fp16_enabled": bool(scaler.is_enabled()),
             "critic_oof_mode": True,
             "zero_online_reranker": True, "proxy_simulator_used": False, "rand_ope_touched": False,
         }

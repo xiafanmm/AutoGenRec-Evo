@@ -30,6 +30,7 @@ from models.genrec.v20_unified import (
     extract_backbone_user_hidden,
     extract_rqvae_codebook_init,
     fit_train_d2q_and_logq_stats,
+    resolve_v20_backbone_arch,
     select_soft_awr_hyperparams_on_cal_val,
     train_v20_causal_debiased_sft,
 )
@@ -358,3 +359,110 @@ def test_v20_b3_chunked_float32_1d_stage1_parity() -> None:
     lcb_chk = critic.predict_full_catalog_lcb(h_arr, user_ids=u_ids, oof_mode=True, chunk_size=5)
     assert lcb_chk.dtype == np.float32 and lcb_chk.shape == (n_u, n_i)
     assert float(np.max(np.abs(lcb_big - lcb_chk))) < 1e-6
+
+
+def test_v21_equal_capacity_19_5m_backbone_resolution() -> None:
+    """v2.1: Full-mode arch matches ~19.5M sft_v15 capacity while smoke mode stays lightweight."""
+    cfg_full = load_config("configs/p1_kuairand_v11_4090.yaml")
+    arch_full = resolve_v20_backbone_arch(cfg_full, smoke=False)
+    arch_smoke = resolve_v20_backbone_arch(cfg_full, smoke=True)
+    assert arch_smoke["d_model"] == 64 and arch_smoke["n_layers"] == 2
+    assert arch_full["d_model"] == 384 and arch_full["n_heads"] == 6 and arch_full["n_layers"] == 7
+
+    codes = np.zeros((7583, 4), dtype=np.int64)
+    sem = np.zeros((7583, 80), dtype=np.float32)
+    is_ad = np.zeros(7583, dtype=np.int64)
+    m_p0 = V20UnifiedGenRec(7583, arch_full["d_model"], arch_full["n_heads"], arch_full["n_layers"], arch_full["d_ff"], 32, 0.1, 16, False)
+    m_p1 = V20UnifiedGenRec(7583, arch_full["d_model"], arch_full["n_heads"], arch_full["n_layers"], arch_full["d_ff"], 32, 0.1, 16, True, codes, 256, None, sem, is_ad)
+    n_p0 = sum(p.numel() for p in m_p0.parameters())
+    n_p1 = sum(p.numel() for p in m_p1.parameters())
+    assert 18_500_000 <= n_p0 <= 21_500_000, f"Unexpected P0 params: {n_p0}"
+    assert 18_500_000 <= n_p1 <= 21_500_000, f"Unexpected P1 params: {n_p1}"
+
+    arch_ovr = resolve_v20_backbone_arch(cfg_full, smoke=False, d_model=512, n_heads=8, n_layers=6, d_ff=2048)
+    assert arch_ovr["d_model"] == 512 and arch_ovr["n_heads"] == 8 and arch_ovr["n_layers"] == 6
+
+
+def test_v21_hate_guardrail_soft_awr_suppresses_hate_items() -> None:
+    """v2.1: Hate-guardrail lambda_hate penalizes high-hate items & enforces rand_cal OOF hate_snips_cap."""
+    rng = np.random.default_rng(31)
+    n_u, n_i, d = 16, 20, 16
+    is_ad = np.array([1 if i < 4 else 0 for i in range(n_i)], dtype=np.int64)
+    # Items 4,5 have high play_time AND high hate=1; items 6..19 have moderate play_time and hate=0
+    rows = []
+    for u in range(n_u):
+        for it in range(n_i):
+            is_bad = it in (4, 5)
+            rows.append({
+                "user_id": u, "item_id": it, "timestamp": 5000 + it,
+                "click": 1, "play_time": 90.0 if is_bad else 40.0,
+                "hate": 1 if is_bad else 0, "ecpm_proxy": 2.0 if is_ad[it] else 0.0,
+                "propensity": 1.0 / n_i,
+            })
+    cal_df = pd.DataFrame(rows)
+    val_df = cal_df.copy()
+    ctxs = {
+        u: {"item": np.array([6, 7], dtype=np.int64), "fb": np.array([3, 4], dtype=np.int64),
+            "dt": np.array([1, 2], dtype=np.int64), "rec": np.array([3, 1], dtype=np.int64), "d2q": np.array([4, 6], dtype=np.int64)}
+        for u in range(n_u)
+    }
+    torch.manual_seed(7)
+    base_m = V20UnifiedGenRec(n_i, d_model=d, n_heads=4, n_layers=1, d_ff=32, max_seq_len=8, dropout=0.0, use_hybrid_sid_head=False)
+    h_map, item_embs = extract_backbone_user_hidden(base_m, ctxs, torch.device("cpu"))
+    critic = BackboneNeuralResidualCritic(n_i, d_model=d, n_folds=3, n_boot_per_fold=2, rank=8, epochs=3, seed=42)
+    critic.fit(cal_df, h_map, item_embs, torch.device("cpu"), source_split="rand_cal", n_bootstrap=10)
+
+    h_arr = np.stack([h_map[u] for u in range(n_u)], axis=0)
+    lcb_0 = critic.predict_full_catalog_lcb(h_arr, gamma=0.0, lambda_hate=0.0, oof_mode=False)
+    lcb_h = critic.predict_full_catalog_lcb(h_arr, gamma=0.0, lambda_hate=50.0, oof_mode=False)
+    assert float((lcb_0[:, 4] - lcb_h[:, 4]).mean()) > 10.0
+    assert float((lcb_0[:, 8] - lcb_h[:, 8]).mean()) < float((lcb_0[:, 4] - lcb_h[:, 4]).mean())
+
+    pareto = select_soft_awr_hyperparams_on_cal_val(
+        base_m, critic, ctxs, ctxs, cal_df, val_df, is_ad, torch.device("cpu"),
+        gamma_grid=(0.0,), beta_org_grid=(0.40,), beta_ad_grid=(0.25,),
+        lambda_hate_grid=(0.0, 50.0), hate_snips_cap=0.05, val_ndcg_floor=0.0, seed=42,
+    )
+    assert pareto["hate_snips_cap"] == pytest.approx(0.05)
+    assert pareto["selected"]["feasible_hate_guardrail"] is True
+    assert pareto["selected"]["cal_oof_hate_snips"] <= 0.05
+
+    p2_m = copy.deepcopy(base_m)
+    st = FullCatalogSoftAWRAligner(p2_m, base_m, is_ad, torch.device("cpu")).align(
+        critic, ctxs, cal_df, [], gamma=0.0, beta_org=0.40, beta_ad=0.25,
+        lambda_hate=50.0, epochs=1, batch_size=8, lr=1e-3, allow_fp16=True, seed=42,
+    )
+    assert st["lambda_hate"] == 50.0 and st["aligned"] is True
+    assert all(torch.isfinite(p).all().item() for p in p2_m.parameters())
+
+
+def test_v21_eval_arm_split_causal_ope_ctx_exact_equivalence() -> None:
+    """v2.1: _eval_arm_split_causal with cached OPEEvalContext matches uncached evaluation identically."""
+    from eval_ope.unbiased_ope import fit_histgbdt_crossfit_direct_model, prepare_ope_eval_context
+    from scripts.run_v20_model_breakthrough import _eval_arm_split_causal
+
+    rng = np.random.default_rng(11)
+    n_u, n_i = 20, 24
+    is_ad = np.array([1 if i < 4 else 0 for i in range(n_i)], dtype=np.int64)
+    items_df = pd.DataFrame({"item_id": np.arange(n_i), "is_ad": is_ad, "duration_ms": np.full(n_i, 15000.0)})
+    u_feats = rng.normal(0.0, 1.0, size=(n_u, 8)).astype(np.float32)
+    i_feats = rng.normal(0.0, 1.0, size=(n_i, 8)).astype(np.float32)
+    rows = [
+        {"user_id": int(u), "item_id": int(rng.integers(0, n_i)), "timestamp": 1000 + k,
+         "click": int(rng.random() < 0.4), "play_time": float(rng.uniform(1.0, 40.0)),
+         "hate": int(rng.random() < 0.05), "ecpm_proxy": float(rng.uniform(0.0, 3.0)), "propensity": 1.0 / n_i}
+        for u in range(n_u) for k in range(15)
+    ]
+    df = pd.DataFrame(rows)
+    dm = fit_histgbdt_crossfit_direct_model(df, u_feats, i_feats, is_ad, top_k=10, n_folds=3, max_iter=15, seed=42)
+    recs = {u: [4, 5, 0, 6, 7, 8, 9, 1, 10, 11] for u in range(n_u)}
+    ctx = prepare_ope_eval_context(df, list(range(n_u)), direct_model=dm, top_k=10)
+
+    res_uncached = _eval_arm_split_causal(recs, recs, df, df, items_df, is_ad, dm, 10, None, 20, 1.0, 42, n_perms=3, ope_ctx=None)
+    res_cached = _eval_arm_split_causal(recs, recs, df, df, items_df, is_ad, dm, 10, None, 20, 1.0, 42, n_perms=3, ope_ctx=ctx)
+    assert res_cached["ope"]["item_dr"] == pytest.approx(res_uncached["ope"]["item_dr"], abs=1e-9)
+    assert res_cached["ope"]["item_snips"] == pytest.approx(res_uncached["ope"]["item_snips"], abs=1e-9)
+    assert res_cached["pos_ope"]["pos_dr"] == pytest.approx(res_uncached["pos_ope"]["pos_dr"], abs=1e-9)
+    assert res_cached["emp_prop_ope"]["emp_prop_dr"] == pytest.approx(res_uncached["emp_prop_ope"]["emp_prop_dr"], abs=1e-9)
+    assert res_cached["permgain"]["permgain_dr"] == pytest.approx(res_uncached["permgain"]["permgain_dr"], abs=1e-9)
+    assert res_cached["watch_hate_guardrail"] == res_uncached["watch_hate_guardrail"]
