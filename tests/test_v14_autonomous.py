@@ -620,3 +620,77 @@ def test_v141_distill_batch_size_grad_accum_and_stage7_checkpoint(tmp_path: Path
     assert saved["stage7_checkpoint_saved"] is True
     for arm in ("sft", "v13_item_only_kl_lcb", "v14_personalized_kl_lcb", "global_top10_floor"):
         assert arm in saved["policies_rand_ope"]
+
+
+def test_v142_letter_rqvae_low_collision_and_recon_regression(tmp_path: Path) -> None:
+    """v1.4.2 regression: last-layer Sinkhorn + warmed-up lambda_cf=0.02 achieves <5% collision & lower recon MSE."""
+    from models.rqvae.letter_rqvae import train_letter_rqvae_pipeline
+
+    rng = np.random.default_rng(42)
+    n_items, feat_dim, cdim = 1200, 41, 24
+    # KuaiRand-like clustered discrete + continuous manifold (46 tags, discrete meta, 18% warm authors)
+    x = np.zeros((n_items, feat_dim), dtype=np.float32)
+    tag_bases = rng.normal(0.0, 1.0, size=(46, 16))
+    x[:, :16] = 0.7 * tag_bases[rng.integers(0, 46, size=n_items)] + 0.3 * tag_bases[rng.integers(0, 46, size=n_items)]
+    x[:, 16:22] = rng.choice([-1.0, 0.0, 1.0], size=(n_items, 6))
+    x[:, 22:26] = rng.normal(0.0, 0.25, size=(n_items, 4))
+    has_auth = rng.random(n_items) < 0.18
+    auth_emb = rng.normal(0.0, 1.0, size=(80, 14))
+    x[has_auth, 26:40] = auth_emb[rng.integers(0, 80, size=int(has_auth.sum()))]
+    is_ad = (rng.random(n_items) < 0.02).astype(np.int64)
+    x[:, 40] = np.where(is_ad == 1, 0.5, -0.5)
+    x = (x / np.maximum(np.linalg.norm(x, axis=1, keepdims=True), 1e-6)).astype(np.float32)
+
+    cf = x[:, :cdim] * 0.4 + rng.normal(0.0, 0.6, size=(n_items, cdim)).astype(np.float32)
+    cf = (cf / np.maximum(np.linalg.norm(cf, axis=1, keepdims=True), 1e-6)).astype(np.float32)
+    cold_ids = np.arange(0, int(n_items * 0.30), dtype=np.int64)
+    active_warm = np.ones(n_items, dtype=np.bool_)
+    active_warm[cold_ids] = False
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({
+        "item_id": np.arange(n_items, dtype=np.int64),
+        "video_type": np.where(is_ad == 1, "AD", "NORMAL"),
+        "is_ad": is_ad,
+    }).to_csv(data_dir / "items.csv", index=False)
+
+    cfg = {
+        "seed": 42,
+        "device": "cpu",
+        "paths": {"data_dir": str(data_dir)},
+        "rqvae": {
+            "num_layers": 4, "codebook_size": 128, "hidden_dim": 96, "latent_dim": 32,
+            "commitment_cost": 0.25, "sinkhorn_eps": 0.05, "sinkhorn_iters": 3,
+            "batch_size": 128, "epochs": 30, "lr": 1e-3, "kmeans_init": True,
+        },
+    }
+
+    # 1. v1.4.2 fixed defaults: sinkhorn_last_layer_only=True, lambda_cf=0.02 with warmup
+    st_new = train_letter_rqvae_pipeline(
+        cfg, symmetric_features=x, warm_collab_targets=cf, active_warm_mask=active_warm,
+        cold_item_ids=cold_ids, output_dir=tmp_path / "rq_v142",
+    )
+    # 2. Old v1.4 config: all-layer Sinkhorn + strong un-warmed lambda_cf=0.20, lambda_div=0.05
+    st_old = train_letter_rqvae_pipeline(
+        cfg, symmetric_features=x, warm_collab_targets=cf, active_warm_mask=active_warm,
+        cold_item_ids=cold_ids, output_dir=tmp_path / "rq_old",
+        lambda_cf=0.20, lambda_div=0.05, sinkhorn_last_layer_only=False, cf_warmup_frac=0.0,
+    )
+
+    assert st_new["sinkhorn_last_layer_only"] is True
+    assert st_new["raw_collision_rate"] < 0.05, f"Expected <5% collision, got {st_new['raw_collision_rate']}"
+    assert st_new["final_recon_mse"] < st_old["final_recon_mse"], (
+        f"Expected v1.4.2 recon MSE ({st_new['final_recon_mse']}) < old ({st_old['final_recon_mse']})"
+    )
+    assert st_new["cold_warm_code_diagnostics"]["cold_to_warm_entropy_ratio"] > 0.85
+
+    # 3. Counterfactual zero cold-interaction leakage: corrupting cf[cold_ids] changes codes & recon by 0.0!
+    cf_corrupt = cf.copy()
+    cf_corrupt[cold_ids] = 999.0
+    st_mut = train_letter_rqvae_pipeline(
+        cfg, symmetric_features=x, warm_collab_targets=cf_corrupt, active_warm_mask=active_warm,
+        cold_item_ids=cold_ids, output_dir=tmp_path / "rq_mut",
+    )
+    assert st_new["final_recon_mse"] == st_mut["final_recon_mse"]
+    assert load_json(tmp_path / "rq_v142" / "semantic_ids.json") == load_json(tmp_path / "rq_mut" / "semantic_ids.json")

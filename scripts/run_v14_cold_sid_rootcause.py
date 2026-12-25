@@ -205,6 +205,10 @@ def run_v14_cold_sid_suite(
     renormalize_masked_log_softmax: bool = True,
     renorm_start_step: int = 1,
     fine_temperature: float = 1.0,
+    lambda_cf: float = 0.02,
+    lambda_div: float = 0.002,
+    cf_warmup_frac: float = 0.35,
+    sinkhorn_last_layer_only: bool = True,
     n_bootstrap: int = 200,
     min_ess: float = 20.0,
 ) -> Dict[str, Any]:
@@ -290,7 +294,8 @@ def run_v14_cold_sid_suite(
     rq_stats = train_letter_rqvae_pipeline(
         base_cfg, symmetric_features=sym_feats, warm_collab_targets=warm_svd_norm,
         active_warm_mask=active_warm, cold_item_ids=cold_ids, output_dir=sid_rq_dir,
-        lambda_cf=0.20, lambda_div=0.05, cf_tau=0.20,
+        lambda_cf=float(lambda_cf), lambda_div=float(lambda_div), cf_tau=0.20,
+        sinkhorn_last_layer_only=bool(sinkhorn_last_layer_only), cf_warmup_frac=float(cf_warmup_frac),
     )
     raw_coll = float(rq_stats["raw_collision_rate"])
     coll_gate_passed = bool(raw_coll < float(max_collision_rate))
@@ -485,6 +490,9 @@ def main() -> None:
     parser.add_argument("--max-collision-rate", type=float, default=0.05)
     parser.add_argument("--renorm-start-step", type=int, default=1)
     parser.add_argument("--fine-temperature", type=float, default=1.0)
+    parser.add_argument("--lambda-cf", type=float, default=0.02)
+    parser.add_argument("--lambda-div", type=float, default=0.002)
+    parser.add_argument("--cf-warmup-frac", type=float, default=0.35)
     parser.add_argument("--n-bootstrap", type=int, default=200)
     parser.add_argument("--min-ess", type=float, default=20.0)
     args = parser.parse_args()
@@ -501,6 +509,8 @@ def main() -> None:
         skip_collision_gate=bool(args.skip_collision_gate),
         cold_ratio=float(args.cold_ratio), max_collision_rate=float(args.max_collision_rate),
         renorm_start_step=int(args.renorm_start_step), fine_temperature=float(args.fine_temperature),
+        lambda_cf=float(args.lambda_cf), lambda_div=float(args.lambda_div),
+        cf_warmup_frac=float(args.cf_warmup_frac),
         n_bootstrap=int(args.n_bootstrap), min_ess=float(args.min_ess),
     )
     print((out_dir / "v14_cold_sid_rootcause_report.md").read_text(encoding="utf-8"))

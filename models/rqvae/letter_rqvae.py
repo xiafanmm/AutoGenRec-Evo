@@ -12,6 +12,7 @@ Key properties:
 from __future__ import annotations
 
 from collections import defaultdict
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -48,8 +49,8 @@ class LETTERRQVAE(RQVAE):
         commitment_cost: float = 0.25,
         use_sinkhorn: bool = True,
         sinkhorn_eps: float = 0.05,
-        sinkhorn_iters: int = 5,
-        sinkhorn_last_layer_only: bool = False,
+        sinkhorn_iters: int = 3,
+        sinkhorn_last_layer_only: bool = True,
     ) -> None:
         super().__init__(
             input_dim=input_dim, hidden_dim=hidden_dim, latent_dim=latent_dim,
@@ -71,89 +72,43 @@ class LETTERRQVAE(RQVAE):
                 div = div + (off_diag.pow(2).sum() / float(k * (k - 1)))
         return div / float(max(1, len(self.quantizers)))
 
-    @torch.no_grad()
-    def kmeans_init(self, x: torch.Tensor, seed: int = 42) -> None:
-        """Initialize each cosine residual codebook sequentially on unit-normalized residuals."""
-        self.eval()
-        residual = F.normalize(self.encoder(x), dim=-1)
-        for layer_idx, vq in enumerate(self.quantizers):
-            r_n = F.normalize(residual, dim=-1)
-            vq.init_from_kmeans(r_n, seed=seed + layer_idx)
-            w_n = F.normalize(vq.embedding.weight, dim=-1)
-            dists = 2.0 - 2.0 * (r_n @ w_n.t())
-            idx = vq.sinkhorn_assign(dists) if (vq.use_sinkhorn and dists.shape[0] >= 2) else torch.argmin(dists, dim=1)
-            w_sel = w_n[idx]
-            proj = (residual * w_sel).sum(dim=-1, keepdim=True) * w_sel
-            residual = residual - proj
-
-    @torch.no_grad()
-    def reset_dead_codes(self, x: torch.Tensor) -> int:
-        was_training = self.training
-        self.eval()
-        residual = F.normalize(self.encoder(x), dim=-1)
-        total_reset = 0
-        for vq in self.quantizers:
-            r_n = F.normalize(residual, dim=-1)
-            w_n = F.normalize(vq.embedding.weight, dim=-1)
-            dists = 2.0 - 2.0 * (r_n @ w_n.t())
-            idx = vq.sinkhorn_assign(dists) if (vq.use_sinkhorn and dists.shape[0] >= 2) else torch.argmin(dists, dim=1)
-            counts = torch.bincount(idx, minlength=vq.codebook_size)
-            dead = (counts == 0).nonzero(as_tuple=False).squeeze(-1)
-            if dead.numel() > 0:
-                rand_idx = torch.randint(0, r_n.shape[0], (dead.numel(),), device=r_n.device)
-                vq.embedding.weight.data[dead] = F.normalize(r_n[rand_idx] + torch.randn_like(r_n[rand_idx]) * 1e-2, dim=-1)
-                total_reset += int(dead.numel())
-                w_n = F.normalize(vq.embedding.weight, dim=-1)
-                dists = 2.0 - 2.0 * (r_n @ w_n.t())
-                idx = vq.sinkhorn_assign(dists) if (vq.use_sinkhorn and dists.shape[0] >= 2) else torch.argmin(dists, dim=1)
-            w_sel = w_n[idx]
-            residual = residual - (residual * w_sel).sum(dim=-1, keepdim=True) * w_sel
-        if was_training:
-            self.train()
-        return total_reset
-
     def forward_letter(
         self,
         x: torch.Tensor,
         cf_target: Optional[torch.Tensor] = None,
         cf_mask: Optional[torch.Tensor] = None,
-        lambda_cf: float = 0.20,
-        lambda_div: float = 0.05,
+        lambda_cf: float = 0.02,
+        lambda_div: float = 0.002,
         cf_tau: float = 0.20,
     ) -> Dict[str, torch.Tensor]:
-        z = F.normalize(self.encoder(x), dim=-1)
+        z = self.encoder(x)
         residual = z
         q_sum = torch.zeros_like(z)
         all_indices: List[torch.Tensor] = []
         vq_loss = torch.zeros((), device=x.device)
         for vq in self.quantizers:
-            r_n = F.normalize(residual, dim=-1)
-            w_n = F.normalize(vq.embedding.weight, dim=-1)
-            dists = 2.0 - 2.0 * (r_n @ w_n.t())
-            if vq.use_sinkhorn and dists.shape[0] >= 2:
-                idx_i = vq.sinkhorn_assign(dists)
-            else:
-                idx_i = torch.argmin(dists, dim=1)
-            w_sel = w_n[idx_i]
-            proj = (residual * w_sel).sum(dim=-1, keepdim=True) * w_sel
-            vq_loss = vq_loss + F.mse_loss(w_sel, r_n.detach()) + vq.commitment_cost * F.mse_loss(r_n, w_sel.detach())
-            q_st = residual + (proj - residual).detach()
-            q_sum = q_sum + q_st
-            residual = residual - proj.detach()
+            q_i, idx_i, loss_i = vq(residual)
+            q_sum = q_sum + q_i
+            residual = residual - q_i.detach()
             all_indices.append(idx_i)
+            vq_loss = vq_loss + loss_i
 
         recon = self.decoder(q_sum)
         recon_loss = F.mse_loss(recon, x)
         div_loss = self._codebook_diversity_loss()
         cf_loss = torch.zeros((), device=x.device)
+        cf_raw = torch.zeros((), device=x.device)
         if cf_target is not None and cf_mask is not None and float(lambda_cf) > 0.0:
             valid = cf_mask.bool()
-            if int(valid.sum().item()) >= 2:
+            n_valid = int(valid.sum().item())
+            if n_valid >= 2:
                 q_c = F.normalize(self.cf_proj(q_sum[valid]), dim=-1)
                 t_c = F.normalize(cf_target[valid], dim=-1)
                 logits = (q_c @ t_c.t()) / max(float(cf_tau), 1e-3)
-                labels = torch.arange(logits.shape[0], device=x.device)
-                cf_loss = F.cross_entropy(logits, labels)
+                labels = torch.arange(n_valid, device=x.device)
+                cf_raw = F.cross_entropy(logits, labels)
+                # Normalize by log(N_valid) so InfoNCE scale stays O(1) independent of batch size
+                cf_loss = cf_raw / math.log(float(n_valid))
 
         total_loss = recon_loss + vq_loss + float(lambda_cf) * cf_loss + float(lambda_div) * div_loss
         codes = torch.stack(all_indices, dim=1)
@@ -161,7 +116,7 @@ class LETTERRQVAE(RQVAE):
         return {
             "recon": recon, "codes": codes, "residual_norm": res_norm,
             "loss": total_loss, "recon_loss": recon_loss, "vq_loss": vq_loss,
-            "cf_loss": cf_loss, "div_loss": div_loss,
+            "cf_loss": cf_raw, "cf_loss_norm": cf_loss, "div_loss": div_loss,
         }
 
 
@@ -277,9 +232,11 @@ def train_letter_rqvae_pipeline(
     active_warm_mask: np.ndarray,
     cold_item_ids: Sequence[int] | np.ndarray,
     output_dir: str | Path,
-    lambda_cf: float = 0.20,
-    lambda_div: float = 0.05,
+    lambda_cf: float = 0.02,
+    lambda_div: float = 0.002,
     cf_tau: float = 0.20,
+    sinkhorn_last_layer_only: bool = True,
+    cf_warmup_frac: float = 0.35,
 ) -> Dict[str, Any]:
     """Train LETTER-style symmetric contrastive RQ-VAE strictly without cold-interaction leakage."""
     seed = int(cfg.get("seed", 42))
@@ -316,15 +273,16 @@ def train_letter_rqvae_pipeline(
         commitment_cost=float(rcfg.get("commitment_cost", 0.25)),
         use_sinkhorn=True,
         sinkhorn_eps=float(rcfg.get("sinkhorn_eps", 0.05)),
-        sinkhorn_iters=int(rcfg.get("sinkhorn_iters", 5)),
-        sinkhorn_last_layer_only=False,
+        sinkhorn_iters=int(rcfg.get("sinkhorn_iters", 3)),
+        sinkhorn_last_layer_only=bool(sinkhorn_last_layer_only),
     ).to(device)
 
     x_all = torch.from_numpy(x_np).to(device)
+    warm_only = x_all[torch.from_numpy(~np.isin(np.arange(len(x_np)), cold_set_idx)).to(device)]
+    init_x = warm_only if warm_only.shape[0] >= codebook_size else x_all
     if bool(rcfg.get("kmeans_init", True)):
         # Init codebooks strictly on warm items to keep cold items out-of-sample
-        warm_only = x_all[torch.from_numpy(~np.isin(np.arange(len(x_np)), cold_set_idx)).to(device)]
-        model.kmeans_init(warm_only if warm_only.shape[0] >= codebook_size else x_all, seed=seed)
+        model.kmeans_init(init_x, seed=seed)
 
     use_cuda = device.type == "cuda"
     ds = TensorDataset(torch.from_numpy(x_np), torch.from_numpy(cf_np), torch.from_numpy(m_np))
@@ -335,15 +293,21 @@ def train_letter_rqvae_pipeline(
     opt = build_adamw(model.parameters(), lr=float(rcfg.get("lr", 1e-3)), weight_decay=1e-4, device=device)
 
     epochs = int(rcfg.get("epochs", 30))
+    warmup_epochs = int(round(epochs * float(np.clip(cf_warmup_frac, 0.0, 0.9))))
     last_loss, last_recon, last_cf = 0.0, 0.0, 0.0
     for epoch in range(1, epochs + 1):
         model.train()
+        if float(lambda_cf) > 0.0 and epoch > warmup_epochs:
+            ramp = min(1.0, float(epoch - warmup_epochs) / float(max(1, epochs - warmup_epochs)))
+            eff_cf = float(lambda_cf) * ramp
+        else:
+            eff_cf = 0.0
         tl, tr, tc, nb = 0.0, 0.0, 0.0, 0
         for bx, bcf, bm in loader:
             bx = bx.to(device, non_blocking=use_cuda)
             bcf = bcf.to(device, non_blocking=use_cuda)
             bm = bm.to(device, non_blocking=use_cuda)
-            out = model.forward_letter(bx, cf_target=bcf, cf_mask=bm, lambda_cf=lambda_cf, lambda_div=lambda_div, cf_tau=cf_tau)
+            out = model.forward_letter(bx, cf_target=bcf, cf_mask=bm, lambda_cf=eff_cf, lambda_div=lambda_div, cf_tau=cf_tau)
             opt.zero_grad(set_to_none=True)
             out["loss"].backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
@@ -353,7 +317,7 @@ def train_letter_rqvae_pipeline(
             tc += float(out["cf_loss"].detach().item())
             nb += 1
         if epoch < epochs and epoch % 5 == 0:
-            model.reset_dead_codes(x_all)
+            model.reset_dead_codes(init_x)
         d = max(1, nb)
         last_loss, last_recon, last_cf = tl / d, tr / d, tc / d
 
@@ -373,9 +337,10 @@ def train_letter_rqvae_pipeline(
         "id_mode": "v14_letter_symmetric_sid",
         "random_id_ablation": False,
         "use_sinkhorn": True,
-        "sinkhorn_last_layer_only": False,
+        "sinkhorn_last_layer_only": bool(sinkhorn_last_layer_only),
         "lambda_cf": float(lambda_cf),
         "lambda_div": float(lambda_div),
+        "cf_warmup_frac": float(cf_warmup_frac),
         "epochs": int(epochs),
         "final_loss": round(last_loss, 6),
         "final_recon_mse": round(last_recon, 6),
