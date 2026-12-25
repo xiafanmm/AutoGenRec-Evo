@@ -20,6 +20,8 @@ import pandas as pd
 
 from eval_ope.unbiased_ope import (
     DirectRewardModel,
+    OPEEvalContext,
+    _compute_policy_pi_probs,
     _normalize_ope_dataframe,
     _policy_row_weights_and_dr,
     compute_item_slot_utility,
@@ -37,28 +39,42 @@ def compute_permgain(
     n_bootstrap: int = 200,
     seed: int = 42,
     propensity_floor: float = 1e-6,
+    ope_ctx: Optional[OPEEvalContext] = None,
 ) -> Dict[str, Any]:
     """G0.3: Unbiased personalization gain DR(pi) - mean_sigma DR(pi o sigma)."""
-    df = _normalize_ope_dataframe(rand_ope_df)
     k = max(1, int(top_k))
     users = sorted(int(u) for u in recommendations.keys())
-    if len(users) < 2 or len(df) == 0:
+    if len(users) < 2:
         return {"permgain_dr": 0.0, "ci_95": [0.0, 0.0], "permgain_sig_positive": False, "n_perms": 0}
 
-    sub = df[df["user_id"].isin(set(users))]
-    if len(sub) == 0:
+    user_set = set(users)
+    if ope_ctx is not None and ope_ctx.top_k == k and user_set == ope_ctx.eval_user_set:
+        u_arr, i_arr, props, utils = ope_ctx.u_arr, ope_ctx.i_arr, ope_ctx.props, ope_ctx.slot_utils
+        active_ctx: Optional[OPEEvalContext] = ope_ctx
+    else:
+        df = _normalize_ope_dataframe(rand_ope_df)
+        if len(df) == 0:
+            return {"permgain_dr": 0.0, "ci_95": [0.0, 0.0], "permgain_sig_positive": False, "n_perms": 0}
+        sub = df[df["user_id"].isin(user_set)]
+        u_arr = sub["user_id"].to_numpy(dtype=np.int64)
+        i_arr = sub["item_id"].to_numpy(dtype=np.int64)
+        props = np.maximum(sub["propensity"].to_numpy(dtype=np.float64), float(propensity_floor))
+        utils = compute_item_slot_utility(
+            sub["play_time"].to_numpy(dtype=np.float64),
+            sub["ecpm_proxy"].to_numpy(dtype=np.float64),
+            sub["hate"].to_numpy(dtype=np.float64),
+            top_k=k, utility_weights=utility_weights,
+        )
+        active_ctx = OPEEvalContext(
+            u_arr=u_arr, i_arr=i_arr, props=props,
+            clicks=np.zeros(len(u_arr)), plays=np.zeros(len(u_arr)),
+            hates=np.zeros(len(u_arr)), ecpms=np.zeros(len(u_arr)),
+            slot_utils=utils, eval_user_set=user_set, top_k=k, direct_model=direct_model,
+        )
+    if len(u_arr) == 0:
         return {"permgain_dr": 0.0, "ci_95": [0.0, 0.0], "permgain_sig_positive": False, "n_perms": 0}
 
-    u_arr = sub["user_id"].to_numpy(dtype=np.int64)
-    i_arr = sub["item_id"].to_numpy(dtype=np.int64)
-    props = np.maximum(sub["propensity"].to_numpy(dtype=np.float64), float(propensity_floor))
-    utils = compute_item_slot_utility(
-        sub["play_time"].to_numpy(dtype=np.float64),
-        sub["ecpm_proxy"].to_numpy(dtype=np.float64),
-        sub["hate"].to_numpy(dtype=np.float64),
-        top_k=k, utility_weights=utility_weights,
-    )
-    _, dr_pi = _policy_row_weights_and_dr(recommendations, u_arr, i_arr, props, utils, k, direct_model)
+    _, dr_pi = _policy_row_weights_and_dr(recommendations, u_arr, i_arr, props, utils, k, direct_model, ope_ctx=active_ctx)
 
     rng = np.random.default_rng(int(seed))
     slates_list = [list(recommendations[u])[:k] for u in users]
@@ -71,16 +87,16 @@ def compute_permgain(
         perm = np.empty(n_u, dtype=np.int64)
         perm[order] = np.roll(order, -1)
         perm_recs = {users[idx]: slates_list[int(perm[idx])] for idx in range(n_u)}
-        _, dr_p = _policy_row_weights_and_dr(perm_recs, u_arr, i_arr, props, utils, k, direct_model)
+        _, dr_p = _policy_row_weights_and_dr(perm_recs, u_arr, i_arr, props, utils, k, direct_model, ope_ctx=active_ctx)
         dr_perm_acc += dr_p
     dr_perm_mean = dr_perm_acc / float(eff_perms)
     diff_row = dr_pi - dr_perm_mean
 
     pt = float(np.mean(diff_row))
-    uniq, inv = np.unique(u_arr, return_inverse=True)
-    n_c = len(uniq) if len(uniq) >= 5 else len(sub)
+    uniq, inv = (active_ctx.uniq_u, active_ctx.inv) if active_ctx is not None else np.unique(u_arr, return_inverse=True)
+    n_c = len(uniq) if len(uniq) >= 5 else len(u_arr)
     if len(uniq) < 5:
-        inv = np.arange(len(sub), dtype=np.int64)
+        inv = np.arange(len(u_arr), dtype=np.int64)
     c_cnt = np.bincount(inv, minlength=n_c).astype(np.float64)
     c_diff = np.bincount(inv, weights=diff_row, minlength=n_c)
     b = max(20, int(n_bootstrap))
@@ -125,13 +141,14 @@ def compute_position_weighted_ope(
     n_bootstrap: int = 200,
     min_ess: float = 20.0,
     seed: int = 42,
+    ope_ctx: Optional[OPEEvalContext] = None,
 ) -> Dict[str, Any]:
     """G0.4: Evaluate position-weighted `pos_dr` and `pos_snips` (catches tail-slot Goodharting)."""
     pos_probs = build_dcg_position_policy_probs(recommendations, top_k=top_k)
     ev = evaluate_policy_unbiased_ope(
         recommendations, rand_ope_df, test_df=None, direct_model=direct_model,
         policy_probs=pos_probs, top_k=top_k, utility_weights=utility_weights,
-        n_bootstrap=n_bootstrap, seed=seed, min_ess=min_ess,
+        n_bootstrap=n_bootstrap, seed=seed, min_ess=min_ess, ope_ctx=ope_ctx,
     )
     return {
         "pos_dr": float(ev["item_dr"]),
@@ -151,8 +168,23 @@ def compute_empirical_propensity_sensitivity(
     n_bootstrap: int = 100,
     min_ess: float = 20.0,
     seed: int = 42,
+    ope_ctx: Optional[OPEEvalContext] = None,
+    emp_props_override: Optional[Tuple[np.ndarray, bool]] = None,
 ) -> Dict[str, Any]:
     """G0.5: Action-only empirical propensity p_hat(i | day) sensitivity check (zero outcome touch)."""
+    if emp_props_override is not None and ope_ctx is not None:
+        emp_props, used_days = emp_props_override
+        ev = evaluate_policy_unbiased_ope(
+            recommendations, rand_ope_df, test_df=None, direct_model=direct_model,
+            top_k=top_k, utility_weights=utility_weights, n_bootstrap=n_bootstrap,
+            seed=seed, min_ess=min_ess, ope_ctx=ope_ctx, props_override=emp_props,
+        )
+        return {
+            "emp_prop_dr": float(ev["item_dr"]),
+            "emp_prop_snips": float(ev["item_snips"]),
+            "emp_prop_ess": float(ev["ess"]),
+            "used_day_buckets": bool(used_days),
+        }
     df = _normalize_ope_dataframe(rand_ope_df).copy()
     if len(df) == 0:
         return {"emp_prop_dr": 0.0, "emp_prop_snips": 0.0, "emp_prop_ess": 0.0, "used_day_buckets": False}
@@ -162,7 +194,6 @@ def compute_empirical_propensity_sensitivity(
     if "timestamp" in df.columns:
         ts = df["timestamp"].to_numpy(dtype=np.int64)
         span = int(ts.max() - ts.min())
-        # Detect ms vs sec timestamps and bucket into days if span >= 1 day
         day_unit = 86_400_000 if int(ts.max()) > 10**11 else 86_400
         if span >= day_unit:
             days = ts // day_unit
@@ -178,9 +209,14 @@ def compute_empirical_propensity_sensitivity(
         i_cnt = df.groupby("item_id")["item_id"].transform("count").to_numpy(dtype=np.float64)
         df["propensity"] = (i_cnt + 0.5) / (n_rows + 0.5 * float(n_uniq))
 
+    props_ov: Optional[np.ndarray] = None
+    if ope_ctx is not None:
+        sub_mask = df["user_id"].isin(ope_ctx.eval_user_set).to_numpy()
+        props_ov = np.maximum(df["propensity"].to_numpy(dtype=np.float64)[sub_mask], 1e-6)
     ev = evaluate_policy_unbiased_ope(
         recommendations, df, test_df=None, direct_model=direct_model,
-        top_k=top_k, utility_weights=utility_weights, n_bootstrap=n_bootstrap, seed=seed, min_ess=min_ess,
+        top_k=top_k, utility_weights=utility_weights, n_bootstrap=n_bootstrap,
+        seed=seed, min_ess=min_ess, ope_ctx=ope_ctx, props_override=props_ov,
     )
     return {
         "emp_prop_dr": float(ev["item_dr"]),
@@ -196,34 +232,32 @@ def compute_watch_ratio_and_hate_guardrail(
     items_df: pd.DataFrame,
     top_k: int = 10,
     propensity_floor: float = 1e-6,
+    ope_ctx: Optional[OPEEvalContext] = None,
 ) -> Dict[str, float]:
     """Carbon guardrail: Watch-Ratio SNIPS (`play_time / duration_s`) & Hate SNIPS to block long-video Goodhart."""
-    df = _normalize_ope_dataframe(rand_ope_df)
     k = max(1, int(top_k))
-    sub = df[df["user_id"].isin({int(u) for u in recommendations.keys()})]
-    if len(sub) == 0:
+    eval_set = {int(u) for u in recommendations.keys()}
+    if ope_ctx is not None and ope_ctx.top_k == k and eval_set == ope_ctx.eval_user_set:
+        u_arr, i_arr, props, plays, hates = ope_ctx.u_arr, ope_ctx.i_arr, ope_ctx.props, ope_ctx.plays, ope_ctx.hates
+        ui_keys = ope_ctx.ui_keys
+    else:
+        df = _normalize_ope_dataframe(rand_ope_df)
+        sub = df[df["user_id"].isin(eval_set)]
+        u_arr = sub["user_id"].to_numpy(dtype=np.int64)
+        i_arr = sub["item_id"].to_numpy(dtype=np.int64)
+        props = np.maximum(sub["propensity"].to_numpy(dtype=np.float64), float(propensity_floor))
+        plays = sub["play_time"].to_numpy(dtype=np.float64)
+        hates = sub["hate"].to_numpy(dtype=np.float64)
+        ui_keys = None
+    if len(u_arr) == 0:
         return {"watch_ratio_snips": 0.0, "hate_snips": 0.0}
-
-    u_arr = sub["user_id"].to_numpy(dtype=np.int64)
-    i_arr = sub["item_id"].to_numpy(dtype=np.int64)
-    props = np.maximum(sub["propensity"].to_numpy(dtype=np.float64), float(propensity_floor))
-    plays = sub["play_time"].to_numpy(dtype=np.float64)
-    hates = sub["hate"].to_numpy(dtype=np.float64)
     if "duration_ms" in items_df.columns:
         dur_s = np.maximum(items_df["duration_ms"].to_numpy(dtype=np.float64) / 1000.0, 1.0)
     else:
         dur_s = np.full(int(len(items_df)), 15.0, dtype=np.float64)
     safe_i = np.clip(i_arr, 0, len(dur_s) - 1)
     watch_ratio = np.clip(plays / dur_s[safe_i], 0.0, 3.0)
-
-    rec_lookup = {
-        int(u): (set(int(x) for x in list(sl)[:k]), 1.0 / max(1, len(list(sl)[:k])))
-        for u, sl in recommendations.items()
-    }
-    pi_p = np.array(
-        [rec_lookup[int(u)][1] if int(i) in rec_lookup[int(u)][0] else 0.0 for u, i in zip(u_arr, i_arr)],
-        dtype=np.float64,
-    )
+    pi_p = _compute_policy_pi_probs(recommendations, u_arr, i_arr, top_k=k, ui_keys=ui_keys)
     w = pi_p / props
     w_sum = float(np.sum(w))
     if w_sum <= 1e-12:

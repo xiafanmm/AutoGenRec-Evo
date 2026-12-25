@@ -66,6 +66,9 @@ class TrainOnlyInteractionFeaturizer:
         self.user_train_stats = np.zeros((self.num_users, 3), dtype=np.float32)
         self.item_author = np.full(self.num_items, -1, dtype=np.int64)
         self.user_author_aff: Dict[Tuple[int, int], Tuple[float, float]] = {}
+        self._ua_keys = np.zeros(0, dtype=np.int64)
+        self._ua_click = np.zeros(0, dtype=np.float32)
+        self._ua_play = np.zeros(0, dtype=np.float32)
         self.provenance: Dict[str, Any] = {}
 
     def fit(
@@ -161,12 +164,18 @@ class TrainOnlyInteractionFeaturizer:
         })
         g_c, g_p = float(tmp["c"].mean()), float(tmp["p"].mean())
         ep = max(1.0, self.eb_prior)
-        grp = tmp.groupby(["u", "a"]).agg(cnt=("c", "count"), sc=("c", "sum"), sp=("p", "sum"))
-        self.user_author_aff = {
-            (int(u), int(a)): (float((row["sc"] + ep * g_c) / (row["cnt"] + ep)),
-                               float((row["sp"] + ep * g_p) / (row["cnt"] + ep)))
-            for (u, a), row in grp.iterrows()
-        }
+        grp = tmp.groupby(["u", "a"], sort=False).agg(cnt=("c", "count"), sc=("c", "sum"), sp=("p", "sum")).reset_index()
+        u_g = grp["u"].to_numpy(dtype=np.int64)
+        a_g = grp["a"].to_numpy(dtype=np.int64)
+        cnt_g = grp["cnt"].to_numpy(dtype=np.float64)
+        ac_g = ((grp["sc"].to_numpy(dtype=np.float64) + ep * g_c) / (cnt_g + ep)).astype(np.float32)
+        ap_g = ((grp["sp"].to_numpy(dtype=np.float64) + ep * g_p) / (cnt_g + ep)).astype(np.float32)
+        # Pack (u, a) into sorted int64 keys for O(N log M) vectorized np.searchsorted (0 Python loops!)
+        keys = (u_g << 32) | (a_g & 0xFFFFFFFF)
+        order = np.argsort(keys, kind="mergesort")
+        self._ua_keys = np.ascontiguousarray(keys[order], dtype=np.int64)
+        self._ua_click = np.ascontiguousarray(ac_g[order], dtype=np.float32)
+        self._ua_play = np.ascontiguousarray(ap_g[order], dtype=np.float32)
 
     def featurize_pairs(self, u_ids: np.ndarray, i_ids: np.ndarray) -> np.ndarray:
         """Compute strictly causal 8-dim `u x i` interaction & user-activity features."""
@@ -177,12 +186,16 @@ class TrainOnlyInteractionFeaturizer:
         svd_dot = np.sum(self.user_svd[u] * self.item_svd[i], axis=1, dtype=np.float32)
         content_cos = np.sum(self.user_content_centroid[u] * self.item_norm[i], axis=1, dtype=np.float32)
         u_stats = self.user_train_stats[u]  # (N, 3)
-        if self.user_author_aff:
+        if self._ua_keys.size > 0:
             a_ids = self.item_author[i]
-            aff = [self.user_author_aff.get((int(uu), int(aa)), (0.0, 0.0)) for uu, aa in zip(u.tolist(), a_ids.tolist())]
-            auth_c = np.array([x[0] for x in aff], dtype=np.float32)
-            auth_p = np.array([x[1] for x in aff], dtype=np.float32)
-            has_auth = np.array([1.0 if (int(uu), int(aa)) in self.user_author_aff else 0.0 for uu, aa in zip(u.tolist(), a_ids.tolist())], dtype=np.float32)
+            q_keys = (u << 32) | (a_ids & 0xFFFFFFFF)
+            pos = np.searchsorted(self._ua_keys, q_keys)
+            in_b = pos < self._ua_keys.size
+            safe_pos = np.where(in_b, pos, 0)
+            hit = in_b & (self._ua_keys[safe_pos] == q_keys)
+            auth_c = np.where(hit, self._ua_click[safe_pos], np.float32(0.0)).astype(np.float32)
+            auth_p = np.where(hit, self._ua_play[safe_pos], np.float32(0.0)).astype(np.float32)
+            has_auth = hit.astype(np.float32)
         else:
             auth_c = np.zeros(len(u), dtype=np.float32)
             auth_p = np.zeros(len(u), dtype=np.float32)
@@ -687,11 +700,17 @@ def score_conditional_item_logprobs(
     feedback_contexts_list: Optional[Sequence[Sequence[int]]] = None,
     use_kv_cache: bool = True,
     prefill_batch_size: int = 64,
-) -> List[torch.Tensor]:
-    """B1 + v1.4.1 Prefix KV-Cache: exact conditional log pi_0(t_1..t_{L-1} | ctx, t_0) sum."""
+    anchor_positions: Optional[Sequence[Optional[int]]] = None,
+    return_anchor_logprobs: bool = False,
+) -> Any:
+    """B1 + v1.4.1/D3 Split-Prefix KV-Cache: exact conditional log pi_0(t_1..t_{L-1} | ctx, t_0) sum.
+
+    When `return_anchor_logprobs=True`, returns `(scores_list, anchor_logprobs_list)` where each entry in
+    `anchor_logprobs_list` is `(cond_steps, vocab_size)` log-softmax at `anchor_positions[u]` (0 extra forward!).
+    """
     n_users = len(contexts)
     if n_users == 0:
-        return []
+        return ([], []) if return_anchor_logprobs else []
     inv_temp = 1.0 / max(float(temperature), 1e-5)
     tpi = int(tokens_per_item)
     cond_steps = max(1, tpi - 1)
@@ -700,8 +719,10 @@ def score_conditional_item_logprobs(
     use_uf = user_features_list is not None and uf_dim > 0
     use_fb = feedback_contexts_list is not None and bool(getattr(model, "use_dual_feedback_tokens", False))
     can_kv = bool(use_kv_cache and hasattr(model, "forward_with_cache"))
+    can_split = bool(can_kv and hasattr(model, "forward_split_prefix"))
 
     results: List[Optional[torch.Tensor]] = [None] * n_users
+    anchor_lps: List[Optional[torch.Tensor]] = [None] * n_users
     buckets: Dict[int, List[Tuple[int, List[int], Sequence[Sequence[int]]]]] = {}
     for u_idx, (ctx_raw, items_toks) in enumerate(zip(contexts, item_tokens_per_user)):
         if not items_toks:
@@ -716,6 +737,7 @@ def score_conditional_item_logprobs(
         if can_kv and ctx_len > 0:
             for p_start in range(0, len(entries), p_bs):
                 p_chunk = entries[p_start : p_start + p_bs]
+                b_u = len(p_chunk)
                 b_ctx = torch.tensor([c for _, c, _ in p_chunk], dtype=torch.long, device=device)
                 b_uf = (
                     torch.from_numpy(
@@ -736,6 +758,56 @@ def score_conditional_item_logprobs(
                     _, batch_kvs = model.forward_with_cache(b_ctx, past_kvs=None, user_features=b_uf, feedback_ids=b_fb)
                 else:
                     _, batch_kvs = model.forward_with_cache(b_ctx, past_kvs=None)
+
+                if can_split:
+                    # Zero-copy Split-Prefix fast path: prefix KV stays (B_u, H, L_p, Dh), never replicated!
+                    counts = [len(it) for _, _, it in p_chunk]
+                    m_max = max(counts)
+                    pad_inp = [[int(t) for t in p_chunk[loc][2][0]][:-1] for loc in range(b_u)]
+                    pad_tgt = [[int(t) for t in p_chunk[loc][2][0]][1:] for loc in range(b_u)]
+                    inp_grid = np.empty((b_u, m_max, cond_steps), dtype=np.int64)
+                    tgt_grid = np.empty((b_u, m_max, cond_steps), dtype=np.int64)
+                    for loc, (_, _, items_toks) in enumerate(p_chunk):
+                        for j, toks in enumerate(items_toks):
+                            inp_grid[loc, j] = toks[:-1]
+                            tgt_grid[loc, j] = toks[1:]
+                        if counts[loc] < m_max:
+                            inp_grid[loc, counts[loc] :] = pad_inp[loc]
+                            tgt_grid[loc, counts[loc] :] = pad_tgt[loc]
+                    m_chunk = max(1, min(m_max, max(step_bs, b_u) // max(1, b_u)))
+                    score_parts: List[torch.Tensor] = []
+                    for c0 in range(0, m_max, m_chunk):
+                        c1 = min(c0 + m_chunk, m_max)
+                        mc = c1 - c0
+                        sub_inp = torch.from_numpy(inp_grid[:, c0:c1, :].reshape(b_u * mc, cond_steps)).to(device)
+                        sub_tgt = torch.from_numpy(tgt_grid[:, c0:c1, :].reshape(b_u * mc, cond_steps)).to(device)
+                        logits, _ = model.forward_split_prefix(
+                            sub_inp, prefix_kvs=batch_kvs, gen_kvs=None,
+                            group_size=mc, user_features=b_uf, use_cache=False,
+                        )
+                        log_probs = F.log_softmax(logits.float() * inv_temp, dim=-1)
+                        if return_anchor_logprobs and anchor_positions is not None:
+                            lp_view = log_probs.view(b_u, mc, cond_steps, -1)
+                            for loc, (u_idx, _, _) in enumerate(p_chunk):
+                                a_pos = anchor_positions[u_idx]
+                                if a_pos is None:
+                                    continue
+                                if isinstance(a_pos, (list, tuple)):
+                                    slot = anchor_lps[u_idx]
+                                    if slot is None:
+                                        slot = [None] * len(a_pos)
+                                        anchor_lps[u_idx] = slot
+                                    for j_a, ap in enumerate(a_pos):
+                                        if ap is not None and c0 <= int(ap) < c1:
+                                            slot[j_a] = lp_view[loc, int(ap) - c0]
+                                elif c0 <= int(a_pos) < c1:
+                                    anchor_lps[u_idx] = lp_view[loc, int(a_pos) - c0]
+                        gathered = log_probs.gather(dim=-1, index=sub_tgt.unsqueeze(-1)).squeeze(-1).sum(dim=-1)
+                        score_parts.append(gathered.view(b_u, mc))
+                    full_scores = torch.cat(score_parts, dim=1) if len(score_parts) > 1 else score_parts[0]
+                    for loc, (u_idx, _, _) in enumerate(p_chunk):
+                        results[u_idx] = full_scores[loc, : counts[loc]]
+                    continue
 
                 cand_u_local: List[int] = []
                 cand_inps: List[List[int]] = []
@@ -764,6 +836,21 @@ def score_conditional_item_logprobs(
                         logits, _ = model.forward_with_cache(sub_inp, past_kvs=sub_kvs)
                     step_logits = logits.float() * inv_temp
                     log_probs = F.log_softmax(step_logits, dim=-1)
+                    if return_anchor_logprobs and anchor_positions is not None:
+                        for u_idx, s0, s1 in slices:
+                            a_pos = anchor_positions[u_idx]
+                            if a_pos is None:
+                                continue
+                            if isinstance(a_pos, (list, tuple)):
+                                slot = anchor_lps[u_idx]
+                                if slot is None:
+                                    slot = [None] * len(a_pos)
+                                    anchor_lps[u_idx] = slot
+                                for j_a, ap in enumerate(a_pos):
+                                    if ap is not None and start <= s0 + int(ap) < end:
+                                        slot[j_a] = log_probs[s0 + int(ap) - start]
+                            elif start <= s0 + int(a_pos) < end:
+                                anchor_lps[u_idx] = log_probs[s0 + int(a_pos) - start]
                     gathered = log_probs.gather(dim=-1, index=sub_tgt.unsqueeze(-1)).squeeze(-1)
                     chunks.append(gathered.sum(dim=-1))
 
@@ -812,6 +899,13 @@ def score_conditional_item_logprobs(
             # Position ctx_len predicts t_1 given (ctx + [t_0]); sum over steps 1..tokens_per_item-1
             step_logits = logits[:, ctx_len : ctx_len + cond_steps, :].float() * inv_temp
             log_probs = F.log_softmax(step_logits, dim=-1)
+            if return_anchor_logprobs and anchor_positions is not None:
+                for u_idx, s0, s1 in slices_nc:
+                    a_pos = anchor_positions[u_idx]
+                    if a_pos is not None:
+                        g_idx = s0 + int(a_pos)
+                        if start <= g_idx < end:
+                            anchor_lps[u_idx] = log_probs[g_idx - start]
             gathered = log_probs.gather(dim=-1, index=tgt_t.unsqueeze(-1)).squeeze(-1)
             chunks_nc.append(gathered.sum(dim=-1))
 
@@ -819,7 +913,10 @@ def score_conditional_item_logprobs(
         for u_idx, s0, s1 in slices_nc:
             results[u_idx] = flat_nc[s0:s1]
 
-    return [r if r is not None else torch.zeros(0, device=device) for r in results]
+    out_scores = [r if r is not None else torch.zeros(0, device=device) for r in results]
+    if return_anchor_logprobs:
+        return out_scores, anchor_lps
+    return out_scores
 
 
 @torch.no_grad()
@@ -919,7 +1016,7 @@ def expand_candidate_pool_with_logprobs(
                 fb_to_score.append(user_feedback_contexts.get(uid, [0] * len(user_contexts[uid])))
 
     if scored_uids:
-        with amp_autocast_context(dev):
+        with amp_autocast_context(dev, allow_fp16=True):
             lps = score_conditional_item_logprobs(
                 model, ctxs_to_score, toks_to_score, dev, tokens_per_item=tokens_per_item,
                 temperature=temperature, max_batch_size=512,
@@ -956,6 +1053,203 @@ def expand_candidate_pool_with_logprobs(
         "svd_top_org": int(svd_top_org), "svd_top_ad": int(svd_top_ad),
     }
     return expanded, diag
+
+
+@torch.no_grad()
+def fused_prefill_decode_and_expand(
+    model: torch.nn.Module,
+    user_contexts: Mapping[int, Sequence[int]],
+    trie: Any,
+    sid_items: Mapping[str, Mapping[str, Any]],
+    rand_cal_df: pd.DataFrame,
+    inter: TrainOnlyInteractionFeaturizer,
+    item_is_ad: np.ndarray,
+    sft_beam_size: int = 24,
+    beam_candidates: int = 128,
+    eb_top_org: int = 20,
+    eb_top_ad: int = 12,
+    svd_top_org: int = 32,
+    svd_top_ad: int = 8,
+    top_k: int = 10,
+    target_ad_slots: int = 2,
+    ad_slot_min: int = 1,
+    ad_slot_max: int = 2,
+    ad_slot_strategy: str = "fatigue_aware",
+    tokens_per_item: int = 6,
+    temperature: float = 1.0,
+    device: torch.device | None = None,
+    prefill_batch_size: int = 64,
+    user_features: Optional[np.ndarray] = None,
+    user_feedback_contexts: Optional[Mapping[int, Sequence[int]]] = None,
+    utility_weights: Optional[Mapping[str, float]] = None,
+    train_max_ts: Optional[int] = None,
+    oof_user_fold_map: Optional[Mapping[int, int]] = None,
+) -> Tuple[Dict[int, List[int]], Dict[int, Dict[str, List[Tuple[int, float]]]], Dict[int, Dict[str, List[Tuple[int, float]]]], Dict[int, Dict[str, List[Tuple[int, float]]]], Dict[str, Any]]:
+    """D3 single-prefill streaming pass: share 1 prefix KV across sft_recs, base_beams, oof_pool & expanded_pool."""
+    from models.genrec.trie import _decode_branch_batched_users
+    from models.rqvae.train_rqvae import AD_TOKEN_ID, ORG_TOKEN_ID
+
+    model.eval()
+    dev = device or next(model.parameters()).device
+    cal, _ = filter_post_train_cal_df(rand_cal_df, train_max_ts)
+    n_items = len(item_is_ad)
+    org_ids = np.flatnonzero(item_is_ad == 0)
+    ad_ids = np.flatnonzero(item_is_ad == 1)
+
+    def _top_eb(sub_df: pd.DataFrame) -> Tuple[List[int], List[int]]:
+        if len(sub_df) == 0:
+            return [], []
+        ic = sub_df["item_id"].to_numpy(dtype=np.int64)
+        uc = compute_item_slot_utility(
+            sub_df["play_time"].to_numpy(dtype=np.float64), sub_df["ecpm_proxy"].to_numpy(dtype=np.float64),
+            sub_df["hate"].to_numpy(dtype=np.float64), top_k=top_k, utility_weights=utility_weights,
+        )
+        cnt = np.bincount(ic, minlength=n_items).astype(np.float64)
+        eb = (np.bincount(ic, weights=uc, minlength=n_items) + 20.0 * float(uc.mean())) / (cnt + 20.0)
+        return (
+            org_ids[np.argsort(-eb[org_ids])[: min(int(eb_top_org), len(org_ids))]].tolist(),
+            ad_ids[np.argsort(-eb[ad_ids])[: min(int(eb_top_ad), len(ad_ids))]].tolist(),
+        )
+
+    eb_glob = _top_eb(cal)
+    eb_by_fold: Dict[int, Tuple[List[int], List[int]]] = {}
+    if oof_user_fold_map:
+        cal_f = np.array([oof_user_fold_map.get(int(u), -1) for u in cal["user_id"].tolist()], dtype=np.int64)
+        for f in sorted(set(int(v) for v in oof_user_fold_map.values())):
+            eb_by_fold[f] = _top_eb(cal[cal_f != f])
+
+    eval_users = sorted(int(u) for u in user_contexts.keys())
+    svd_map = inter.top_svd_candidates_for_users(eval_users, item_is_ad, top_org=svd_top_org, top_ad=svd_top_ad)
+
+    tpi, cond_steps = int(tokens_per_item), max(1, int(tokens_per_item) - 1)
+    inv_temp = 1.0 / max(float(temperature), 1e-5)
+    max_ctx = max(1, int(model.max_seq_len) - tpi)
+    uf_dim = int(getattr(model, "user_feat_dim", 0))
+    use_uf = user_features is not None and uf_dim > 0
+    use_fb = user_feedback_contexts is not None and bool(getattr(model, "use_dual_feedback_tokens", False))
+    can_split = hasattr(model, "forward_split_prefix")
+    p_bs = max(int(prefill_batch_size), 32) if (can_split and dev.type == "cuda") else max(1, int(prefill_batch_size))
+    sft_org_b, sft_ad_b = max(int(sft_beam_size), int(top_k)), max(int(sft_beam_size), int(target_ad_slots) + 2)
+    eff_beam = max(12, int(beam_candidates))
+
+    by_len: Dict[int, List[Tuple[int, List[int]]]] = {}
+    for uid in eval_users:
+        clipped = list(user_contexts[uid])[-max_ctx:]
+        by_len.setdefault(len(clipped), []).append((uid, clipped))
+
+    sft_recs: Dict[int, List[int]] = {}
+    base_beams: Dict[int, Dict[str, List[Tuple[int, float]]]] = {}
+    oof_pool: Dict[int, Dict[str, List[Tuple[int, float]]]] = {}
+    expanded_pool: Dict[int, Dict[str, List[Tuple[int, float]]]] = {}
+    base_sizes, exp_sizes = [], []
+
+    for ctx_len, entries in by_len.items():
+        for start in range(0, len(entries), p_bs):
+            chunk = entries[start : start + p_bs]
+            b_u = len(chunk)
+            b_inp = torch.tensor([c for _, c in chunk], dtype=torch.long, device=dev)
+            b_uf = (
+                torch.from_numpy(np.asarray(user_features[[u for u, _ in chunk], :uf_dim], dtype=np.float32)).to(dev)
+                if (use_uf and user_features is not None) else None
+            )
+            b_fb = None
+            if use_fb and user_feedback_contexts is not None:
+                b_fb = torch.tensor(
+                    [(list(user_feedback_contexts.get(u, [0] * ctx_len))[-ctx_len:] if len(user_feedback_contexts.get(u, [])) >= ctx_len else [0] * ctx_len) for u, _ in chunk],
+                    dtype=torch.long, device=dev,
+                )
+            with amp_autocast_context(dev, allow_fp16=True):
+                if b_uf is not None or b_fb is not None:
+                    _, batch_kvs = model.forward_with_cache(b_inp, past_kvs=None, user_features=b_uf, feedback_ids=b_fb)
+                else:
+                    _, batch_kvs = model.forward_with_cache(b_inp, past_kvs=None)
+
+            # Reuse live batch_kvs for (1) exact SFT recs & (2) beam-128 extraction (0 extra prefill!)
+            sft_o = _decode_branch_batched_users(model, batch_kvs, trie, ORG_TOKEN_ID, tpi, sft_org_b, temperature, dev, b_uf)
+            sft_a = _decode_branch_batched_users(model, batch_kvs, trie, AD_TOKEN_ID, tpi, sft_ad_b, temperature, dev, b_uf)
+            if eff_beam == sft_org_b and eff_beam == sft_ad_b:
+                bm_o, bm_a = sft_o, sft_a
+            else:
+                bm_o = _decode_branch_batched_users(model, batch_kvs, trie, ORG_TOKEN_ID, tpi, eff_beam, temperature, dev, b_uf)
+                bm_a = _decode_branch_batched_users(model, batch_kvs, trie, AD_TOKEN_ID, tpi, eff_beam, temperature, dev, b_uf)
+
+            # Collect union of OOF + global extra items for this batch and score via live batch_kvs
+            oof_extras, glob_extras, union_extras = [], [], []
+            for loc, (uid, _) in enumerate(chunk):
+                sft_recs[uid] = _interleave_mix_slate(
+                    sft_o[loc], sft_a[loc], top_k=top_k, target_ad_slots=target_ad_slots,
+                    ad_slot_min=ad_slot_min, ad_slot_max=ad_slot_max, ad_slot_strategy=ad_slot_strategy,
+                )
+                base_beams[uid] = {"org": bm_o[loc], "ad": bm_a[loc]}
+                seen_o = {int(i) for i, _ in bm_o[loc]}
+                seen_a = {int(i) for i, _ in bm_a[loc]}
+                f_u = oof_user_fold_map.get(uid, -1) if oof_user_fold_map else -1
+                eb_o_f, eb_a_f = eb_by_fold.get(f_u, eb_glob)
+                eb_o_g, eb_a_g = eb_glob
+                ex_f = [int(i) for i in dict.fromkeys(eb_o_f + svd_map[uid]["org"]) if int(i) not in seen_o and str(int(i)) in sid_items] + [
+                    int(i) for i in dict.fromkeys(eb_a_f + svd_map[uid]["ad"]) if int(i) not in seen_a and str(int(i)) in sid_items
+                ]
+                ex_g = [int(i) for i in dict.fromkeys(eb_o_g + svd_map[uid]["org"]) if int(i) not in seen_o and str(int(i)) in sid_items] + [
+                    int(i) for i in dict.fromkeys(eb_a_g + svd_map[uid]["ad"]) if int(i) not in seen_a and str(int(i)) in sid_items
+                ]
+                oof_extras.append(ex_f)
+                glob_extras.append(ex_g)
+                union_extras.append(list(dict.fromkeys(ex_f + ex_g)))
+
+            m_max = max((len(x) for x in union_extras), default=0)
+            lp_maps: List[Dict[int, float]] = [{} for _ in range(b_u)]
+            if m_max > 0 and can_split:
+                dummy_toks = next(iter(sid_items.values()))["token_ids"]
+                inp_g = np.empty((b_u, m_max, cond_steps), dtype=np.int64)
+                tgt_g = np.empty((b_u, m_max, cond_steps), dtype=np.int64)
+                for loc, u_ex in enumerate(union_extras):
+                    for j, iid in enumerate(u_ex):
+                        tk = sid_items[str(iid)]["token_ids"]
+                        inp_g[loc, j], tgt_g[loc, j] = tk[:-1], tk[1:]
+                    if len(u_ex) < m_max:
+                        inp_g[loc, len(u_ex) :], tgt_g[loc, len(u_ex) :] = dummy_toks[:-1], dummy_toks[1:]
+                with amp_autocast_context(dev, allow_fp16=True):
+                    sc_parts = []
+                    m_chk = max(1, min(m_max, 512 // max(1, b_u)))
+                    for c0 in range(0, m_max, m_chk):
+                        c1 = min(c0 + m_chk, m_max)
+                        mc = c1 - c0
+                        s_inp = torch.from_numpy(inp_g[:, c0:c1, :].reshape(b_u * mc, cond_steps)).to(dev)
+                        s_tgt = torch.from_numpy(tgt_g[:, c0:c1, :].reshape(b_u * mc, cond_steps)).to(dev)
+                        lg, _ = model.forward_split_prefix(s_inp, prefix_kvs=batch_kvs, gen_kvs=None, group_size=mc, user_features=b_uf, use_cache=False)
+                        lp = F.log_softmax(lg.float() * inv_temp, dim=-1)
+                        sc_parts.append(lp.gather(-1, s_tgt.unsqueeze(-1)).squeeze(-1).sum(-1).view(b_u, mc))
+                    sc_mat = (torch.cat(sc_parts, dim=1) if len(sc_parts) > 1 else sc_parts[0]).cpu().tolist()
+                for loc, u_ex in enumerate(union_extras):
+                    lp_maps[loc] = {iid: float(sc_mat[loc][j]) for j, iid in enumerate(u_ex)}
+            elif m_max > 0:
+                sub_lps = score_conditional_item_logprobs(
+                    model, [c for _, c in chunk], [[sid_items[str(i)]["token_ids"] for i in ux] for ux in union_extras],
+                    dev, tokens_per_item=tpi, temperature=temperature, max_batch_size=512,
+                    user_features_list=([user_features[u] for u, _ in chunk] if (use_uf and user_features is not None) else None),
+                    feedback_contexts_list=([user_feedback_contexts.get(u, [0] * len(c)) for u, c in chunk] if (use_fb and user_feedback_contexts is not None) else None),
+                )
+                for loc, (u_ex, t_lp) in enumerate(zip(union_extras, sub_lps)):
+                    lp_maps[loc] = {iid: float(v) for iid, v in zip(u_ex, t_lp.float().cpu().tolist())}
+
+            for loc, (uid, _) in enumerate(chunk):
+                base_o = [(int(i), float(lp)) for i, lp in bm_o[loc]]
+                base_a = [(int(i), float(lp)) for i, lp in bm_a[loc]]
+                base_sizes.append(len(base_o) + len(base_a))
+                for target_dict, ex_ids in ((oof_pool, oof_extras[loc]), (expanded_pool, glob_extras[loc])):
+                    ol, al = list(base_o), list(base_a)
+                    for iid in ex_ids:
+                        (al if int(item_is_ad[iid]) == 1 else ol).append((iid, lp_maps[loc][iid]))
+                    target_dict[uid] = {"org": ol, "ad": al}
+                exp_sizes.append(len(expanded_pool[uid]["org"]) + len(expanded_pool[uid]["ad"]))
+
+    diag = {
+        "mean_base_pool_size": round(float(np.mean(base_sizes)) if base_sizes else 0.0, 2),
+        "mean_expanded_pool_size": round(float(np.mean(exp_sizes)) if exp_sizes else 0.0, 2),
+        "eb_top_org": int(eb_top_org), "eb_top_ad": int(eb_top_ad),
+        "svd_top_org": int(svd_top_org), "svd_top_ad": int(svd_top_ad),
+    }
+    return sft_recs, base_beams, oof_pool, expanded_pool, diag
 
 
 def run_constrained_pareto_sweep(

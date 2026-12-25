@@ -55,7 +55,8 @@ def extract_policy_candidate_beams(
     dev = device or next(model.parameters()).device
     max_ctx = max(1, int(model.max_seq_len) - int(tokens_per_item))
     eff_beam = max(12, int(beam_size))
-    decode_chunk = max(1, min(int(prefill_batch_size), int(max_decode_beams) // eff_beam))
+    eff_max_beams = max(int(max_decode_beams), 4096) if hasattr(model, "forward_split_prefix") else int(max_decode_beams)
+    decode_chunk = max(1, min(int(prefill_batch_size), eff_max_beams // eff_beam))
     uf_dim = int(getattr(model, "user_feat_dim", 0))
     use_uf = user_features is not None and uf_dim > 0
     use_fb = user_feedback_contexts is not None and bool(getattr(model, "use_dual_feedback_tokens", False))
@@ -83,7 +84,7 @@ def extract_policy_candidate_beams(
                     for u, c in chunk
                 ]
                 batch_fb = torch.tensor(fb_rows, dtype=torch.long, device=dev)
-            with amp_autocast_context(dev):
+            with amp_autocast_context(dev, allow_fp16=True):
                 if batch_uf is not None or batch_fb is not None:
                     _, batch_kvs = model.forward_with_cache(
                         batch_inp, past_kvs=None, user_features=batch_uf, feedback_ids=batch_fb

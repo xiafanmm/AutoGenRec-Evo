@@ -319,23 +319,31 @@ class HistGBDTCrossFitDirectModel:
         ]
         return np.concatenate(parts, axis=1)
 
-    def __call__(self, user_ids: np.ndarray, item_ids: np.ndarray) -> Dict[str, np.ndarray]:
+    def __call__(
+        self, user_ids: np.ndarray, item_ids: np.ndarray, utility_only: bool = False
+    ) -> Dict[str, np.ndarray]:
         u_arr = np.asarray(user_ids, dtype=np.int64)
         i_arr = np.asarray(item_ids, dtype=np.int64)
         n = len(u_arr)
         if n == 0:
             z = np.zeros(0, dtype=np.float64)
             return {"click": z, "play_time": z, "hate": z, "ecpm_proxy": z, "utility": z}
+        ad_flags = self.item_is_ad[i_arr]
+        ad_mask = ad_flags == 1
+        has_ads = bool(np.any(ad_mask))
+        cols_full = (1, 2) if utility_only else (0, 1, 2)
         acc = np.zeros((n, 4), dtype=np.float64)
         for k, models_k in enumerate(self.fold_models):
             x_k = self._featurize(u_arr, i_arr, k)
-            for col in range(4):
+            for col in cols_full:
                 acc[:, col] += models_k[col].predict(x_k)
+            if has_ads:
+                acc[ad_mask, 3] += models_k[3].predict(x_k[ad_mask])
         acc /= float(max(1, len(self.fold_models)))
         click = np.clip(acc[:, 0], 0.0, 1.0)
         play = np.clip(acc[:, 1], 0.0, 300.0)
         hate = np.clip(acc[:, 2], 0.0, 1.0)
-        ecpm = np.clip(acc[:, 3], 0.0, 20.0) * self.item_is_ad[i_arr].astype(np.float64)
+        ecpm = np.clip(acc[:, 3], 0.0, 20.0) * ad_flags.astype(np.float64)
         util = compute_item_slot_utility(play, ecpm, hate, self.top_k, self.utility_weights)
         return {"click": click, "play_time": play, "hate": hate, "ecpm_proxy": ecpm, "utility": util}
 
@@ -678,25 +686,28 @@ def compute_real_test_ranking_metrics(
     k: int = 10,
     n_bootstrap: int = 400,
     seed: int = 42,
+    gt_by_user: Optional[Mapping[int, set[int]]] = None,
+    fast_point_only: bool = False,
 ) -> Dict[str, Any]:
     """Compute real held-out `test` NDCG@K, Recall@K, and HR@K with Bootstrap 95% CIs."""
-    if test_df is None or len(test_df) == 0:
-        return {
-            "ndcg_at_10": 0.0,
-            "recall_at_10": 0.0,
-            "hr_at_10": 0.0,
-            "num_test_users": 0,
-            "ci_95": {
-                "ndcg_at_10": [0.0, 0.0],
-                "recall_at_10": [0.0, 0.0],
-                "hr_at_10": [0.0, 0.0],
-            },
-        }
-    click_col = "click" if "click" in test_df.columns else "is_click"
-    pos_df = test_df[test_df[click_col] > 0]
-    gt_by_user: Dict[int, set[int]] = (
-        pos_df.groupby("user_id")["item_id"].apply(set).to_dict() if len(pos_df) > 0 else {}
-    )
+    if gt_by_user is None:
+        if test_df is None or len(test_df) == 0:
+            return {
+                "ndcg_at_10": 0.0,
+                "recall_at_10": 0.0,
+                "hr_at_10": 0.0,
+                "num_test_users": 0,
+                "ci_95": {
+                    "ndcg_at_10": [0.0, 0.0],
+                    "recall_at_10": [0.0, 0.0],
+                    "hr_at_10": [0.0, 0.0],
+                },
+            }
+        click_col = "click" if "click" in test_df.columns else "is_click"
+        pos_df = test_df[test_df[click_col] > 0]
+        gt_by_user = (
+            pos_df.groupby("user_id")["item_id"].apply(set).to_dict() if len(pos_df) > 0 else {}
+        )
 
     ndcgs: List[float] = []
     recalls: List[float] = []
@@ -712,6 +723,15 @@ def compute_real_test_ranking_metrics(
         ndcgs.append(dcg / idcg if idcg > 0.0 else 0.0)
         recalls.append(float(hits) / float(len(gt_items)))
         hrs.append(1.0 if hits > 0 else 0.0)
+
+    if fast_point_only:
+        return {
+            "ndcg_at_10": round(float(np.mean(ndcgs)) if ndcgs else 0.0, 6),
+            "recall_at_10": round(float(np.mean(recalls)) if recalls else 0.0, 6),
+            "hr_at_10": round(float(np.mean(hrs)) if hrs else 0.0, 6),
+            "num_test_users": int(len(ndcgs)),
+            "ci_95": {"ndcg_at_10": [0.0, 0.0], "recall_at_10": [0.0, 0.0], "hr_at_10": [0.0, 0.0]},
+        }
 
     def _boot_vec(vals: List[float], s: int) -> List[float]:
         arr = np.asarray(vals, dtype=np.float64)
@@ -737,6 +757,130 @@ def compute_real_test_ranking_metrics(
     }
 
 
+class OPEEvalContext:
+    """Reusable read-only OPE evaluation context caching filtered logs, logged_dm (78->1), & slate_dm."""
+
+    def __init__(
+        self,
+        u_arr: np.ndarray,
+        i_arr: np.ndarray,
+        props: np.ndarray,
+        clicks: np.ndarray,
+        plays: np.ndarray,
+        hates: np.ndarray,
+        ecpms: np.ndarray,
+        slot_utils: np.ndarray,
+        eval_user_set: set[int],
+        top_k: int,
+        direct_model: Optional[DirectRewardModel] = None,
+    ) -> None:
+        self.u_arr = u_arr
+        self.i_arr = i_arr
+        self.props = props
+        self.clicks = clicks
+        self.plays = plays
+        self.hates = hates
+        self.ecpms = ecpms
+        self.slot_utils = slot_utils
+        self.eval_user_set = eval_user_set
+        self.top_k = int(top_k)
+        self.direct_model = direct_model
+        self.ui_keys = (u_arr << 32) | (i_arr & 0xFFFFFFFF)
+        if len(u_arr) > 0:
+            uniq_u, inv = np.unique(u_arr, return_inverse=True)
+            self.uniq_u = uniq_u
+            self.inv = inv
+            self.u_to_idx = {int(uid): idx for idx, uid in enumerate(uniq_u.tolist())}
+            self.row_u_idx = inv.astype(np.int64, copy=False)
+        else:
+            self.uniq_u = np.zeros(0, dtype=np.int64)
+            self.inv = np.zeros(0, dtype=np.int64)
+            self.u_to_idx = {}
+            self.row_u_idx = np.zeros(0, dtype=np.int64)
+        self.logged_dm: Optional[Dict[str, np.ndarray]] = (
+            direct_model(u_arr, i_arr) if (direct_model is not None and len(u_arr) > 0) else None
+        )
+        # Cache per-policy slate_dm_per_row keyed by (id(recs), id(policy_probs)); retain ref so id() is never recycled
+        self._slate_cache: Dict[Tuple[int, int], Tuple[Any, Dict[str, np.ndarray]]] = {}
+        # Cache deduplicated (u, i) -> dm utility for PermGain permutations
+        self._dm_util_pair_cache: Dict[int, float] = {}
+
+
+def prepare_ope_eval_context(
+    rand_ope_df: pd.DataFrame,
+    eval_users: Sequence[int],
+    direct_model: Optional[DirectRewardModel] = None,
+    top_k: int = 10,
+    utility_weights: Optional[Mapping[str, float]] = None,
+    propensity_floor: float = 1e-6,
+) -> OPEEvalContext:
+    """Build an OPEEvalContext once for a set of arms so logged_dm & DataFrame normalization run only ONCE."""
+    df = _normalize_ope_dataframe(rand_ope_df)
+    k = max(1, int(top_k))
+    eval_set = {int(u) for u in eval_users}
+    sub = df[df["user_id"].isin(eval_set)]
+    u_arr = sub["user_id"].to_numpy(dtype=np.int64)
+    i_arr = sub["item_id"].to_numpy(dtype=np.int64)
+    props = np.maximum(sub["propensity"].to_numpy(dtype=np.float64), float(propensity_floor))
+    clicks = sub["click"].to_numpy(dtype=np.float64)
+    plays = sub["play_time"].to_numpy(dtype=np.float64)
+    hates = sub["hate"].to_numpy(dtype=np.float64)
+    ecpms = sub["ecpm_proxy"].to_numpy(dtype=np.float64)
+    slot_utils = compute_item_slot_utility(plays, ecpms, hates, top_k=k, utility_weights=utility_weights)
+    return OPEEvalContext(
+        u_arr=u_arr, i_arr=i_arr, props=props, clicks=clicks, plays=plays,
+        hates=hates, ecpms=ecpms, slot_utils=slot_utils,
+        eval_user_set=eval_set, top_k=k, direct_model=direct_model,
+    )
+
+
+def _compute_policy_pi_probs(
+    recommendations: Mapping[int, Sequence[int]],
+    u_arr: np.ndarray,
+    i_arr: np.ndarray,
+    top_k: int,
+    policy_probs: Optional[Mapping[int, Mapping[int, float]]] = None,
+    ui_keys: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Vectorized O(N log M) lookup of target item-level probability pi_item(i | u) (0 Python row loops)."""
+    n = len(u_arr)
+    if n == 0:
+        return np.zeros(0, dtype=np.float64)
+    keys_list: List[int] = []
+    probs_list: List[float] = []
+    if policy_probs is not None:
+        for uid, p_map in policy_probs.items():
+            u_shift = int(uid) << 32
+            for iid, prob in p_map.items():
+                p_val = float(prob)
+                if p_val > 0.0:
+                    keys_list.append(u_shift | (int(iid) & 0xFFFFFFFF))
+                    probs_list.append(p_val)
+    else:
+        for uid, slate in recommendations.items():
+            sl = [int(it) for it in list(slate)[:top_k]]
+            if not sl:
+                continue
+            p_u = 1.0 / float(len(sl))
+            u_shift = int(uid) << 32
+            for iid in set(sl):
+                keys_list.append(u_shift | (iid & 0xFFFFFFFF))
+                probs_list.append(p_u)
+    if not keys_list:
+        return np.zeros(n, dtype=np.float64)
+    k_arr = np.asarray(keys_list, dtype=np.int64)
+    p_arr = np.asarray(probs_list, dtype=np.float64)
+    order = np.argsort(k_arr, kind="mergesort")
+    k_sorted = k_arr[order]
+    p_sorted = p_arr[order]
+    q_keys = ui_keys if ui_keys is not None else ((u_arr << 32) | (i_arr & 0xFFFFFFFF))
+    pos = np.searchsorted(k_sorted, q_keys)
+    in_b = pos < k_sorted.size
+    safe_pos = np.where(in_b, pos, 0)
+    hit = in_b & (k_sorted[safe_pos] == q_keys)
+    return np.where(hit, p_sorted[safe_pos], 0.0)
+
+
 def _compute_dm_predictions(
     direct_model: DirectRewardModel,
     filtered_u: np.ndarray,
@@ -744,16 +888,30 @@ def _compute_dm_predictions(
     recommendations: Mapping[int, Sequence[int]],
     policy_probs: Optional[Mapping[int, Mapping[int, float]]],
     top_k: int,
+    ope_ctx: Optional[OPEEvalContext] = None,
+    utility_only: bool = False,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
-    """Compute DM logged predictions r_hat(u_j, i_j) and per-user slate expectations V_DM(u_j)."""
-    logged_dm = direct_model(filtered_u, filtered_i)
-    uniq_u = np.unique(filtered_u)
+    """Compute DM logged predictions r_hat(u_j, i_j) and per-user slate expectations V_DM(u_j) with caching."""
+    use_ctx = ope_ctx is not None and ope_ctx.direct_model is direct_model and len(ope_ctx.u_arr) == len(filtered_u)
+    if use_ctx and ope_ctx is not None and ope_ctx.logged_dm is not None:
+        logged_dm = ope_ctx.logged_dm
+        cache_key = (id(recommendations), id(policy_probs) if policy_probs is not None else 0)
+        cached = ope_ctx._slate_cache.get(cache_key)
+        if cached is not None and (utility_only or "click" in cached[1]):
+            return logged_dm, cached[1]
+        uniq_u = ope_ctx.uniq_u
+        u_to_idx = ope_ctx.u_to_idx
+        row_u_idx = ope_ctx.row_u_idx
+    else:
+        logged_dm = direct_model(filtered_u, filtered_i)
+        uniq_u, row_u_idx = np.unique(filtered_u, return_inverse=True)
+        u_to_idx = {int(uid): idx for idx, uid in enumerate(uniq_u.tolist())}
+
     flat_u: List[int] = []
     flat_i: List[int] = []
     flat_p: List[float] = []
-    u_slices: Dict[int, Tuple[int, int]] = {}
-
-    for uid in uniq_u.tolist():
+    u_slices: List[Tuple[int, int, int]] = []
+    for uid_idx, uid in enumerate(uniq_u.tolist()):
         start = len(flat_u)
         if policy_probs is not None and uid in policy_probs:
             for iid, prob in policy_probs[uid].items():
@@ -769,23 +927,35 @@ def _compute_dm_predictions(
                     flat_u.append(int(uid))
                     flat_i.append(iid)
                     flat_p.append(p_unif)
-        u_slices[int(uid)] = (start, len(flat_u))
+        u_slices.append((uid_idx, start, len(flat_u)))
 
-    slate_preds = direct_model(
-        np.asarray(flat_u, dtype=np.int64), np.asarray(flat_i, dtype=np.int64)
-    )
+    fu_arr = np.asarray(flat_u, dtype=np.int64)
+    fi_arr = np.asarray(flat_i, dtype=np.int64)
+    # Deduplicate (u, i) pairs before HistGBDT call (huge win for shared-item arms like global_top10_floor!)
+    if len(fu_arr) > 0:
+        pair_keys = (fu_arr << 32) | (fi_arr & 0xFFFFFFFF)
+        _, first_idx, inv_pair = np.unique(pair_keys, return_index=True, return_inverse=True)
+        if isinstance(direct_model, HistGBDTCrossFitDirectModel) and utility_only:
+            uniq_preds = direct_model(fu_arr[first_idx], fi_arr[first_idx], utility_only=True)
+        else:
+            uniq_preds = direct_model(fu_arr[first_idx], fi_arr[first_idx])
+        slate_preds = {k: v[inv_pair] for k, v in uniq_preds.items()}
+    else:
+        slate_preds = direct_model(fu_arr, fi_arr)
+
     p_arr = np.asarray(flat_p, dtype=np.float64)
-    u_to_idx = {int(uid): idx for idx, uid in enumerate(uniq_u.tolist())}
-    row_u_idx = np.array([u_to_idx[int(u)] for u in filtered_u.tolist()], dtype=np.int64)
-
+    keys_out = ("utility",) if utility_only else ("utility", "click", "play_time", "hate", "ecpm_proxy")
     dm_slate_per_row: Dict[str, np.ndarray] = {}
-    for key in ("utility", "click", "play_time", "hate", "ecpm_proxy"):
+    seg_u = np.repeat(np.arange(len(uniq_u), dtype=np.int64), [e - s for _, s, e in u_slices])
+    for key in keys_out:
         vals = np.asarray(slate_preds[key], dtype=np.float64)
-        u_exp = np.zeros(len(uniq_u), dtype=np.float64)
-        for uid, (s, e) in u_slices.items():
-            if e > s:
-                u_exp[u_to_idx[uid]] = float(np.sum(p_arr[s:e] * vals[s:e]))
+        u_exp = np.bincount(seg_u, weights=p_arr * vals, minlength=len(uniq_u))
         dm_slate_per_row[key] = u_exp[row_u_idx]
+
+    if use_ctx and ope_ctx is not None:
+        cache_key = (id(recommendations), id(policy_probs) if policy_probs is not None else 0)
+        if not utility_only or cache_key not in ope_ctx._slate_cache:
+            ope_ctx._slate_cache[cache_key] = ((recommendations, policy_probs), dm_slate_per_row)
     return logged_dm, dm_slate_per_row
 
 
@@ -802,39 +972,33 @@ def evaluate_policy_unbiased_ope(
     seed: int = 42,
     propensity_floor: float = 1e-6,
     min_ess: float = 20.0,
+    ope_ctx: Optional[OPEEvalContext] = None,
+    fast_point_only: bool = False,
+    props_override: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """Evaluate any recommendation policy strictly read-only on `rand_ope` + real `test` logs."""
-    df = _normalize_ope_dataframe(rand_ope_df)
     k = max(1, int(top_k))
     eval_user_set = {int(u) for u in recommendations.keys()}
-    sub = df[df["user_id"].isin(eval_user_set)]
+    if ope_ctx is not None and ope_ctx.top_k == k and eval_user_set == ope_ctx.eval_user_set:
+        u_arr, i_arr = ope_ctx.u_arr, ope_ctx.i_arr
+        props = props_override if props_override is not None else ope_ctx.props
+        clicks, plays, hates, ecpms = ope_ctx.clicks, ope_ctx.plays, ope_ctx.hates, ope_ctx.ecpms
+        slot_utils = ope_ctx.slot_utils
+        ui_keys = ope_ctx.ui_keys
+    else:
+        df = _normalize_ope_dataframe(rand_ope_df)
+        sub = df[df["user_id"].isin(eval_user_set)]
+        u_arr = sub["user_id"].to_numpy(dtype=np.int64)
+        i_arr = sub["item_id"].to_numpy(dtype=np.int64)
+        props = props_override if props_override is not None else np.maximum(sub["propensity"].to_numpy(dtype=np.float64), float(propensity_floor))
+        clicks = sub["click"].to_numpy(dtype=np.float64)
+        plays = sub["play_time"].to_numpy(dtype=np.float64)
+        hates = sub["hate"].to_numpy(dtype=np.float64)
+        ecpms = sub["ecpm_proxy"].to_numpy(dtype=np.float64)
+        slot_utils = compute_item_slot_utility(plays, ecpms, hates, top_k=k, utility_weights=utility_weights)
+        ui_keys = None
 
-    u_arr = sub["user_id"].to_numpy(dtype=np.int64)
-    i_arr = sub["item_id"].to_numpy(dtype=np.int64)
-    props = np.maximum(sub["propensity"].to_numpy(dtype=np.float64), float(propensity_floor))
-    clicks = sub["click"].to_numpy(dtype=np.float64)
-    plays = sub["play_time"].to_numpy(dtype=np.float64)
-    hates = sub["hate"].to_numpy(dtype=np.float64)
-    ecpms = sub["ecpm_proxy"].to_numpy(dtype=np.float64)
-    slot_utils = compute_item_slot_utility(plays, ecpms, hates, top_k=k, utility_weights=utility_weights)
-
-    # Target item-level probability pi_item(i | u): defaults to uniform 1/|S_u| over recommended slate
-    rec_lookup: Dict[int, Tuple[set[int], float]] = {}
-    for uid, slate in recommendations.items():
-        sl = [int(it) for it in list(slate)[:k]]
-        rec_lookup[int(uid)] = (set(sl), (1.0 / float(len(sl))) if sl else 0.0)
-
-    pi_probs = np.zeros(len(sub), dtype=np.float64)
-    for idx in range(len(sub)):
-        uid = int(u_arr[idx])
-        iid = int(i_arr[idx])
-        if policy_probs is not None and uid in policy_probs:
-            pi_probs[idx] = max(0.0, float(policy_probs[uid].get(iid, 0.0)))
-        else:
-            rec_set, p_u = rec_lookup.get(uid, (set(), 0.0))
-            if iid in rec_set:
-                pi_probs[idx] = p_u
-
+    pi_probs = _compute_policy_pi_probs(recommendations, u_arr, i_arr, top_k=k, policy_probs=policy_probs, ui_keys=ui_keys)
     weights = pi_probs / props
     pos_w = weights[weights > 0.0]
     eff_clip = (
@@ -848,12 +1012,23 @@ def evaluate_policy_unbiased_ope(
     ess_clipped = compute_effective_sample_size(w_clipped)
     ess_valid = bool(ess >= float(min_ess))
 
+    if fast_point_only and direct_model is None:
+        est = _compute_ope_estimators_from_arrays(weights, slot_utils, clip_max=eff_clip, slate_scale=1.0)
+        return {
+            "ess": round(float(ess), 4),
+            "ess_valid": ess_valid,
+            "item_ips": round(est["ips"], 6),
+            "item_snips": round(est["snips"], 6),
+            "item_clipped_snips": round(est["clipped_snips"], 6),
+            "item_dr": round(est["dr"], 6),
+        }
+
     logged_dm: Optional[Dict[str, np.ndarray]] = None
     slate_dm: Optional[Dict[str, np.ndarray]] = None
     dm_correction_share = 0.0
-    if direct_model is not None and len(sub) > 0:
+    if direct_model is not None and len(u_arr) > 0:
         logged_dm, slate_dm = _compute_dm_predictions(
-            direct_model, u_arr, i_arr, recommendations, policy_probs, top_k=k
+            direct_model, u_arr, i_arr, recommendations, policy_probs, top_k=k, ope_ctx=ope_ctx
         )
         dm_mag = float(np.mean(np.abs(slate_dm["utility"])))
         corr_mag = float(np.mean(np.abs(weights * (slot_utils - logged_dm["utility"]))))
@@ -897,7 +1072,7 @@ def evaluate_policy_unbiased_ope(
         recommendations=recommendations, test_df=test_df, k=k, n_bootstrap=n_bootstrap, seed=seed + 70
     )
 
-    n_rows = int(len(sub))
+    n_rows = int(len(u_arr))
     return {
         "granularity": "item_additive",
         "assumptions": "additive_position_independent_single_item_exposure",
@@ -937,20 +1112,14 @@ def _policy_row_weights_and_dr(
     slot_utils: np.ndarray,
     top_k: int,
     direct_model: Optional[DirectRewardModel],
+    ope_ctx: Optional[OPEEvalContext] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    rec_lookup: Dict[int, Tuple[set[int], float]] = {}
-    for uid, slate in recommendations.items():
-        sl = [int(it) for it in list(slate)[:top_k]]
-        rec_lookup[int(uid)] = (set(sl), (1.0 / float(len(sl))) if sl else 0.0)
-    pi_p = np.zeros(len(u_arr), dtype=np.float64)
-    for idx in range(len(u_arr)):
-        rec_set, p_u = rec_lookup.get(int(u_arr[idx]), (set(), 0.0))
-        if int(i_arr[idx]) in rec_set:
-            pi_p[idx] = p_u
+    ui_keys = ope_ctx.ui_keys if (ope_ctx is not None and len(ope_ctx.u_arr) == len(u_arr)) else None
+    pi_p = _compute_policy_pi_probs(recommendations, u_arr, i_arr, top_k=top_k, policy_probs=None, ui_keys=ui_keys)
     w = pi_p / props
     if direct_model is not None and len(u_arr) > 0:
         logged_dm, slate_dm = _compute_dm_predictions(
-            direct_model, u_arr, i_arr, recommendations, None, top_k=top_k
+            direct_model, u_arr, i_arr, recommendations, None, top_k=top_k, ope_ctx=ope_ctx, utility_only=True
         )
         dr_row = slate_dm["utility"] + w * (slot_utils - logged_dm["utility"])
     else:
@@ -970,37 +1139,42 @@ def compute_paired_ope_comparison(
     min_ess: float = 20.0,
     seed: int = 42,
     propensity_floor: float = 1e-6,
+    ope_ctx: Optional[OPEEvalContext] = None,
 ) -> Dict[str, Any]:
     """Paired user-cluster Bootstrap 95% CI comparing `arm_recs - anchor_recs` on identical resamples."""
-    df = _normalize_ope_dataframe(rand_ope_df)
     k = max(1, int(top_k))
     common_users = {int(u) for u in arm_recs.keys()}.intersection({int(u) for u in anchor_recs.keys()})
-    sub = df[df["user_id"].isin(common_users)]
+    if ope_ctx is not None and ope_ctx.top_k == k and common_users == ope_ctx.eval_user_set:
+        u_arr, i_arr, props, slot_utils = ope_ctx.u_arr, ope_ctx.i_arr, ope_ctx.props, ope_ctx.slot_utils
+        active_ctx = ope_ctx
+    else:
+        df = _normalize_ope_dataframe(rand_ope_df)
+        sub = df[df["user_id"].isin(common_users)]
+        u_arr = sub["user_id"].to_numpy(dtype=np.int64)
+        i_arr = sub["item_id"].to_numpy(dtype=np.int64)
+        props = np.maximum(sub["propensity"].to_numpy(dtype=np.float64), float(propensity_floor))
+        slot_utils = compute_item_slot_utility(
+            sub["play_time"].to_numpy(dtype=np.float64),
+            sub["ecpm_proxy"].to_numpy(dtype=np.float64),
+            sub["hate"].to_numpy(dtype=np.float64),
+            top_k=k,
+            utility_weights=utility_weights,
+        )
+        active_ctx = None
 
-    u_arr = sub["user_id"].to_numpy(dtype=np.int64)
-    i_arr = sub["item_id"].to_numpy(dtype=np.int64)
-    props = np.maximum(sub["propensity"].to_numpy(dtype=np.float64), float(propensity_floor))
-    slot_utils = compute_item_slot_utility(
-        sub["play_time"].to_numpy(dtype=np.float64),
-        sub["ecpm_proxy"].to_numpy(dtype=np.float64),
-        sub["hate"].to_numpy(dtype=np.float64),
-        top_k=k,
-        utility_weights=utility_weights,
-    )
-
-    w_a, dr_a = _policy_row_weights_and_dr(arm_recs, u_arr, i_arr, props, slot_utils, k, direct_model)
-    w_b, dr_b = _policy_row_weights_and_dr(anchor_recs, u_arr, i_arr, props, slot_utils, k, direct_model)
+    w_a, dr_a = _policy_row_weights_and_dr(arm_recs, u_arr, i_arr, props, slot_utils, k, direct_model, ope_ctx=active_ctx)
+    w_b, dr_b = _policy_row_weights_and_dr(anchor_recs, u_arr, i_arr, props, slot_utils, k, direct_model, ope_ctx=active_ctx)
     ess_arm = compute_effective_sample_size(w_a)
     ess_anchor = compute_effective_sample_size(w_b)
     ess_valid = bool(ess_arm >= float(min_ess) and ess_anchor >= float(min_ess))
 
     b = max(20, int(n_bootstrap))
     rng = np.random.default_rng(int(seed))
-    if len(sub) > 0:
-        uniq, inv = np.unique(u_arr, return_inverse=True)
-        n_c = len(uniq) if len(uniq) >= 5 else len(sub)
+    if len(u_arr) > 0:
+        uniq, inv = (active_ctx.uniq_u, active_ctx.inv) if active_ctx is not None else np.unique(u_arr, return_inverse=True)
+        n_c = len(uniq) if len(uniq) >= 5 else len(u_arr)
         if len(uniq) < 5:
-            inv = np.arange(len(sub), dtype=np.int64)
+            inv = np.arange(len(u_arr), dtype=np.int64)
         c_cnt = np.bincount(inv, minlength=n_c).astype(np.float64)
         c_wa = np.bincount(inv, weights=w_a, minlength=n_c)
         c_wra = np.bincount(inv, weights=w_a * slot_utils, minlength=n_c)

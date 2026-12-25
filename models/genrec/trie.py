@@ -30,7 +30,9 @@ class SemanticIDTrie:
         self.item_count = 0
         self.item_tokens: Dict[int, Tuple[int, ...]] = {}
         self._table_cache: Dict[Tuple[str, int, int], Tuple[torch.Tensor, torch.Tensor, List[Optional[int]]]] = {}
+        self._chain_cache: Dict[Tuple[str, int, int], Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         self._tail_mask_cache: Dict[Tuple[str, int, int, int], torch.Tensor] = {}
+        self._branch_counts: Dict[int, int] = {}
 
     def insert(self, token_ids: Sequence[int], item_id: int) -> None:
         node = self.root
@@ -42,10 +44,68 @@ class SemanticIDTrie:
         node.item_id = int(item_id)
         self.item_tokens[int(item_id)] = tok_tuple
         self.item_count += 1
+        if tok_tuple:
+            self._branch_counts[tok_tuple[0]] = self._branch_counts.get(tok_tuple[0], 0) + 1
         if self._table_cache:
             self._table_cache.clear()
+        if self._chain_cache:
+            self._chain_cache.clear()
         if self._tail_mask_cache:
             self._tail_mask_cache.clear()
+
+    def count_branch_items(self, first_token: int) -> int:
+        """Return exact number of items registered under `first_token` (e.g. AD_TOKEN_ID)."""
+        return int(self._branch_counts.get(int(first_token), 0))
+
+    def get_chain_tables(
+        self, vocab_size: int, device: torch.device
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compile/return cached single-child chain tables (is_chain, chain_len, chain_leaf, chain_toks)."""
+        cache_key = (str(device), int(vocab_size), self.item_count)
+        cached = self._chain_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        valid_mask, next_node, leaf_item = self.get_transition_tables(vocab_size, device)
+        valid_cpu = valid_mask.cpu().numpy()
+        next_cpu = next_node.cpu().numpy()
+        num_nodes = valid_cpu.shape[0]
+        is_chain = np.zeros(num_nodes, dtype=np.bool_)
+        chain_len = np.zeros(num_nodes, dtype=np.int32)
+        chain_leaf = np.zeros(num_nodes, dtype=np.int64)
+        chain_toks_list: List[List[int]] = [[] for _ in range(num_nodes)]
+
+        # Pre-order DFS registration guarantees parent < child, so reverse pass is strictly bottom-up
+        for nid in range(num_nodes - 1, -1, -1):
+            children = np.flatnonzero(valid_cpu[nid])
+            if children.size == 0:
+                if leaf_item[nid] is not None:
+                    is_chain[nid] = True
+                    chain_len[nid] = 0
+                    chain_leaf[nid] = nid
+            elif children.size == 1 and leaf_item[nid] is None:
+                tok = int(children[0])
+                child = int(next_cpu[nid, tok])
+                if is_chain[child]:
+                    is_chain[nid] = True
+                    chain_len[nid] = chain_len[child] + 1
+                    chain_leaf[nid] = chain_leaf[child]
+                    chain_toks_list[nid] = [tok] + chain_toks_list[child]
+
+        max_d = max(1, int(chain_len.max()) if num_nodes > 0 else 1)
+        chain_toks = np.zeros((num_nodes, max_d), dtype=np.int64)
+        for nid, toks in enumerate(chain_toks_list):
+            if toks:
+                chain_toks[nid, : len(toks)] = toks
+
+        res = (
+            torch.from_numpy(is_chain).to(device),
+            torch.from_numpy(chain_len).to(device),
+            torch.from_numpy(chain_leaf).to(device),
+            torch.from_numpy(chain_toks).to(device),
+        )
+        self._chain_cache[cache_key] = res
+        return res
 
     def get_transition_tables(
         self, vocab_size: int, device: torch.device
@@ -172,12 +232,17 @@ def _decode_branch_batched_users(
     renorm_start_step: int = 1,
     fine_temperature: float = 1.0,
 ) -> List[List[Tuple[int, float]]]:
-    """Vectorized multi-user KV-cached Trie beam search with GPU-side masking and zero inner syncs."""
+    """Vectorized multi-user KV-cached Trie beam search with Split-Prefix zero-copy KV & single-child chain collapse."""
     bsz = batch_kvs[0][0].shape[0]
     if first_token not in trie.root.children:
         return [[] for _ in range(bsz)]
 
+    branch_total = trie.count_branch_items(first_token)
+    eff_beam = min(int(beam_size), max(1, branch_total)) if branch_total > 0 else int(beam_size)
     inv_temp = 1.0 / max(temperature, 1e-5)
+    use_split = hasattr(model, "forward_split_prefix")
+    prefix_kvs = batch_kvs
+    gen_kvs: Optional[KVCache] = None
     cur_kvs = batch_kvs
     cur_uf = batch_user_features
     cur_k = 1
@@ -187,10 +252,16 @@ def _decode_branch_batched_users(
     valid_mask: Optional[torch.Tensor] = None
     next_node: Optional[torch.Tensor] = None
     leaf_item: List[Optional[int]] = []
+    chain_tables: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None
 
-    with amp_autocast_context(device):
+    with amp_autocast_context(device, allow_fp16=True):
         for step in range(1, tokens_per_item):
-            if cur_uf is not None:
+            if use_split:
+                logits, gen_kvs = model.forward_split_prefix(
+                    cur_toks, prefix_kvs=prefix_kvs, gen_kvs=gen_kvs,
+                    group_size=cur_k, user_features=batch_user_features, use_cache=True,
+                )
+            elif cur_uf is not None:
                 logits, cur_kvs = model.forward_with_cache(cur_toks, past_kvs=cur_kvs, user_features=cur_uf)
             else:
                 logits, cur_kvs = model.forward_with_cache(cur_toks, past_kvs=cur_kvs)
@@ -215,7 +286,7 @@ def _decode_branch_batched_users(
             cand_scores = (cur_scores.unsqueeze(-1) + log_probs).masked_fill(~step_mask, float("-inf"))
             flat_scores = cand_scores.view(bsz, cur_k * vocab_size)
 
-            next_k = min(beam_size, cur_k * vocab_size)
+            next_k = min(eff_beam, cur_k * vocab_size)
             top_scores, top_idx = torch.topk(flat_scores, k=next_k, dim=-1)
             parent_beam = top_idx // vocab_size
             chosen_tok = top_idx % vocab_size
@@ -224,12 +295,45 @@ def _decode_branch_batched_users(
             cur_nodes = next_node[parent_node, chosen_tok].long()
             cur_scores = top_scores
 
-            if step < tokens_per_item - 1:
+            rem_steps = tokens_per_item - 1 - step
+            if rem_steps > 0:
                 user_offsets = (torch.arange(bsz, device=device) * cur_k).unsqueeze(1)
                 global_parent = (user_offsets + parent_beam).reshape(-1)
-                cur_kvs = _gather_kv_cache(cur_kvs, global_parent)
-                if cur_uf is not None:
-                    cur_uf = cur_uf.index_select(0, global_parent)
+                if use_split:
+                    assert gen_kvs is not None
+                    gen_kvs = _gather_kv_cache(gen_kvs, global_parent)
+                else:
+                    cur_kvs = _gather_kv_cache(cur_kvs, global_parent)
+                    if cur_uf is not None:
+                        cur_uf = cur_uf.index_select(0, global_parent)
+
+                # Exact Trie single-child chain collapse: parallel-score remaining deterministic suffix in 1 pass
+                if use_split and rem_steps >= 2:
+                    if chain_tables is None:
+                        chain_tables = trie.get_chain_tables(vocab_size, device)
+                    is_chain, chain_len, chain_leaf, chain_toks = chain_tables
+                    active_m = torch.isfinite(cur_scores)
+                    if bool(((is_chain[cur_nodes] & (chain_len[cur_nodes] == rem_steps)) | ~active_m).all().item()):
+                        if renormalize_masked_log_softmax and (step + 1) >= int(renorm_start_step):
+                            cur_nodes = torch.where(active_m, chain_leaf[cur_nodes], cur_nodes)
+                            break
+                        suffix = chain_toks[cur_nodes, :rem_steps]  # (B, next_k, rem_steps)
+                        chain_inps = torch.cat([chosen_tok.unsqueeze(-1), suffix[:, :, :-1]], dim=-1).reshape(
+                            bsz * next_k, rem_steps
+                        )
+                        logits_c, _ = model.forward_split_prefix(
+                            chain_inps, prefix_kvs=prefix_kvs, gen_kvs=gen_kvs,
+                            group_size=next_k, user_features=batch_user_features, use_cache=False,
+                        )
+                        lp_c = F.log_softmax(logits_c.float() * inv_temp, dim=-1)
+                        delta_sc = lp_c.gather(-1, suffix.reshape(bsz * next_k, rem_steps, 1)).squeeze(-1).sum(dim=-1)
+                        cur_scores = torch.where(active_m, cur_scores + delta_sc.view(bsz, next_k), cur_scores)
+                        cur_nodes = torch.where(active_m, chain_leaf[cur_nodes], cur_nodes)
+                        sort_idx = torch.argsort(cur_scores, dim=-1, descending=True)
+                        cur_scores = cur_scores.gather(1, sort_idx)
+                        cur_nodes = cur_nodes.gather(1, sort_idx)
+                        break
+
                 cur_toks = chosen_tok.reshape(bsz * next_k, 1)
             cur_k = next_k
 
@@ -285,6 +389,71 @@ def _decode_branch_cached(
 
 VALID_AD_SLOT_STRATEGIES = ("fixed_interleave", "late_nonconsec", "fatigue_aware")
 VALID_SLOT_MODES = ("fixed_interleave", "late_nonconsec", "fatigue_aware", "learned_dynamic")
+
+
+_FATIGUE_LAYOUT_CACHE: Dict[Tuple[int, int, float], Tuple[List[Tuple[int, ...]], np.ndarray, np.ndarray, np.ndarray]] = {}
+
+
+def _get_fatigue_layout_matrices(
+    top_k: int, n_ads: int, fatigue_alpha: float
+) -> Tuple[List[Tuple[int, ...]], np.ndarray, np.ndarray, np.ndarray]:
+    """Return cached (layouts, org_weight_mat (L, n_org), ad_weight_mat (L, n_ads), ad_dens_pen (L,)) for GEMM scoring."""
+    key = (int(top_k), int(n_ads), round(float(fatigue_alpha), 8))
+    cached = _FATIGUE_LAYOUT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    min_start = 1 if top_k > n_ads else 0
+    layouts = [
+        comb
+        for comb in combinations(range(min_start, top_k), n_ads)
+        if all(comb[i + 1] - comb[i] >= 2 for i in range(len(comb) - 1))
+    ]
+    n_org = max(0, top_k - n_ads)
+    n_lay = len(layouts)
+    org_mat = np.zeros((n_lay, n_org), dtype=np.float64)
+    ad_mat = np.zeros((n_lay, n_ads), dtype=np.float64)
+    dens_pen = np.zeros(n_lay, dtype=np.float64)
+    for l_idx, lay in enumerate(layouts):
+        ad_set = set(lay)
+        ads_so_far, oi, ai = 0, 0, 0
+        for pos in range(top_k):
+            fat = math.exp(-fatigue_alpha * ads_so_far)
+            if pos in ad_set:
+                ad_mat[l_idx, ai] = fat
+                dens_pen[l_idx] -= 0.32 * (ads_so_far / max(1, pos))
+                ai += 1
+                ads_so_far += 1
+            else:
+                if oi < n_org:
+                    org_mat[l_idx, oi] = fat
+                oi += 1
+    out = (layouts, org_mat, ad_mat, dens_pen)
+    _FATIGUE_LAYOUT_CACHE[key] = out
+    return out
+
+
+def select_ad_positions_batch_fatigue(
+    org_scores_mat: np.ndarray,
+    ad_scores_mat: np.ndarray,
+    top_k: int,
+    n_ads: int,
+    fatigue_alpha: float = 0.15,
+) -> Tuple[np.ndarray, List[Tuple[int, ...]]]:
+    """Vectorized GEMM fatigue-aware ad-slot selection for N users simultaneously (exact match to scalar)."""
+    layouts, org_mat, ad_mat, dens_pen = _get_fatigue_layout_matrices(top_k, n_ads, fatigue_alpha)
+    if not layouts:
+        return np.zeros(len(org_scores_mat), dtype=np.int64), [()]
+    # Normalize org_scores and ad_scores identically to _select_ad_positions
+    s_o = np.asarray(org_scores_mat, dtype=np.float64)
+    m_o = s_o.max(axis=1, keepdims=True)
+    w_o = np.exp(np.clip(s_o - m_o, -10.0, 0.0))
+    s_a = np.asarray(ad_scores_mat, dtype=np.float64)
+    m_a = s_a.max(axis=1, keepdims=True)
+    w_a = np.exp(np.clip(s_a - m_a, -10.0, 0.0))
+    # (N, n_org) @ (n_org, L) + (N, n_ads) @ (n_ads, L) + (1, L)
+    scores = (w_o @ org_mat.T) + (w_a @ ad_mat.T) + dens_pen[None, :]
+    best_idx = np.argmax(scores, axis=1)
+    return best_idx, layouts
 
 
 def _select_ad_positions(
@@ -809,7 +978,8 @@ def trie_constrained_mix_decode_batch(
     max_ctx = max(1, model.max_seq_len - ctx_reserve)
     org_beam = max(beam_size, top_k)
     ad_beam = max(beam_size, target_ad_slots + 2)
-    decode_chunk_size = max(1, min(prefill_batch_size, max_decode_beams // max(1, max(org_beam, ad_beam))))
+    eff_max_beams = max(int(max_decode_beams), 4096) if hasattr(model, "forward_split_prefix") else int(max_decode_beams)
+    decode_chunk_size = max(1, min(prefill_batch_size, eff_max_beams // max(1, max(org_beam, ad_beam))))
     uf_dim = int(getattr(model, "user_feat_dim", 0))
     use_uf = user_features is not None and uf_dim > 0
     use_gate = use_uf and bool(getattr(model, "use_pepnet_gate", False))
@@ -834,7 +1004,7 @@ def trie_constrained_mix_decode_batch(
                     for uid, c in chunk
                 ]
                 batch_fb = torch.tensor(fb_rows, dtype=torch.long, device=dev)
-            with amp_autocast_context(dev):
+            with amp_autocast_context(dev, allow_fp16=True):
                 if use_uf and user_features is not None:
                     uids_chunk = [uid for uid, _ in chunk]
                     batch_uf = torch.from_numpy(
