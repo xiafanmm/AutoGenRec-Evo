@@ -230,7 +230,10 @@ def run_v15_residual_agen_suite(
     )
 
     # 4. Fine-grained constrained Pareto sweep strictly on (rand_cal OOF, val_df) — ZERO rand_ope/test peek
-    gamma_grid = (0.0, 0.5, 1.0) if smoke else (0.0, 0.25, 0.5, 0.75, 1.0)
+    if p0_gate.get("recommended_fallback_gamma0", False):
+        gamma_grid: Tuple[float, ...] = (0.0,)
+    else:
+        gamma_grid = (0.0, 0.5, 1.0) if smoke else (0.0, 0.25, 0.5, 0.75, 1.0)
     b_org_grid = (0.35, 0.55, 1.0) if smoke else (0.25, 0.35, 0.45, 0.55, 0.70, 1.0)
     b_ad_grid = (0.15, 0.25) if smoke else (0.15, 0.25, 0.40)
     pareto = run_v15_residual_pareto_sweep(

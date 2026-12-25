@@ -14,6 +14,9 @@ Provides:
 from __future__ import annotations
 
 import math
+import os
+import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -21,6 +24,13 @@ import numpy as np
 import pandas as pd
 from sklearn.decomposition import TruncatedSVD
 from sklearn.feature_extraction.text import TfidfVectorizer
+
+REQUIRED_KUAIREC_FILES = ("small_matrix.csv", "big_matrix.csv", "kuairec_caption_category.csv")
+
+KUAIREC_MIRROR_URLS = (
+    "https://zenodo.org/records/12528589/files/KuaiRec%202.0.zip?download=1",
+    "https://nas.chongminggao.top:4430/datasets/KuaiRec.zip",
+)
 
 KUAIREC_SEARCH_PATHS = (
     Path("data/raw/KuaiRec"),
@@ -44,17 +54,86 @@ _SMOKE_TOPICS = [
 ]
 
 
-def discover_kuairec_dir(raw_dir: Optional[str | Path] = None) -> Optional[Path]:
-    """Auto-discover local KuaiRec 2.0 directory containing small_matrix.csv & big_matrix.csv."""
+def discover_kuairec_dir(
+    raw_dir: Optional[str | Path] = None,
+    require_caption: bool = True,
+) -> Optional[Path]:
+    """Auto-discover local KuaiRec 2.0 directory containing required CSV files."""
+    req = REQUIRED_KUAIREC_FILES if require_caption else ("small_matrix.csv", "big_matrix.csv")
     candidates: List[Path] = []
     if raw_dir is not None:
         p = Path(raw_dir)
         candidates.extend([p, p / "data", p / "KuaiRec 2.0" / "data"])
     candidates.extend(KUAIREC_SEARCH_PATHS)
     for cand in candidates:
-        if (cand / "small_matrix.csv").exists() and (cand / "big_matrix.csv").exists():
+        if all((cand / fname).exists() for fname in req):
             return cand
     return None
+
+
+def download_kuairec_dataset(
+    dest_dir: str | Path,
+    url: Optional[str] = None,
+    timeout: int = 120,
+) -> Path:
+    """Download and safely extract KuaiRec 2.0 archive (env/CLI URL or official mirrors)."""
+    target = Path(dest_dir)
+    target.mkdir(parents=True, exist_ok=True)
+    existing = discover_kuairec_dir(target, require_caption=True)
+    if existing is not None:
+        return existing
+
+    urls: List[str] = []
+    if url:
+        urls.append(str(url))
+    env_url = os.environ.get("KUAIREC_DOWNLOAD_URL", "").strip()
+    if env_url and env_url not in urls:
+        urls.append(env_url)
+    for m_url in KUAIREC_MIRROR_URLS:
+        if m_url not in urls:
+            urls.append(m_url)
+
+    zip_path = target / "KuaiRec2.zip"
+    errors: List[str] = []
+    for candidate_url in urls:
+        try:
+            req = urllib.request.Request(candidate_url, headers={"User-Agent": "AutoGenRec-Evo/1.5"})
+            with urllib.request.urlopen(req, timeout=int(timeout)) as resp, open(zip_path, "wb") as fout:
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    fout.write(chunk)
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                want = set(REQUIRED_KUAIREC_FILES)
+                extracted = 0
+                for info in zf.infolist():
+                    base = Path(info.filename).name
+                    if base in want and not info.is_dir():
+                        out_f = target / base
+                        with zf.open(info, "r") as src, open(out_f, "wb") as dst:
+                            while True:
+                                buf = src.read(1024 * 1024)
+                                if not buf:
+                                    break
+                                dst.write(buf)
+                        extracted += 1
+            if zip_path.exists():
+                zip_path.unlink()
+            found = discover_kuairec_dir(target, require_caption=True)
+            if found is not None and extracted >= len(REQUIRED_KUAIREC_FILES):
+                return found
+            errors.append(f"{candidate_url}: archive missing required files {REQUIRED_KUAIREC_FILES}")
+        except Exception as exc:
+            if zip_path.exists():
+                zip_path.unlink()
+            errors.append(f"{candidate_url}: {type(exc).__name__}: {exc}")
+
+    raise RuntimeError(
+        f"Failed to download KuaiRec 2.0 into {target}. Attempts: {' | '.join(errors)}. "
+        "Set KUAIREC_DOWNLOAD_URL or manually download KuaiRec 2.0.zip and place "
+        "small_matrix.csv, big_matrix.csv, and kuairec_caption_category.csv in data/raw/KuaiRec/."
+    )
 
 
 def generate_synthetic_kuairec_smoke(
@@ -141,6 +220,7 @@ def generate_synthetic_kuairec_smoke(
 def load_kuairec_dataset(
     raw_dir: str | Path,
     max_big_rows: Optional[int] = None,
+    require_captions: bool = True,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, Dict[str, Any]]:
     """Load KuaiRec 2.0 CSVs and remap to contiguous user_id / item_id indices."""
     rdir = Path(raw_dir)
@@ -152,6 +232,11 @@ def load_kuairec_dataset(
             f"KuaiRec 2.0 files missing in {rdir} (expected small_matrix.csv & big_matrix.csv). "
             "Download KuaiRec 2.0 or pass --smoke for synthetic dense matrix mode."
         )
+    if require_captions and not cap_path.exists():
+        raise FileNotFoundError(
+            f"KuaiRec 2.0 caption file missing: {cap_path}. "
+            "Silent fallback to numeric ID strings is forbidden in non-smoke mode."
+        )
 
     small_raw = pd.read_csv(small_path, usecols=lambda c: c in {"user_id", "video_id", "watch_ratio", "timestamp"})
     big_raw = pd.read_csv(
@@ -159,6 +244,8 @@ def load_kuairec_dataset(
         nrows=int(max_big_rows) if max_big_rows is not None else None,
     )
     cap_raw = pd.read_csv(cap_path, engine="python", on_bad_lines="skip") if cap_path.exists() else pd.DataFrame(columns=["video_id"])
+    if require_captions and (len(cap_raw) == 0 or "video_id" not in cap_raw.columns):
+        raise ValueError(f"KuaiRec 2.0 caption file {cap_path} is empty or missing required column 'video_id'.")
 
     small_raw["watch_ratio"] = pd.to_numeric(small_raw["watch_ratio"], errors="coerce").fillna(0.0).clip(0.0, 5.0)
     big_raw["watch_ratio"] = pd.to_numeric(big_raw["watch_ratio"], errors="coerce").fillna(0.0).clip(0.0, 5.0)
@@ -226,16 +313,33 @@ def split_kuairec_cold_items_and_mask(
     cold_set = set(cold_ids.tolist())
     warm_small_ids = np.array([i for i in small_items.tolist() if i not in cold_set], dtype=np.int64)
 
-    # Strictly strip BOTH cold items AND every (user_id, item_id) pair present in small_matrix!
-    n_mult = int(num_items) + 1
-    small_keys = set((small_df["user_id"].to_numpy(dtype=np.int64) * n_mult + small_df["item_id"].to_numpy(dtype=np.int64)).tolist())
-    big_keys = big_df["user_id"].to_numpy(dtype=np.int64) * n_mult + big_df["item_id"].to_numpy(dtype=np.int64)
-    keep_mask = (~big_df["item_id"].isin(cold_set).to_numpy()) & (~np.isin(big_keys, list(small_keys)))
+    # Strictly strip BOTH cold items AND every (user_id, item_id) pair present in small_matrix
+    # Vectorized int64 sorted search (avoids 4.68M Python set -> list RAM blowup on full KuaiRec 2.0!)
+    n_mult = np.int64(int(num_items) + 1)
+    small_keys_sorted = np.unique(
+        small_df["user_id"].to_numpy(dtype=np.int64) * n_mult
+        + small_df["item_id"].to_numpy(dtype=np.int64)
+    )
+
+    def _in_sorted_keys(keys: np.ndarray) -> np.ndarray:
+        if len(small_keys_sorted) == 0 or len(keys) == 0:
+            return np.zeros(len(keys), dtype=np.bool_)
+        pos = np.searchsorted(small_keys_sorted, keys)
+        clipped = np.minimum(pos, len(small_keys_sorted) - 1)
+        return (pos < len(small_keys_sorted)) & (small_keys_sorted[clipped] == keys)
+
+    big_u = big_df["user_id"].to_numpy(dtype=np.int64)
+    big_i = big_df["item_id"].to_numpy(dtype=np.int64)
+    big_keys = big_u * n_mult + big_i
+    in_cold = np.isin(big_i, cold_ids)
+    in_small = _in_sorted_keys(big_keys)
+    keep_mask = (~in_cold) & (~in_small)
     warm_big = big_df.loc[keep_mask].sort_values("timestamp", kind="mergesort").reset_index(drop=True)
 
-    cold_leaked = int(warm_big["item_id"].isin(cold_set).sum()) if len(warm_big) > 0 else 0
-    wb_keys = warm_big["user_id"].to_numpy(dtype=np.int64) * n_mult + warm_big["item_id"].to_numpy(dtype=np.int64)
-    pair_overlap = int(np.isin(wb_keys, list(small_keys)).sum()) if len(warm_big) > 0 else 0
+    wb_i = warm_big["item_id"].to_numpy(dtype=np.int64)
+    wb_keys = warm_big["user_id"].to_numpy(dtype=np.int64) * n_mult + wb_i
+    cold_leaked = int(np.isin(wb_i, cold_ids).sum()) if len(warm_big) > 0 else 0
+    pair_overlap = int(_in_sorted_keys(wb_keys).sum()) if len(warm_big) > 0 else 0
     assert cold_leaked == 0 and pair_overlap == 0, f"KuaiRec leakage: cold={cold_leaked}, overlap={pair_overlap}"
 
     diag = {
@@ -250,7 +354,12 @@ def split_kuairec_cold_items_and_mask(
     return cold_ids, warm_small_ids, warm_big, diag
 
 
-def _compose_chinese_text_corpus(caption_df: pd.DataFrame, num_items: int) -> List[str]:
+def _compose_chinese_text_corpus(
+    caption_df: pd.DataFrame,
+    num_items: int,
+    min_valid_coverage: float = 0.50,
+) -> Tuple[List[str], float]:
+    """Compose real Chinese caption/category texts; strictly forbid silent numeric ID-string fallback."""
     text_cols = [
         c for c in (
             "manual_cover_text", "caption", "topic_tag",
@@ -258,10 +367,16 @@ def _compose_chinese_text_corpus(caption_df: pd.DataFrame, num_items: int) -> Li
         )
         if c in caption_df.columns
     ]
+    if not text_cols:
+        raise ValueError(
+            "caption_df contains none of the required Chinese text/category columns "
+            "(manual_cover_text, caption, topic_tag, *_category_name). Refusing numeric ID fallback."
+        )
     texts: List[str] = []
+    valid_cnt = 0
     for idx in range(int(num_items)):
-        if idx >= len(caption_df) or not text_cols:
-            texts.append(f"视频_{idx}")
+        if idx >= len(caption_df):
+            texts.append("")
             continue
         row = caption_df.iloc[idx]
         parts = []
@@ -271,8 +386,18 @@ def _compose_chinese_text_corpus(caption_df: pd.DataFrame, num_items: int) -> Li
                 s = str(val).strip()
                 if s and s.lower() not in ("nan", "none", "unknown", "[]"):
                     parts.append(s)
-        texts.append(" | ".join(parts) if parts else f"视频_{idx}")
-    return texts
+        if parts:
+            valid_cnt += 1
+            texts.append(" | ".join(parts))
+        else:
+            texts.append("")
+    coverage = float(valid_cnt / max(1, int(num_items)))
+    if coverage < float(min_valid_coverage):
+        raise ValueError(
+            f"Valid Chinese caption coverage too low ({coverage:.4f} < {min_valid_coverage:.2f}); "
+            "refusing to silently encode empty/numeric ID placeholders."
+        )
+    return texts, coverage
 
 
 def encode_kuairec_chinese_text_embeddings(
@@ -283,9 +408,10 @@ def encode_kuairec_chinese_text_embeddings(
     model_name: str = "BAAI/bge-small-zh-v1.5",
     dim: int = 64,
     seed: int = 42,
+    min_valid_coverage: float = 0.50,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Build high-entropy Chinese semantic text embeddings with ZERO cold-interaction leakage."""
-    texts = _compose_chinese_text_corpus(caption_df, num_items)
+    texts, valid_cov = _compose_chinese_text_corpus(caption_df, num_items, min_valid_coverage=min_valid_coverage)
     warm_idx = np.flatnonzero(warm_item_mask) if warm_item_mask is not None else np.arange(num_items)
     if warm_idx.size < 2:
         warm_idx = np.arange(num_items)
@@ -335,6 +461,7 @@ def encode_kuairec_chinese_text_embeddings(
         "num_items": int(num_items),
         "unique_embedding_count": n_unique,
         "unique_embedding_ratio": round(float(n_unique / max(1, num_items)), 6),
+        "valid_text_coverage": round(float(valid_cov), 6),
         "interaction_data_touched": False,
     }
     return emb_norm, diag

@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +15,8 @@ import torch
 
 from data.kuairec_loader import (
     compare_kuairec_dense_paired,
+    discover_kuairec_dir,
+    download_kuairec_dataset,
     encode_kuairec_chinese_text_embeddings,
     evaluate_kuairec_dense_oracle,
     generate_synthetic_kuairec_smoke,
@@ -29,6 +32,7 @@ from posttrain.v14_personalized import TrainOnlyInteractionFeaturizer
 from posttrain.v15_residual_agen import (
     AGENPlusDistiller,
     ResidualKLLCBReranker,
+    _compute_anchor_token_forward_kl,
     run_v15_residual_pareto_sweep,
 )
 
@@ -237,3 +241,122 @@ def test_v15_smoke_cli_end_to_end(tmp_path: Path) -> None:
     assert cold30["text_semantic_4l_sid"]["renormalize_masked_log_softmax"] is True
     assert cold30["random_id_ablation"]["renormalize_masked_log_softmax"] is True
     assert cold30["text_semantic_4l_sid"]["watch_ratio_at_10"] > 0.0
+
+
+
+def test_v15_b1_pure_item_orthogonality_and_no_in_sample_tr_leak(tmp_path: Path) -> None:
+    """B1 regression: pure item-only data must yield Stage-2 delta_r2 <= 0.005 & between-item var share < 5%."""
+    cfg = load_config("configs/p1_smoke.yaml")
+    cfg["seed"] = 19
+    cfg["data"]["num_users"] = 80
+    cfg["data"]["num_items"] = 30
+    cfg["data"]["num_interactions"] = 2400
+    cfg["data"]["num_rand_interactions"] = 4800
+    data_dir = tmp_path / "kuairand_pure_item"
+    generate_synthetic_smoke(cfg, data_dir)
+    items_df = pd.read_csv(data_dir / "items.csv")
+    train_df = pd.read_csv(data_dir / "train_interactions.csv")
+    rand_cal_df = pd.read_csv(data_dir / "rand_cal_interactions.csv")
+    uf = np.load(data_dir / "user_features.npy")
+    itf = np.load(data_dir / "item_features.npy")
+    is_ad = items_df["is_ad"].to_numpy(dtype=np.int64)
+
+    inter = TrainOnlyInteractionFeaturizer(len(uf), len(items_df), itf, svd_dim=12, seed=42)
+    inter_p = inter.fit(train_df, items_df=items_df)
+
+    # Pure item main effect (ZERO u x i personalization)
+    rng = np.random.default_rng(77)
+    item_true = rng.uniform(5.0, 95.0, size=len(items_df))
+    cal_pure = rand_cal_df.copy()
+    i_col = cal_pure["item_id"].to_numpy(dtype=np.int64)
+    cal_pure["play_time"] = np.clip(item_true[i_col] + rng.normal(0.0, 2.0, size=len(cal_pure)), 0.1, 120.0)
+    cal_pure["ecpm_proxy"] = 0.0
+    cal_pure["hate"] = 0
+    cal_pure["click"] = (item_true[i_col] > 45.0).astype(np.int64)
+
+    rr = ResidualKLLCBReranker(
+        uf, itf, is_ad, inter, n_folds=3, n_boot_per_fold=3,
+        max_iter_stage1=25, max_iter_stage2=20, seed=42,
+    )
+    prov = rr.fit(cal_pure, train_max_ts=inter_p["train_max_ts"], source_split="rand_cal", n_bootstrap=30)
+    gate = prov["p0_residual_gate"]
+    assert gate["delta_r2"] <= 0.005, f"Stage-2 stole item main effect: delta_r2={gate['delta_r2']}"
+    assert gate["s2_between_item_var_share"] < 0.05, f"Between-item var share too high: {gate['s2_between_item_var_share']}"
+
+    # Also check full user x item grid orthogonality: between-item variance share of s2_mu < 5%
+    eval_u = np.arange(min(30, len(uf)), dtype=np.int64)
+    eval_i = np.arange(min(40, len(items_df)), dtype=np.int64)
+    uu, ii = np.repeat(eval_u, len(eval_i)), np.tile(eval_i, len(eval_u))
+    s2_grid = rr.predict_decomposed(uu, ii, oof_mode=False)["s2_mu"].reshape(len(eval_u), len(eval_i))
+    tot_v = float(np.var(s2_grid))
+    if tot_v > 1e-12:
+        between_share = float(np.var(s2_grid.mean(axis=0)) / tot_v)
+        assert between_share < 0.05, f"Grid between-item variance share={between_share:.4f} >= 0.05"
+
+
+def test_v15_b2_mixed_length_token_forward_kl_order_and_w3_determinism() -> None:
+    """B2 + W3 regression: mixed-length token KL matches single-example (<1e-6) & distill is deterministic."""
+    torch.manual_seed(11)
+    pol = GenRecDecoder(vocab_size=32, d_model=24, n_heads=4, n_layers=1, d_ff=48, max_seq_len=64, dropout=0.0, pad_token_id=PAD_TOKEN_ID)
+    ref = copy.deepcopy(pol).eval()
+    # Perturb policy weights so KL > 0 and differs across examples
+    with torch.no_grad():
+        for p in pol.parameters():
+            p.add_(0.15 * torch.randn_like(p))
+    pol.eval()
+
+    ctxs = [[1, 4, 5, 6, 7, 8], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], [1, 9, 8, 7, 6, 5], [1, 3, 5, 7, 9, 11, 13, 15, 17]]
+    anchors = [[12, 13, 14, 15, 16], [16, 17, 18, 19, 20], [20, 21, 22, 23, 24], [10, 11, 12, 13, 14]]
+    batched = _compute_anchor_token_forward_kl(pol, ref, ctxs, anchors, torch.device("cpu"), tokens_per_item=5)
+    singles = torch.cat([
+        _compute_anchor_token_forward_kl(pol, ref, [c], [a], torch.device("cpu"), tokens_per_item=5)
+        for c, a in zip(ctxs, anchors)
+    ], dim=0)
+    assert float(torch.max(torch.abs(batched - singles)).item()) < 1e-6
+
+    # W3: same-process determinism of AGENPlusDistiller.distill even with dropout > 0
+    rng = np.random.default_rng(5)
+    codes = rng.integers(0, 6, size=(20, 3))
+    sid_payload, _ = assign_semantic_ids(codes, ["AD" if i < 4 else "NORMAL" for i in range(20)], codebook_size=6)
+    base_p = GenRecDecoder(vocab_size=int(sid_payload["vocab_size"]), d_model=24, n_heads=4, n_layers=1, d_ff=48, max_seq_len=64, dropout=0.2, pad_token_id=PAD_TOKEN_ID)
+
+    class _MockRR:
+        def predict_combined_lcb(self, u, i, **_kw):
+            return np.sin(u + i).astype(np.float64)
+
+    cands = {u: {"org": [(i, -1.0 - 0.1 * i) for i in range(4, 16)], "ad": [(i, -1.0 - 0.1 * i) for i in range(4)]} for u in range(4)}
+    u_ctx = {u: [BOS_TOKEN_ID] + sid_payload["items"][str(4 + u)]["token_ids"] for u in range(4)}
+    p1, p2 = copy.deepcopy(base_p), copy.deepcopy(base_p)
+    AGENPlusDistiller(p1, copy.deepcopy(base_p), sid_payload["items"], torch.device("cpu"), tokens_per_item=int(sid_payload["tokens_per_item"])).distill(_MockRR(), cands, u_ctx, epochs=2, batch_size=4, distill_batch_size=16, seed=99)
+    AGENPlusDistiller(p2, copy.deepcopy(base_p), sid_payload["items"], torch.device("cpu"), tokens_per_item=int(sid_payload["tokens_per_item"])).distill(_MockRR(), cands, u_ctx, epochs=2, batch_size=4, distill_batch_size=16, seed=99)
+    max_w_diff = max(float(torch.max(torch.abs(a - b)).item()) for a, b in zip(p1.parameters(), p2.parameters()))
+    assert max_w_diff == 0.0
+
+
+def test_v15_b3_kuairec_missing_captions_reject_and_local_zip_download(tmp_path: Path) -> None:
+    """B3 regression: missing/empty KuaiRec captions must fail loudly (no ID-hash fallback) & zip download works."""
+    raw_dir = generate_synthetic_kuairec_smoke(tmp_path / "kuairec_src", num_users=24, num_items=60, seed=7)
+
+    # 1. Local file:// zip auto-download & safe extraction must succeed and load cleanly
+    zip_path = tmp_path / "KuaiRec2.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        for fname in ("small_matrix.csv", "big_matrix.csv", "kuairec_caption_category.csv"):
+            zf.write(raw_dir / fname, arcname=f"KuaiRec 2.0/data/{fname}")
+    dl_dir = download_kuairec_dataset(tmp_path / "kuairec_dl", url=zip_path.as_uri())
+    assert discover_kuairec_dir(dl_dir, require_caption=True) == dl_dir
+    _, _, cap_df, meta = load_kuairec_dataset(dl_dir, require_captions=True)
+    assert meta["has_caption_file"] is True and len(cap_df) == meta["num_items"]
+
+    # 2. Removing kuairec_caption_category.csv must cause discover=None & FileNotFoundError (NO silent fallback!)
+    (dl_dir / "kuairec_caption_category.csv").unlink()
+    assert discover_kuairec_dir(dl_dir, require_caption=True) is None
+    with pytest.raises(FileNotFoundError, match="caption file missing"):
+        load_kuairec_dataset(dl_dir, require_captions=True)
+
+    # 3. Empty/blank caption DataFrame must raise ValueError (NO silent "视频_{idx}" fallback!)
+    empty_cap = pd.DataFrame({"video_id": np.arange(20), "caption": [""] * 20})
+    with pytest.raises(ValueError, match="coverage too low"):
+        encode_kuairec_chinese_text_embeddings(empty_cap, num_items=20, encoder_mode="tfidf", dim=8, seed=42)
+    no_cols_cap = pd.DataFrame({"video_id": np.arange(20)})
+    with pytest.raises(ValueError, match="none of the required"):
+        encode_kuairec_chinese_text_embeddings(no_cols_cap, num_items=20, encoder_mode="tfidf", dim=8, seed=42)
