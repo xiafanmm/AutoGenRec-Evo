@@ -108,16 +108,17 @@ def _eval_arm_full(
     min_ess: float,
     seed: int,
     n_perms: int = 5,
+    ope_ctx: Optional[Any] = None,
 ) -> Dict[str, Any]:
     ope = evaluate_policy_unbiased_ope(
         recs, rand_ope_df, test_df=test_df, direct_model=dm, top_k=top_k,
-        utility_weights=uw, n_bootstrap=n_bootstrap, seed=seed, min_ess=min_ess,
+        utility_weights=uw, n_bootstrap=n_bootstrap, seed=seed, min_ess=min_ess, ope_ctx=ope_ctx,
     )
     slot = analyze_ad_slot_distribution(recs, item_is_ad)
-    pos = compute_position_weighted_ope(recs, rand_ope_df, dm, top_k=top_k, utility_weights=uw, n_bootstrap=n_bootstrap, min_ess=min_ess, seed=seed)
-    emp = compute_empirical_propensity_sensitivity(recs, rand_ope_df, dm, top_k=top_k, utility_weights=uw, n_bootstrap=max(20, n_bootstrap // 2), min_ess=min_ess, seed=seed)
-    pg = compute_permgain(recs, rand_ope_df, dm, top_k=top_k, utility_weights=uw, n_perms=n_perms, n_bootstrap=n_bootstrap, seed=seed)
-    wr = compute_watch_ratio_and_hate_guardrail(recs, rand_ope_df, items_df, top_k=top_k)
+    pos = compute_position_weighted_ope(recs, rand_ope_df, dm, top_k=top_k, utility_weights=uw, n_bootstrap=n_bootstrap, min_ess=min_ess, seed=seed, ope_ctx=ope_ctx)
+    emp = compute_empirical_propensity_sensitivity(recs, rand_ope_df, dm, top_k=top_k, utility_weights=uw, n_bootstrap=max(20, n_bootstrap // 2), min_ess=min_ess, seed=seed, ope_ctx=ope_ctx)
+    pg = compute_permgain(recs, rand_ope_df, dm, top_k=top_k, utility_weights=uw, n_perms=n_perms, n_bootstrap=n_bootstrap, seed=seed, ope_ctx=ope_ctx)
+    wr = compute_watch_ratio_and_hate_guardrail(recs, rand_ope_df, items_df, top_k=top_k, ope_ctx=ope_ctx)
     return {
         "ad_ratio": round(float(slot["ad_ratio_mean"]), 4),
         "consecutive_ad_violations": int(slot["consecutive_ad_violations"]),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import List, Optional, Tuple
 
 import torch
@@ -18,8 +19,9 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        norm = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        return x * norm * self.weight
+        x_f = x.float()
+        norm = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (x_f * norm).to(x.dtype) * self.weight
 
 
 class SwiGLU(nn.Module):
@@ -84,6 +86,79 @@ class CausalSelfAttention(nn.Module):
         y = y.transpose(1, 2).contiguous().view(bsz, seq_len, dim)
         return self.out_proj(y), present
 
+    def forward_split_prefix(
+        self,
+        x: torch.Tensor,
+        prefix_kv: Tuple[torch.Tensor, torch.Tensor],
+        gen_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        group_size: int = 1,
+        use_cache: bool = False,
+    ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
+        """Exact two-stage attention over shared read-only prefix_kv (B_u, H, L_p, Dh) with zero KV copy."""
+        bsz, seq_len, dim = x.shape
+        pk, pv = prefix_kv
+        b_u = pk.shape[0]
+        m = int(group_size)
+        if b_u * m != bsz:
+            raise ValueError(f"Expected bsz ({bsz}) == b_u ({b_u}) * group_size ({m})")
+
+        qkv = self.qkv(x).view(bsz, seq_len, 3, self.n_heads, self.head_dim)
+        q, k, v = qkv.unbind(dim=2)
+        q = q.transpose(1, 2)  # (B_u*M, H, T_q, Dh)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+
+        if gen_kv is not None:
+            gk, gv = gen_kv
+            gen_len = gk.shape[2]
+            k_loc = torch.cat([gk, k], dim=2)
+            v_loc = torch.cat([gv, v], dim=2)
+        else:
+            gen_len = 0
+            k_loc, v_loc = k, v
+
+        scale = 1.0 / math.sqrt(self.head_dim)
+        # Stage A: attend (B_u, H, M*T_q, Dh) against un-replicated (B_u, H, L_p, Dh)
+        q_grp = q.view(b_u, m, self.n_heads, seq_len, self.head_dim).transpose(1, 2).reshape(
+            b_u, self.n_heads, m * seq_len, self.head_dim
+        )
+        scores_p = (torch.matmul(q_grp, pk.transpose(-2, -1)) * scale).float()  # (B_u, H, M*T_q, L_p)
+
+        # Stage B: attend (B_u*M, H, T_q, Dh) against tiny local gen KV (L_g + T_q <= 6)
+        scores_loc = (torch.matmul(q, k_loc.transpose(-2, -1)) * scale).float()
+        if seq_len > 1:
+            l_loc = k_loc.shape[2]
+            causal_mask = torch.ones((seq_len, l_loc), dtype=torch.bool, device=q.device).tril(diagonal=gen_len)
+            scores_loc = scores_loc.masked_fill(~causal_mask, float("-inf"))
+        scores_loc_grp = scores_loc.view(b_u, m, self.n_heads, seq_len, -1).transpose(1, 2).reshape(
+            b_u, self.n_heads, m * seq_len, -1
+        )
+
+        # Exact FP32 online Log-Sum-Exp merge across prefix and local keys
+        m_p = scores_p.amax(dim=-1, keepdim=True)
+        m_loc = scores_loc_grp.amax(dim=-1, keepdim=True)
+        m_max = torch.maximum(m_p, m_loc)
+        exp_p = torch.exp(scores_p - m_max)
+        exp_loc = torch.exp(scores_loc_grp - m_max)
+        denom = (exp_p.sum(dim=-1, keepdim=True) + exp_loc.sum(dim=-1, keepdim=True)).clamp_min(1e-12)
+        w_p = exp_p / denom
+        w_loc_grp = exp_loc / denom
+        if self.training and self.dropout > 0.0:
+            w_p = F.dropout(w_p, p=self.dropout, training=True)
+            w_loc_grp = F.dropout(w_loc_grp, p=self.dropout, training=True)
+
+        out_p = torch.matmul(w_p.to(pv.dtype), pv).float()  # (B_u, H, M*T_q, Dh)
+        out_p = out_p.view(b_u, self.n_heads, m, seq_len, self.head_dim).transpose(1, 2).reshape(
+            bsz, self.n_heads, seq_len, self.head_dim
+        )
+        w_loc = w_loc_grp.view(b_u, self.n_heads, m, seq_len, -1).transpose(1, 2).reshape(
+            bsz, self.n_heads, seq_len, -1
+        )
+        out_loc = torch.matmul(w_loc.to(v_loc.dtype), v_loc).float()
+        y = (out_p + out_loc).to(q.dtype).transpose(1, 2).contiguous().view(bsz, seq_len, dim)
+        present_gen = (k_loc, v_loc) if use_cache else None
+        return self.out_proj(y), present_gen
+
 
 class DecoderBlock(nn.Module):
     def __init__(self, d_model: int, n_heads: int, d_ff: int, dropout: float = 0.1) -> None:
@@ -104,6 +179,21 @@ class DecoderBlock(nn.Module):
         x = x + self.drop1(attn_out)
         x = x + self.ffn(self.norm2(x))
         return x, present
+
+    def forward_split_prefix(
+        self,
+        x: torch.Tensor,
+        prefix_kv: Tuple[torch.Tensor, torch.Tensor],
+        gen_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        group_size: int = 1,
+        use_cache: bool = False,
+    ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
+        attn_out, present_gen = self.attn.forward_split_prefix(
+            self.norm1(x), prefix_kv=prefix_kv, gen_kv=gen_kv, group_size=group_size, use_cache=use_cache
+        )
+        x = x + self.drop1(attn_out)
+        x = x + self.ffn(self.norm2(x))
+        return x, present_gen
 
 
 class PEPNetGateNU(nn.Module):
@@ -274,6 +364,62 @@ class GenRecDecoder(nn.Module):
             h = h * gate_out.unsqueeze(1)
         logits = self.lm_head(h)
         return logits, new_kvs
+
+    def forward_split_prefix(
+        self,
+        input_ids: torch.Tensor,
+        prefix_kvs: KVCache,
+        gen_kvs: Optional[KVCache] = None,
+        group_size: int = 1,
+        user_features: Optional[torch.Tensor] = None,
+        use_cache: bool = False,
+    ) -> Tuple[torch.Tensor, Optional[KVCache]]:
+        """Zero-copy shared-prefix forward pass: prefix_kvs stays (B_u, H, L_p, Dh) while input_ids is (B_u*M, T_q)."""
+        bsz, seq_len = input_ids.shape
+        prefix_len = prefix_kvs[0][0].shape[2]
+        gen_len = gen_kvs[0][0].shape[2] if gen_kvs is not None else 0
+        past_len = prefix_len + gen_len
+        if past_len + seq_len > self.max_seq_len:
+            raise ValueError(
+                f"Sequence length {past_len + seq_len} exceeds max_seq_len={self.max_seq_len}"
+            )
+
+        pos = torch.arange(past_len, past_len + seq_len, device=input_ids.device).unsqueeze(0).expand(bsz, seq_len)
+        x = self.token_emb(input_ids) + self.pos_emb(pos)
+        b_u = prefix_kvs[0][0].shape[0]
+        m = int(group_size)
+        gate_in: Optional[torch.Tensor] = None
+        gate_out: Optional[torch.Tensor] = None
+        if self.pepnet_gate is not None and user_features is not None and self.user_feat_dim > 0:
+            uf_raw = user_features.to(device=x.device, dtype=x.dtype)
+            if uf_raw.ndim == 1:
+                uf_raw = uf_raw.unsqueeze(0)
+            uf_raw = uf_raw[:, : self.user_feat_dim]
+            if uf_raw.shape[0] == b_u and m > 1:
+                g_in_u, g_out_u = self.pepnet_gate(uf_raw)
+                gate_in = g_in_u.repeat_interleave(m, dim=0)
+                gate_out = g_out_u.repeat_interleave(m, dim=0)
+            else:
+                if uf_raw.shape[0] == 1 and bsz > 1:
+                    uf_raw = uf_raw.expand(bsz, -1)
+                gate_in, gate_out = self.pepnet_gate(uf_raw)
+        if gate_in is not None:
+            x = x * gate_in.unsqueeze(1)
+        x = self.drop(x)
+        new_gen_kvs: Optional[KVCache] = [] if use_cache else None
+        for idx, block in enumerate(self.blocks):
+            gkv = gen_kvs[idx] if gen_kvs is not None else None
+            x, present_g = block.forward_split_prefix(
+                x, prefix_kv=prefix_kvs[idx], gen_kv=gkv, group_size=m, use_cache=use_cache
+            )
+            if new_gen_kvs is not None:
+                assert present_g is not None
+                new_gen_kvs.append(present_g)
+        h = self.norm(x)
+        if gate_out is not None:
+            h = h * gate_out.unsqueeze(1)
+        logits = self.lm_head(h)
+        return logits, new_gen_kvs
 
     def forward(
         self,

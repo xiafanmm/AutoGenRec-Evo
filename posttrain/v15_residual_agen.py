@@ -27,12 +27,14 @@ import torch.nn.functional as F
 from eval_ope.unbiased_ope import (
     DEFAULT_UTILITY_WEIGHTS,
     _compute_fold_eb_tables,
+    compute_effective_sample_size,
     compute_item_slot_utility,
     compute_real_test_ranking_metrics,
     evaluate_policy_unbiased_ope,
+    prepare_ope_eval_context,
 )
-from models.genrec.trie import _interleave_mix_slate
-from models.utils import amp_autocast_context, build_adamw, configure_cuda_perf
+from models.genrec.trie import _interleave_mix_slate, _select_ad_positions, select_ad_positions_batch_fatigue
+from models.utils import amp_autocast_context, build_adamw, build_grad_scaler, configure_cuda_perf, get_cuda_amp_dtype
 from posttrain.v14_personalized import (
     TrainOnlyInteractionFeaturizer,
     _fit_dual_tower_bilinear,
@@ -548,33 +550,163 @@ def run_v15_residual_pareto_sweep(
     dec = reranker.predict_decomposed(flat_u, flat_i, oof_mode=True)
     pre = {"slices": slices, "dec": dec}
     cal_norm, _ = filter_post_train_cal_df(rand_cal_df, train_max_ts)
+    uids = list(candidates_by_user.keys())
+    cal_ctx = prepare_ope_eval_context(
+        cal_norm, uids, direct_model=None, top_k=top_k, utility_weights=utility_weights
+    )
+    click_col = "click" if "click" in val_df.columns else "is_click"
+    pos_val = val_df[val_df[click_col] > 0] if (val_df is not None and len(val_df) > 0) else pd.DataFrame()
+    val_gt: Dict[int, set[int]] = pos_val.groupby("user_id")["item_id"].apply(set).to_dict() if len(pos_val) > 0 else {}
+
+    # Vectorized pre-pack fast path when all users have >= (top_k - n_ads) org & >= n_ads ad candidates
+    k = int(top_k)
+    n_u = len(uids)
+    n_ad_t = min(max(1, min(2, int(target_ad_slots))), k)
+    n_org_t = max(0, k - n_ad_t)
+    can_vec = (
+        n_u > 0 and n_ad_t > 0 and n_org_t > 0
+        and all(len(candidates_by_user[u].get("org", [])) >= n_org_t and len(candidates_by_user[u].get("ad", [])) >= n_ad_t for u in uids)
+    )
+    if can_vec:
+        a_v13_flat = dec["s1_mu"] - float(alpha_item) * dec["s1_std"]
+        a_res_flat = dec["s2_mu"] - float(alpha_res) * dec["s2_std"]
+        dmax = float(offbeam_delta_max)
+
+        def _pack_branch(b_key: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            lens = [len(candidates_by_user[u].get(b_key, [])) for u in uids]
+            m_max = max(lens)
+            iids = np.zeros((n_u, m_max), dtype=np.int64)
+            valid = np.zeros((n_u, m_max), dtype=np.bool_)
+            lp0_m = np.full((n_u, m_max), -1e30, dtype=np.float64)
+            w0_m = np.zeros((n_u, m_max), dtype=np.float64)
+            s1_m = np.zeros((n_u, m_max), dtype=np.float64)
+            s2_m = np.zeros((n_u, m_max), dtype=np.float64)
+            for r_i, u in enumerate(uids):
+                cands = candidates_by_user[u].get(b_key, [])
+                m_i = len(cands)
+                s0, s1, s2 = slices[int(u)]
+                sl = slice(s0, s1) if b_key == "org" else slice(s1, s2)
+                iids[r_i, :m_i] = [int(c[0]) for c in cands]
+                valid[r_i, :m_i] = True
+                lp = np.asarray([float(c[1]) for c in cands], dtype=np.float64)
+                if dmax > 0.0 and m_i > 4:
+                    lp = np.maximum(lp, float(np.quantile(lp, 0.25)) - dmax)
+                lp0_m[r_i, :m_i] = lp
+                w = np.exp(lp - lp.max())
+                w0_m[r_i, :m_i] = w / max(w.sum(), 1e-12)
+                s1_m[r_i, :m_i] = a_v13_flat[sl]
+                s2_m[r_i, :m_i] = a_res_flat[sl]
+            return iids, valid, lp0_m, w0_m, s1_m, s2_m
+
+        o_iid, o_val, o_lp0, o_w0, o_s1, o_s2 = _pack_branch("org")
+        a_iid, a_val, a_lp0, a_w0, a_s1, a_s2 = _pack_branch("ad")
+        uid_arr = np.asarray(uids, dtype=np.int64)
+        u_row_map = {int(u): r_i for r_i, u in enumerate(uids)}
+        val_u_rows = [(u_row_map[int(u)], gt, sum(1.0 / math.log2(p + 2.0) for p in range(min(len(gt), k)))) for u, gt in sorted(val_gt.items()) if int(u) in u_row_map and gt]
+        dcg_weights = np.array([1.0 / math.log2(p + 2.0) for p in range(k)], dtype=np.float64)
+        fixed_ad_pos = None if ad_slot_strategy == "fatigue_aware" else _select_ad_positions(k, n_ad_t, ad_slot_strategy=ad_slot_strategy)
+        rows_ar = np.arange(n_u)[:, None]
 
     frontier: List[Dict[str, Any]] = []
     best_feasible: Optional[Dict[str, Any]] = None
     best_fallback: Optional[Dict[str, Any]] = None
 
     for gam in gamma_grid:
+        if can_vec:
+            o_comb = o_s1 + float(gam) * o_s2
+            o_adv = o_comb - np.sum(o_w0 * o_comb, axis=1, keepdims=True)
+            a_comb = a_s1 + float(gam) * a_s2
+            a_adv = a_comb - np.sum(a_w0 * a_comb, axis=1, keepdims=True)
         for b_o in beta_org_grid:
+            inv_bo = 0.0 if (not math.isfinite(float(b_o)) or float(b_o) >= 1e8) else 1.0 / max(float(b_o), 1e-6)
+            if can_vec:
+                o_ns = np.where(o_val, o_lp0 + inv_bo * o_adv, -1e30)
+                if o_ns.shape[1] > 2 * n_org_t:
+                    o_part = np.argpartition(-o_ns, n_org_t, axis=1)[:, :n_org_t]
+                    o_ps = o_ns[rows_ar, o_part]
+                    o_ord = np.argsort(-o_ps, axis=1, kind="mergesort")
+                    o_top_idx = o_part[rows_ar, o_ord]
+                else:
+                    o_top_idx = np.argsort(-o_ns, axis=1, kind="mergesort")[:, :n_org_t]
+                o_top_ids = o_iid[rows_ar, o_top_idx]
+                o_top_sc = o_ns[rows_ar, o_top_idx]
             for b_a in beta_ad_grid:
-                recs = reranker.rerank_candidates(
-                    candidates_by_user, gamma=float(gam), beta_org=float(b_o), beta_ad=float(b_a),
-                    alpha_item=alpha_item, alpha_res=alpha_res, offbeam_delta_max=offbeam_delta_max,
-                    top_k=top_k, target_ad_slots=target_ad_slots, ad_slot_strategy=ad_slot_strategy,
-                    oof_mode=True, precomputed=pre,
-                )
-                cal_ev = evaluate_policy_unbiased_ope(
-                    recs, cal_norm, direct_model=None, top_k=top_k,
-                    utility_weights=utility_weights, n_bootstrap=20, seed=seed, min_ess=1.0,
-                )
-                val_rk = compute_real_test_ranking_metrics(recs, val_df, k=top_k, n_bootstrap=20, seed=seed)
-                cal_snips = float(cal_ev["item_snips"])
-                val_ndcg = float(val_rk["ndcg_at_10"])
+                if can_vec:
+                    inv_ba = 0.0 if (not math.isfinite(float(b_a)) or float(b_a) >= 1e8) else 1.0 / max(float(b_a), 1e-6)
+                    a_ns = np.where(a_val, a_lp0 + inv_ba * a_adv, -1e30)
+                    a_top_idx = np.argsort(-a_ns, axis=1, kind="mergesort")[:, :n_ad_t]
+                    a_top_ids = a_iid[rows_ar, a_top_idx]
+                    a_top_sc = a_ns[rows_ar, a_top_idx]
+
+                    slates = np.empty((n_u, k), dtype=np.int64)
+                    if fixed_ad_pos is not None:
+                        oi, ai = 0, 0
+                        for s_p in range(k):
+                            if s_p in fixed_ad_pos and ai < n_ad_t:
+                                slates[:, s_p] = a_top_ids[:, ai]; ai += 1
+                            else:
+                                slates[:, s_p] = o_top_ids[:, oi]; oi += 1
+                    else:
+                        best_l, layouts = select_ad_positions_batch_fatigue(o_top_sc, a_top_sc, k, n_ad_t)
+                        for l_idx, lay in enumerate(layouts):
+                            m_l = best_l == l_idx
+                            if not np.any(m_l):
+                                continue
+                            ad_s = set(lay)
+                            oi, ai = 0, 0
+                            for s_p in range(k):
+                                if s_p in ad_s and ai < n_ad_t:
+                                    slates[m_l, s_p] = a_top_ids[m_l, ai]; ai += 1
+                                else:
+                                    slates[m_l, s_p] = o_top_ids[m_l, oi]; oi += 1
+
+                    # Exact vectorized OPE point estimate on cal_ctx (0 DataFrame copy, 0 bootstrap!)
+                    s_keys = np.sort(((uid_arr[:, None] << 32) | (slates & 0xFFFFFFFF)).ravel())
+                    pos = np.searchsorted(s_keys, cal_ctx.ui_keys)
+                    in_b = pos < s_keys.size
+                    hit = in_b & (s_keys[np.where(in_b, pos, 0)] == cal_ctx.ui_keys)
+                    w = np.where(hit, (1.0 / float(k)) / cal_ctx.props, 0.0)
+                    w_sum = float(w.sum())
+                    cal_ips = float(np.mean(w * cal_ctx.slot_utils)) if len(w) > 0 else 0.0
+                    cal_snips = float(np.sum(w * cal_ctx.slot_utils) / w_sum) if w_sum > 1e-12 else 0.0
+                    cal_ess = compute_effective_sample_size(w)
+
+                    if val_u_rows:
+                        nd_sum = 0.0
+                        for r_i, gt, idcg in val_u_rows:
+                            sl_r = slates[r_i]
+                            dcg = 0.0
+                            for p_i in range(k):
+                                if int(sl_r[p_i]) in gt:
+                                    dcg += float(dcg_weights[p_i])
+                            nd_sum += (dcg / idcg) if idcg > 0.0 else 0.0
+                        val_ndcg = nd_sum / float(len(val_u_rows))
+                    else:
+                        val_ndcg = 0.0
+                else:
+                    recs = reranker.rerank_candidates(
+                        candidates_by_user, gamma=float(gam), beta_org=float(b_o), beta_ad=float(b_a),
+                        alpha_item=alpha_item, alpha_res=alpha_res, offbeam_delta_max=offbeam_delta_max,
+                        top_k=top_k, target_ad_slots=target_ad_slots, ad_slot_strategy=ad_slot_strategy,
+                        oof_mode=True, precomputed=pre,
+                    )
+                    cal_ev = evaluate_policy_unbiased_ope(
+                        recs, cal_norm, direct_model=None, top_k=top_k,
+                        utility_weights=utility_weights, n_bootstrap=20, seed=seed, min_ess=1.0,
+                        ope_ctx=cal_ctx, fast_point_only=True,
+                    )
+                    val_rk = compute_real_test_ranking_metrics(recs, val_df, k=top_k, n_bootstrap=20, seed=seed, gt_by_user=val_gt, fast_point_only=True)
+                    cal_snips = float(cal_ev["item_snips"])
+                    cal_ips = float(cal_ev["item_ips"])
+                    cal_ess = float(cal_ev["ess"])
+                    val_ndcg = float(val_rk["ndcg_at_10"])
+
                 feasible = bool(val_ndcg >= float(val_ndcg_floor))
                 row = {
                     "gamma": float(gam), "beta_org": float(b_o), "beta_ad": float(b_a),
                     "cal_oof_snips": round(cal_snips, 6),
-                    "cal_oof_ips": round(float(cal_ev["item_ips"]), 6),
-                    "cal_oof_ess": round(float(cal_ev["ess"]), 2),
+                    "cal_oof_ips": round(cal_ips, 6),
+                    "cal_oof_ess": round(cal_ess, 2),
                     "val_ndcg_at_10": round(val_ndcg, 6),
                     "feasible_val_ndcg": feasible,
                 }
@@ -687,6 +819,53 @@ class AGENPlusDistiller:
         self.user_features = user_features
         self.tokens_per_item = int(tokens_per_item)
 
+    @torch.no_grad()
+    def _precompute_ref_anchor_logprobs(
+        self,
+        user_groups: Sequence[Dict[str, Any]],
+        use_uf: bool,
+        use_fb: bool,
+        prefill_batch_size: int = 128,
+    ) -> Optional[List[List[torch.Tensor]]]:
+        """Precompute frozen ref_policy full-vocab log-probs at each user's ORG/AD anchor ONCE (FP16 CPU cache)."""
+        vocab_size = int(getattr(self.ref_policy, "vocab_size", 1060))
+        cond_steps = max(1, self.tokens_per_item - 1)
+        total_anchors = sum(len(ug["branches"]) for ug in user_groups)
+        est_bytes = total_anchors * cond_steps * vocab_size * 2
+        if est_bytes > 2 * (1024**3):  # > 2 GiB safety cap
+            return None
+
+        self.ref_policy.eval()
+        ctxs = [ug["ctx"] for ug in user_groups]
+        anchor_toks_per_u = [[br["cand_tokens"][br["sft_anchor_pos"]] for br in ug["branches"]] for ug in user_groups]
+        anchor_pos_per_u = [list(range(len(ug["branches"]))) for ug in user_groups]
+        ufs = [self.user_features[ug["user_id"]] for ug in user_groups] if (use_uf and self.user_features is not None) else None
+        fbs = [ug["fb"] if ug["fb"] is not None else [0] * len(ug["ctx"]) for ug in user_groups] if use_fb else None
+
+        cached: List[List[torch.Tensor]] = []
+        p_bs = max(1, int(prefill_batch_size))
+        for start in range(0, len(user_groups), p_bs):
+            end = min(start + p_bs, len(user_groups))
+            with amp_autocast_context(self.device, allow_fp16=True):
+                _, a_lps = score_conditional_item_logprobs(
+                    self.ref_policy,
+                    ctxs[start:end],
+                    anchor_toks_per_u[start:end],
+                    self.device,
+                    tokens_per_item=self.tokens_per_item,
+                    temperature=1.0,
+                    max_batch_size=max(256, p_bs * 2),
+                    user_features_list=ufs[start:end] if ufs is not None else None,
+                    feedback_contexts_list=fbs[start:end] if fbs is not None else None,
+                    use_kv_cache=True,
+                    prefill_batch_size=p_bs,
+                    anchor_positions=anchor_pos_per_u[start:end],
+                    return_anchor_logprobs=True,
+                )
+            for slot in a_lps:
+                cached.append([t.detach().to(device="cpu", dtype=torch.float16) for t in slot])
+        return cached
+
     def distill(
         self,
         reranker: ResidualKLLCBReranker,
@@ -712,6 +891,7 @@ class AGENPlusDistiller:
         warmup_frac: float = 0.10,
         max_token_kl_nats: float = 1.50,
         seed: int = 42,
+        precomputed_decomposed: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Distill strong teacher into GenRecDecoder with 8:2 ORG/AD weights & 4-ep full-Trie Token-KL."""
         torch.manual_seed(int(seed))
@@ -744,10 +924,34 @@ class AGENPlusDistiller:
         if not raw_branches:
             return {"distilled": False, "reason": "no_examples", "epochs_run": 0}
 
-        lcb_all = reranker.predict_combined_lcb(
-            np.asarray(flat_u, dtype=np.int64), np.asarray(flat_i, dtype=np.int64),
-            gamma=gamma, alpha_item=alpha_item, alpha_res=alpha_res, oof_mode=False,
-        )
+        if precomputed_decomposed is not None and "slices" in precomputed_decomposed and "dec" in precomputed_decomposed:
+            p_slices = precomputed_decomposed["slices"]
+            p_lcb = reranker.predict_combined_lcb(
+                np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64),
+                gamma=gamma, alpha_item=alpha_item, alpha_res=alpha_res,
+                precomputed=precomputed_decomposed["dec"],
+            )
+            parts_lcb = []
+            aligned = True
+            for uid, branch, _, full_cands in raw_branches:
+                if uid not in p_slices:
+                    aligned = False
+                    break
+                s0_p, s1_p, s2_p = p_slices[uid]
+                seg = p_lcb[s0_p:s1_p] if branch == "org" else p_lcb[s1_p:s2_p]
+                if len(seg) != len(full_cands):
+                    aligned = False
+                    break
+                parts_lcb.append(seg)
+            lcb_all = np.concatenate(parts_lcb, axis=0) if (aligned and parts_lcb) else reranker.predict_combined_lcb(
+                np.asarray(flat_u, dtype=np.int64), np.asarray(flat_i, dtype=np.int64),
+                gamma=gamma, alpha_item=alpha_item, alpha_res=alpha_res, oof_mode=False,
+            )
+        else:
+            lcb_all = reranker.predict_combined_lcb(
+                np.asarray(flat_u, dtype=np.int64), np.asarray(flat_i, dtype=np.int64),
+                gamma=gamma, alpha_item=alpha_item, alpha_res=alpha_res, oof_mode=False,
+            )
         m_keep = max(2, int(max_cands_per_branch))
         dmax = float(offbeam_delta_max)
         # Normalize 8:2 branch weights so mean weight over balanced ORG+AD pairs equals 1.0
@@ -792,27 +996,51 @@ class AGENPlusDistiller:
                 "sft_anchor_pos": int(sft_anchor_pos),
             })
 
+        # Group branch examples by user_id so ORG + AD share 1 single prefix prefill & KV cache!
+        by_user: Dict[int, Dict[str, Any]] = {}
+        for ex in examples:
+            uid = int(ex["user_id"])
+            ug = by_user.get(uid)
+            if ug is None:
+                ug = {"user_id": uid, "ctx": ex["ctx"], "fb": ex["fb"], "branches": []}
+                by_user[uid] = ug
+            ug["branches"].append(ex)
+        user_groups = [by_user[uid] for uid in sorted(by_user.keys())]
+
         uf_dim = int(getattr(self.policy, "user_feat_dim", 0))
         use_uf = self.user_features is not None and uf_dim > 0
         use_fb = bool(getattr(self.policy, "use_dual_feedback_tokens", False))
+        can_split = hasattr(self.policy, "forward_split_prefix")
         opt = build_adamw(self.policy.parameters(), lr=float(lr), weight_decay=0.01, device=self.device)
+        scaler = build_grad_scaler(self.device, allow_fp16=True)
         rng = np.random.default_rng(int(seed))
         bs = max(1, int(batch_size))
         d_bs = max(2, int(distill_batch_size))
+        # Match optimizer step granularity (~bs branch examples == ~bs/2 users); pack true multi-user micro-batches
+        users_per_step = max(1, (bs + 1) // 2)
+        seq_budget = max(d_bs * 24, 512) if can_split else max(d_bs, 2 * m_keep)
+        max_users_mb = max(1, min(users_per_step, d_bs)) if can_split else max(1, d_bs // max(1, m_keep))
+
+        # Precompute frozen ref_policy full-vocab anchor log-probs ONCE (0 per-epoch ref_policy forward!)
+        ref_cache = self._precompute_ref_anchor_logprobs(user_groups, use_uf=use_uf, use_fb=use_fb, prefill_batch_size=128)
+
         n_epochs = max(1, int(epochs))
-        steps_per_ep = max(1, (len(examples) + bs - 1) // bs)
+        steps_per_ep = max(1, (len(user_groups) + users_per_step - 1) // users_per_step)
         total_steps = max(1, n_epochs * steps_per_ep)
         warmup_steps = max(1, int(round(total_steps * float(warmup_frac))))
         global_step = 0
         ep_logs: List[Dict[str, float]] = []
         stopped_kl = False
+        use_cuda = self.device.type == "cuda"
 
         for ep in range(1, n_epochs + 1):
             self.policy.train()
-            order = rng.permutation(len(examples)).tolist()
-            tot_loss, tot_list_kl, tot_tok_kl, n_steps = 0.0, 0.0, 0.0, 0
-            for s in range(0, len(order), bs):
-                # Cosine LR with linear warmup
+            order = rng.permutation(len(user_groups)).tolist()
+            tot_loss_t = torch.zeros((), dtype=torch.float32, device=self.device)
+            tot_lkl_t = torch.zeros((), dtype=torch.float32, device=self.device)
+            tot_tkl_t = torch.zeros((), dtype=torch.float32, device=self.device)
+            n_steps = 0
+            for s in range(0, len(order), users_per_step):
                 global_step += 1
                 if global_step <= warmup_steps:
                     cur_lr = float(lr) * (float(global_step) / float(warmup_steps))
@@ -822,73 +1050,94 @@ class AGENPlusDistiller:
                 for pg in opt.param_groups:
                     pg["lr"] = cur_lr
 
-                chunk = [examples[idx] for idx in order[s : s + bs]]
-                n_chunk = float(len(chunk))
+                chunk_idxs = order[s : s + users_per_step]
+                n_chunk_branches = float(sum(len(user_groups[i]["branches"]) for i in chunk_idxs))
                 opt.zero_grad(set_to_none=True)
 
-                # Pack chunk into VRAM-safe micro-batches of <= distill_batch_size candidate sequences
-                micro_batches: List[List[Dict[str, Any]]] = []
-                cur_mb: List[Dict[str, Any]] = []
+                # Pack users into VRAM-safe multi-user micro-batches (fixes len(mb)==1 degeneracy!)
+                micro_batches: List[List[int]] = []
+                cur_mb: List[int] = []
                 cur_seqs = 0
-                for ex in chunk:
-                    ex_seqs = len(ex["cand_tokens"])
-                    if cur_mb and (cur_seqs + ex_seqs > d_bs):
+                for u_pos in chunk_idxs:
+                    u_seqs = sum(len(br["cand_tokens"]) for br in user_groups[u_pos]["branches"])
+                    if cur_mb and (len(cur_mb) >= max_users_mb or cur_seqs + u_seqs > seq_budget):
                         micro_batches.append(cur_mb)
-                        cur_mb, cur_seqs = [ex], ex_seqs
+                        cur_mb, cur_seqs = [u_pos], u_seqs
                     else:
-                        cur_mb.append(ex)
-                        cur_seqs += ex_seqs
+                        cur_mb.append(u_pos)
+                        cur_seqs += u_seqs
                 if cur_mb:
                     micro_batches.append(cur_mb)
 
-                s_loss, s_lkl, s_tkl = 0.0, 0.0, 0.0
-                for mb in micro_batches:
-                    ctxs = [ex["ctx"] for ex in mb]
-                    toks_list = [ex["cand_tokens"] for ex in mb]
-                    anchor_toks = [ex["cand_tokens"][ex["sft_anchor_pos"]] for ex in mb]
-                    ufs = [self.user_features[ex["user_id"]] for ex in mb] if (use_uf and self.user_features is not None) else None
-                    fbs = [ex["fb"] if ex["fb"] is not None else [0] * len(ex["ctx"]) for ex in mb] if use_fb else None
-                    with amp_autocast_context(self.device):
-                        lps = score_conditional_item_logprobs(
-                            self.policy, ctxs, toks_list, self.device, tokens_per_item=self.tokens_per_item,
-                            temperature=1.0, max_batch_size=d_bs, user_features_list=ufs,
-                            feedback_contexts_list=fbs, use_kv_cache=True, prefill_batch_size=max(1, len(mb)),
-                        )
-                        tok_kls = _compute_anchor_token_forward_kl(
-                            self.policy, self.ref_policy, ctxs, anchor_toks, self.device,
-                            tokens_per_item=self.tokens_per_item, user_features_list=ufs, feedback_contexts_list=fbs,
-                        )
-                        mb_loss = torch.zeros((), device=self.device)
-                        mb_lkl = torch.zeros((), device=self.device)
-                        mb_tkl = torch.zeros((), device=self.device)
-                        for ex, lp_t, tkl_i in zip(mb, lps, tok_kls):
-                            w_b = float(ex["branch_weight"])
-                            log_pi = F.log_softmax(lp_t.float(), dim=-1)
-                            q_t = torch.from_numpy(ex["q_prob"]).to(self.device)
-                            kl_q = torch.sum(q_t * (torch.log(q_t.clamp_min(1e-8)) - log_pi))
-                            sft_nll = -log_pi[ex["sft_anchor_pos"]]
-                            mb_loss = mb_loss + w_b * (kl_q + float(rho_tok_kl) * tkl_i + float(mu_sft) * sft_nll)
-                            mb_lkl = mb_lkl + kl_q.detach()
-                            mb_tkl = mb_tkl + tkl_i.detach()
-                        scaled = mb_loss / n_chunk
-                    scaled.backward()
-                    s_loss += float(scaled.detach().item())
-                    s_lkl += float((mb_lkl / n_chunk).item())
-                    s_tkl += float((mb_tkl / n_chunk).item())
+                for mb_idxs in micro_batches:
+                    mb_ugs = [user_groups[i] for i in mb_idxs]
+                    ctxs = [ug["ctx"] for ug in mb_ugs]
+                    toks_list, anchor_pos_list, branch_spans = [], [], []
+                    for ug in mb_ugs:
+                        cat_toks, a_ps, spans = [], [], []
+                        off = 0
+                        for br in ug["branches"]:
+                            m_b = len(br["cand_tokens"])
+                            cat_toks.extend(br["cand_tokens"])
+                            a_ps.append(off + int(br["sft_anchor_pos"]))
+                            spans.append((off, off + m_b))
+                            off += m_b
+                        toks_list.append(cat_toks)
+                        anchor_pos_list.append(a_ps)
+                        branch_spans.append(spans)
+                    ufs = [self.user_features[ug["user_id"]] for ug in mb_ugs] if (use_uf and self.user_features is not None) else None
+                    fbs = [ug["fb"] if ug["fb"] is not None else [0] * len(ug["ctx"]) for ug in mb_ugs] if use_fb else None
 
+                    with amp_autocast_context(self.device, allow_fp16=True):
+                        # Single shared-prefix pass returns BOTH candidate logprobs AND anchor full-vocab logprobs!
+                        lps, pol_anchor_lps = score_conditional_item_logprobs(
+                            self.policy, ctxs, toks_list, self.device, tokens_per_item=self.tokens_per_item,
+                            temperature=1.0, max_batch_size=seq_budget, user_features_list=ufs,
+                            feedback_contexts_list=fbs, use_kv_cache=True, prefill_batch_size=max(1, len(mb_ugs)),
+                            anchor_positions=anchor_pos_list, return_anchor_logprobs=True,
+                        )
+                        mb_loss = torch.zeros((), dtype=torch.float32, device=self.device)
+                        mb_lkl = torch.zeros((), dtype=torch.float32, device=self.device)
+                        mb_tkl = torch.zeros((), dtype=torch.float32, device=self.device)
+                        for loc, (u_pos, ug, lp_u, a_lps_u, spans) in enumerate(zip(mb_idxs, mb_ugs, lps, pol_anchor_lps, branch_spans)):
+                            for b_i, (br, (s0_b, s1_b), pol_alp) in enumerate(zip(ug["branches"], spans, a_lps_u)):
+                                w_b = float(br["branch_weight"])
+                                log_pi = F.log_softmax(lp_u[s0_b:s1_b].float(), dim=-1)
+                                q_t = torch.from_numpy(br["q_prob"]).to(self.device, non_blocking=use_cuda)
+                                kl_q = torch.sum(q_t * (torch.log(q_t.clamp_min(1e-8)) - log_pi))
+                                sft_nll = -log_pi[br["sft_anchor_pos"]]
+                                if ref_cache is not None:
+                                    ref_lp = ref_cache[u_pos][b_i].to(device=self.device, dtype=torch.float32, non_blocking=use_cuda)
+                                    tkl_i = (torch.exp(ref_lp) * (ref_lp - pol_alp.float())).sum(dim=-1).mean()
+                                else:
+                                    tkl_i = _compute_anchor_token_forward_kl(
+                                        self.policy, self.ref_policy, [ug["ctx"]], [br["cand_tokens"][br["sft_anchor_pos"]]],
+                                        self.device, tokens_per_item=self.tokens_per_item,
+                                        user_features_list=[ufs[loc]] if ufs is not None else None,
+                                        feedback_contexts_list=[fbs[loc]] if fbs is not None else None,
+                                    )[0]
+                                mb_loss = mb_loss + w_b * (kl_q + float(rho_tok_kl) * tkl_i + float(mu_sft) * sft_nll)
+                                mb_lkl = mb_lkl + kl_q.detach()
+                                mb_tkl = mb_tkl + tkl_i.detach()
+                        scaled = mb_loss / n_chunk_branches
+                    scaler.scale(scaled).backward()
+                    tot_loss_t += scaled.detach().float()
+                    tot_lkl_t += (mb_lkl / n_chunk_branches).float()
+                    tot_tkl_t += (mb_tkl / n_chunk_branches).float()
+
+                scaler.unscale_(opt)
                 torch.nn.utils.clip_grad_norm_(self.policy.parameters(), 1.0)
-                opt.step()
-                tot_loss += s_loss
-                tot_list_kl += s_lkl
-                tot_tok_kl += s_tkl
+                scaler.step(opt)
+                scaler.update()
                 n_steps += 1
-            if self.device.type == "cuda":
+            if use_cuda:
                 torch.cuda.empty_cache()
-            m_tkl = tot_tok_kl / max(1, n_steps)
+            denom_s = float(max(1, n_steps))
+            m_tkl = float((tot_tkl_t / denom_s).item())
             ep_logs.append({
                 "epoch": float(ep), "lr": round(cur_lr, 8),
-                "loss": round(tot_loss / max(1, n_steps), 6),
-                "list_kl": round(tot_list_kl / max(1, n_steps), 6),
+                "loss": round(float((tot_loss_t / denom_s).item()), 6),
+                "list_kl": round(float((tot_lkl_t / denom_s).item()), 6),
                 "token_forward_kl": round(m_tkl, 6),
             })
             if m_tkl > float(max_token_kl_nats):

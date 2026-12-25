@@ -15,13 +15,16 @@ import torch
 import yaml
 
 
-def get_cuda_amp_dtype(device: torch.device | int | None = None) -> torch.dtype | None:
-    """Return torch.bfloat16 on native bf16-capable CUDA GPUs (sm_80+); otherwise None (FP32 fallback).
+def get_cuda_amp_dtype(
+    device: torch.device | int | None = None,
+    allow_fp16: bool = False,
+) -> torch.dtype | None:
+    """Return optimal native CUDA AMP dtype: bf16 on sm_80+; optional fp16 on sm_70-79 (e.g. T4) when allow_fp16=True.
 
-    Older GPUs such as Colab Tesla T4 (sm_75) lack native hardware bfloat16 tensor cores,
-    yet PyTorch 2.x may report ``torch.cuda.is_bf16_supported() == True`` via slow software
-    emulation. Requiring compute capability major >= 8 and ``including_emulation=False``
-    explicitly excludes T4/Turing so training safely falls back to FP32 with zero NaN risk.
+    When ``allow_fp16=False`` (default), older GPUs such as Colab Tesla T4 (sm_75) safely
+    fall back to FP32 so callers without GradScaler remain NaN-free and backward-compatible.
+    When ``allow_fp16=True`` (paired with ``build_grad_scaler`` or inference ``no_grad``),
+    sm_70+ GPUs unlock native FP16 Tensor Cores (65 TFLOPS vs 8.1 TFLOPS FP32 on T4).
     """
     if not torch.cuda.is_available():
         return None
@@ -30,28 +33,43 @@ def get_cuda_amp_dtype(device: torch.device | int | None = None) -> torch.dtype 
     if not callable(get_cap):
         return None
     major, _ = get_cap(device)
-    if major < 8:
-        return None
-
-    is_bf16_ok = getattr(torch.cuda, "is_bf16_supported", None)
-    if not callable(is_bf16_ok):
-        return None
-    try:
-        supported = bool(is_bf16_ok(including_emulation=False))
-    except TypeError:
-        supported = bool(is_bf16_ok())
-    if supported:
-        return torch.bfloat16
+    if major >= 8:
+        is_bf16_ok = getattr(torch.cuda, "is_bf16_supported", None)
+        if callable(is_bf16_ok):
+            try:
+                supported = bool(is_bf16_ok(including_emulation=False))
+            except TypeError:
+                supported = bool(is_bf16_ok())
+            if supported:
+                return torch.bfloat16
+    if allow_fp16 and major >= 7:
+        return torch.float16
     return None
 
 
-def amp_autocast_context(device: torch.device) -> ContextManager[Any]:
-    """Enable bfloat16 autocast on native bf16-capable CUDA GPUs (sm_80+); safely fall back to FP32 on T4/CPU/MPS."""
+def amp_autocast_context(
+    device: torch.device,
+    allow_fp16: bool = False,
+) -> ContextManager[Any]:
+    """Enable native CUDA AMP autocast (bf16 on sm_80+; fp16 on sm_70+ when allow_fp16=True); FP32 otherwise."""
     if device.type == "cuda":
-        amp_dtype = get_cuda_amp_dtype(device)
+        amp_dtype = get_cuda_amp_dtype(device, allow_fp16=allow_fp16)
         if amp_dtype is not None:
             return torch.amp.autocast("cuda", dtype=amp_dtype)
     return contextlib.nullcontext()
+
+
+def build_grad_scaler(
+    device: torch.device,
+    allow_fp16: bool = True,
+) -> torch.amp.GradScaler:
+    """Return CUDA GradScaler enabled strictly when running FP16 AMP (no-op on bf16/FP32/CPU/MPS)."""
+    amp_dtype = get_cuda_amp_dtype(device, allow_fp16=allow_fp16) if device.type == "cuda" else None
+    enabled = bool(device.type == "cuda" and amp_dtype == torch.float16)
+    try:
+        return torch.amp.GradScaler("cuda", enabled=enabled)
+    except (TypeError, RuntimeError):
+        return torch.amp.GradScaler(enabled=enabled)
 
 
 def supports_fused_adamw(device: torch.device | str | None = None) -> bool:

@@ -33,6 +33,7 @@ from eval_ope.unbiased_ope import (
     compute_paired_ope_comparison,
     fit_histgbdt_crossfit_direct_model,
     load_rand_ope_readonly,
+    prepare_ope_eval_context,
     select_eval_users,
 )
 from models.genrec.train_sft import (
@@ -51,8 +52,10 @@ from posttrain.unbiased_direct import (
 )
 from posttrain.v14_personalized import (
     TrainOnlyInteractionFeaturizer,
+    _flatten_candidate_pool,
     expand_candidate_pool_with_logprobs,
     filter_post_train_cal_df,
+    fused_prefill_decode_and_expand,
 )
 from posttrain.v15_residual_agen import (
     AGENPlusDistiller,
@@ -197,36 +200,18 @@ def run_v15_residual_agen_suite(
     uf_slice = user_features[:, :uf_dim] if uf_dim > 0 else None
     decode_temp = float(gcfg.get("temperature", 1.0))
 
-    sft_recs = trie_constrained_mix_decode_batch(
-        sft_model, u_ctx, sft_trie, top_k=top_k, beam_size=int(gcfg.get("beam_size", 16)),
-        tokens_per_item=tpi, temperature=decode_temp, target_ad_slots=target_ads,
-        ad_slot_min=int(gcfg.get("ad_slot_min", 1)), ad_slot_max=int(gcfg.get("ad_slot_max", 2)),
-        device=device, prefill_batch_size=int(gcfg.get("eval_batch_size", 64)),
-        ad_slot_strategy=ad_strat, user_features=uf_slice, user_feedback_contexts=fb_ctx,
-    )
     eff_beam = min(int(beam_candidates), 24) if smoke else int(beam_candidates)
-    base_beams = extract_policy_candidate_beams(
-        sft_model, u_ctx, sft_trie, beam_size=eff_beam, tokens_per_item=tpi, temperature=decode_temp,
-        device=device, prefill_batch_size=int(gcfg.get("eval_batch_size", 64)),
-        user_features=uf_slice, user_feedback_contexts=fb_ctx,
-    )
-    lp_cache: Dict[int, Dict[int, float]] = {}
-    oof_pool, _ = expand_candidate_pool_with_logprobs(
-        sft_model, base_beams, u_ctx, sid_payload["items"], cal_df_post, inter, item_is_ad,
+    sft_recs, base_beams, oof_pool, expanded_pool, pool_diag = fused_prefill_decode_and_expand(
+        sft_model, u_ctx, sft_trie, sid_payload["items"], cal_df_post, inter, item_is_ad,
+        sft_beam_size=int(gcfg.get("beam_size", 16)), beam_candidates=eff_beam,
         eb_top_org=8 if smoke else 20, eb_top_ad=4 if smoke else 12,
         svd_top_org=12 if smoke else 32, svd_top_ad=4 if smoke else 8,
-        tokens_per_item=tpi, temperature=decode_temp, device=device, user_features=uf_slice,
-        user_feedback_contexts=fb_ctx, top_k=top_k, utility_weights=uw,
+        top_k=top_k, target_ad_slots=target_ads,
+        ad_slot_min=int(gcfg.get("ad_slot_min", 1)), ad_slot_max=int(gcfg.get("ad_slot_max", 2)),
+        ad_slot_strategy=ad_strat, tokens_per_item=tpi, temperature=decode_temp, device=device,
+        prefill_batch_size=int(gcfg.get("eval_batch_size", 64)),
+        user_features=uf_slice, user_feedback_contexts=fb_ctx, utility_weights=uw,
         train_max_ts=train_max_ts, oof_user_fold_map=reranker.oof_user_fold_map,
-        score_cache=lp_cache, use_kv_cache=True,
-    )
-    expanded_pool, pool_diag = expand_candidate_pool_with_logprobs(
-        sft_model, base_beams, u_ctx, sid_payload["items"], cal_df_post, inter, item_is_ad,
-        eb_top_org=8 if smoke else 20, eb_top_ad=4 if smoke else 12,
-        svd_top_org=12 if smoke else 32, svd_top_ad=4 if smoke else 8,
-        tokens_per_item=tpi, temperature=decode_temp, device=device, user_features=uf_slice,
-        user_feedback_contexts=fb_ctx, top_k=top_k, utility_weights=uw, train_max_ts=train_max_ts,
-        score_cache=lp_cache, use_kv_cache=True,
     )
 
     # 4. Fine-grained constrained Pareto sweep strictly on (rand_cal OOF, val_df) — ZERO rand_ope/test peek
@@ -244,10 +229,12 @@ def run_v15_residual_agen_suite(
         utility_weights=uw, seed=seed, train_max_ts=train_max_ts,
     )
     sel = pareto["selected"]
+    exp_u, exp_i, exp_slices = _flatten_candidate_pool(expanded_pool)
+    exp_pre = {"slices": exp_slices, "dec": reranker.predict_decomposed(exp_u, exp_i, oof_mode=False)}
     res_recs = reranker.rerank_candidates(
         expanded_pool, gamma=sel["gamma"], beta_org=sel["beta_org"], beta_ad=sel["beta_ad"],
         offbeam_delta_max=float(offbeam_delta_max), top_k=top_k,
-        target_ad_slots=target_ads, ad_slot_strategy=ad_strat, oof_mode=False,
+        target_ad_slots=target_ads, ad_slot_strategy=ad_strat, oof_mode=False, precomputed=exp_pre,
     )
 
     # 5. Pre-Distillation Gate strictly on (rand_cal OOF, val_df) — locked BEFORE any rand_ope/test read!
@@ -282,19 +269,22 @@ def run_v15_residual_agen_suite(
         cal_df_post, user_features, item_features, item_is_ad, top_k=top_k, utility_weights=uw,
         n_folds=3 if smoke else 5, max_iter=25 if smoke else 80, seed=seed, source_split="rand_cal",
     )
+    ope_ctx = prepare_ope_eval_context(
+        rand_ope_df, eval_users, direct_model=dm_cal, top_k=top_k, utility_weights=uw
+    )
     arms_recs: Dict[str, Dict[int, List[int]]] = {
         "sft": sft_recs, "v13_item_only_kl_lcb": v13_recs,
         "v15_residual_kl_lcb": res_recs, "global_top10_floor": floor_recs,
     }
     n_perms = 4 if smoke else 10
     policies = {
-        name: _eval_arm_full(recs, rand_ope_df, test_df, items_df, item_is_ad, dm_cal, top_k, uw, n_bootstrap, min_ess, seed, n_perms)
+        name: _eval_arm_full(recs, rand_ope_df, test_df, items_df, item_is_ad, dm_cal, top_k, uw, n_bootstrap, min_ess, seed, n_perms, ope_ctx=ope_ctx)
         for name, recs in arms_recs.items()
     }
     paired = {
         name: compute_paired_ope_comparison(
             recs, sft_recs, rand_ope_df, test_df=test_df, direct_model=dm_cal,
-            top_k=top_k, utility_weights=uw, n_bootstrap=n_bootstrap, min_ess=min_ess, seed=seed,
+            top_k=top_k, utility_weights=uw, n_bootstrap=n_bootstrap, min_ess=min_ess, seed=seed, ope_ctx=ope_ctx,
         )
         for name, recs in arms_recs.items() if name != "sft"
     }
@@ -356,18 +346,20 @@ def run_v15_residual_agen_suite(
             offbeam_delta_max=float(offbeam_delta_max), w_org=0.80, w_ad=0.20,
             max_cands_per_branch=12 if smoke else 24, epochs=2 if smoke else int(distill_epochs),
             batch_size=8 if smoke else 32, distill_batch_size=int(distill_batch_size), seed=seed,
+            precomputed_decomposed=exp_pre,
         )
+        dist_eval_bs = max(int(gcfg.get("eval_batch_size", 64)), 64) if (device.type == "cuda" and hasattr(dist_model, "forward_split_prefix")) else int(gcfg.get("eval_batch_size", 64))
         dist_recs = trie_constrained_mix_decode_batch(
             dist_model, u_ctx, sft_trie, top_k=top_k, beam_size=int(gcfg.get("beam_size", 16)),
             tokens_per_item=tpi, temperature=decode_temp, target_ad_slots=target_ads,
             ad_slot_min=int(gcfg.get("ad_slot_min", 1)), ad_slot_max=int(gcfg.get("ad_slot_max", 2)),
-            device=device, prefill_batch_size=int(gcfg.get("eval_batch_size", 64)),
+            device=device, prefill_batch_size=dist_eval_bs,
             ad_slot_strategy=ad_strat, user_features=uf_slice, user_feedback_contexts=fb_ctx,
         )
-        policies["v15_agen_plus_e2e"] = _eval_arm_full(dist_recs, rand_ope_df, test_df, items_df, item_is_ad, dm_cal, top_k, uw, n_bootstrap, min_ess, seed, n_perms)
+        policies["v15_agen_plus_e2e"] = _eval_arm_full(dist_recs, rand_ope_df, test_df, items_df, item_is_ad, dm_cal, top_k, uw, n_bootstrap, min_ess, seed, n_perms, ope_ctx=ope_ctx)
         paired["v15_agen_plus_e2e"] = compute_paired_ope_comparison(
             dist_recs, sft_recs, rand_ope_df, test_df=test_df, direct_model=dm_cal,
-            top_k=top_k, utility_weights=uw, n_bootstrap=n_bootstrap, min_ess=min_ess, seed=seed,
+            top_k=top_k, utility_weights=uw, n_bootstrap=n_bootstrap, min_ess=min_ess, seed=seed, ope_ctx=ope_ctx,
         )
         summary["distillation"] = distill_stats
         summary["audit_flags"]["rand_ope_touch_count"] = int(len(policies))
