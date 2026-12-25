@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import math
+import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -47,6 +48,17 @@ NUM_FB_STATES = 5
 NUM_DT_BUCKETS = 16
 # D2Q play-time quantile buckets (0 = PAD/skip, 1..8 = octiles on train_df)
 NUM_D2Q_BUCKETS = 9
+
+
+def infer_timestamp_unit_scale(ts: np.ndarray) -> float:
+    """Detect epoch timestamp scale: returns 1000.0 for milliseconds (> 1e11) else 1.0 for seconds."""
+    arr = np.asarray(ts, dtype=np.float64)
+    if arr.size == 0:
+        return 1.0
+    nz = np.abs(arr[arr != 0.0])
+    if nz.size == 0:
+        return 1.0
+    return 1000.0 if float(np.median(nz)) > 1e11 else 1.0
 
 
 def bucketize_delta_seconds(dt_sec: np.ndarray) -> np.ndarray:
@@ -111,11 +123,18 @@ def classify_4state_feedback(
 class CausalRollingContextBuilder:
     """Strictly causal rolling history store: EVERY query `(u, target_ts)` sees ONLY `ts < target_ts`."""
 
-    def __init__(self, d2q_stats: Mapping[str, Any], max_history_len: int = 32) -> None:
+    def __init__(
+        self,
+        d2q_stats: Mapping[str, Any],
+        max_history_len: int = 32,
+        ts_unit_scale: Optional[float] = None,
+    ) -> None:
         self.long_watch_thr = float(d2q_stats["long_watch_thr"])
         self.d2q_edges = np.asarray(d2q_stats["d2q_edges"], dtype=np.float64)
         self.ecpm_scale = float(d2q_stats.get("ecpm_scale", 1.0))
         self.max_history_len = max(2, int(max_history_len))
+        self._ts_unit_scale_override: Optional[float] = float(ts_unit_scale) if ts_unit_scale is not None else None
+        self.ts_unit_scale: float = float(ts_unit_scale) if ts_unit_scale is not None else 1.0
         self._user_logs: Dict[int, Dict[str, np.ndarray]] = {}
 
     def ingest_dataframes(self, dfs: Sequence[pd.DataFrame]) -> "CausalRollingContextBuilder":
@@ -123,10 +142,16 @@ class CausalRollingContextBuilder:
         parts = [d for d in dfs if d is not None and len(d) > 0]
         if not parts:
             self._user_logs = {}
+            self.ts_unit_scale = self._ts_unit_scale_override if self._ts_unit_scale_override is not None else 1.0
             return self
         df = pd.concat(parts, ignore_index=True)
         has_ts = "timestamp" in df.columns
         ts_all = pd.to_numeric(df["timestamp"], errors="coerce").fillna(0).to_numpy(dtype=np.int64) if has_ts else np.arange(len(df), dtype=np.int64)
+        self.ts_unit_scale = (
+            self._ts_unit_scale_override
+            if self._ts_unit_scale_override is not None
+            else (infer_timestamp_unit_scale(ts_all) if has_ts else 1.0)
+        )
         u_all = df["user_id"].to_numpy(dtype=np.int64)
         i_all = df["item_id"].to_numpy(dtype=np.int64)
         clk_all = df["click"].to_numpy(dtype=np.float32) if "click" in df.columns else np.ones(len(df), dtype=np.float32)
@@ -144,11 +169,12 @@ class CausalRollingContextBuilder:
         uniq_u, starts = np.unique(u_s, return_index=True)
         ends = np.append(starts[1:], len(u_s))
         logs: Dict[int, Dict[str, np.ndarray]] = {}
+        ts_scale = max(float(self.ts_unit_scale), 1e-12)
         for uid, s0, s1 in zip(uniq_u.tolist(), starts.tolist(), ends.tolist()):
             t_u = ts_s[s0:s1]
             dt_u = np.zeros(len(t_u), dtype=np.int64)
             if len(t_u) > 1:
-                dt_u[1:] = bucketize_delta_seconds(t_u[1:] - t_u[:-1])
+                dt_u[1:] = bucketize_delta_seconds((t_u[1:] - t_u[:-1]).astype(np.float64) / ts_scale)
             dt_u[0] = 1
             logs[int(uid)] = {
                 "ts": t_u, "item": i_s[s0:s1], "fb": fb_s[s0:s1], "dt": dt_u, "d2q": d2q_s[s0:s1],
@@ -170,11 +196,12 @@ class CausalRollingContextBuilder:
             return {"item": z, "fb": z, "dt": z, "rec": z, "d2q": z, "max_ts": -1}
         start = max(0, end - self.max_history_len)
         ctx_ts = t_u[start:end]
+        ts_scale = max(float(self.ts_unit_scale), 1e-12)
         if target_ts is not None:
             assert int(ctx_ts[-1]) < int(target_ts), f"Causal violation: ctx_max_ts={ctx_ts[-1]} >= target_ts={target_ts}"
-            rec_b = bucketize_delta_seconds(int(target_ts) - ctx_ts)
+            rec_b = bucketize_delta_seconds((int(target_ts) - ctx_ts).astype(np.float64) / ts_scale)
         else:
-            rec_b = bucketize_delta_seconds(int(ctx_ts[-1]) - ctx_ts)
+            rec_b = bucketize_delta_seconds((int(ctx_ts[-1]) - ctx_ts).astype(np.float64) / ts_scale)
         return {
             "item": log["item"][start:end].copy(),
             "fb": log["fb"][start:end].copy(),
@@ -193,6 +220,7 @@ class CausalRollingContextBuilder:
         """Build strictly causal evaluation contexts for all eval users & verify `ctx_max_ts < cutoff`."""
         ctxs: Dict[int, Dict[str, np.ndarray]] = {}
         n_nonempty, violations, gaps_sec = 0, 0, []
+        ts_scale = max(float(self.ts_unit_scale), 1e-12)
         for u in eval_users:
             uid = int(u)
             cutoff = target_ts_by_user.get(uid, global_cutoff_ts) if target_ts_by_user is not None else global_cutoff_ts
@@ -204,12 +232,14 @@ class CausalRollingContextBuilder:
                     if c["max_ts"] >= int(cutoff):
                         violations += 1
                     else:
-                        gaps_sec.append(int(cutoff) - int(c["max_ts"]))
+                        gaps_sec.append(float(int(cutoff) - int(c["max_ts"])) / ts_scale)
         assert violations == 0, f"Causal rolling context violation count={violations}"
         diag = {
             "num_eval_users": int(len(eval_users)),
             "nonempty_context_ratio": round(float(n_nonempty / max(1, len(eval_users))), 6),
             "strict_lt_violations": int(violations),
+            "ts_unit_scale": float(self.ts_unit_scale),
+            "ts_unit": "ms" if self.ts_unit_scale >= 1000.0 else "s",
             "median_recency_gap_hours": round(float(np.median(gaps_sec) / 3600.0), 3) if gaps_sec else None,
         }
         return ctxs, diag
@@ -266,6 +296,7 @@ def extract_rqvae_codebook_init(
     sid_payload: Mapping[str, Any],
     num_items: int,
     rqvae_ckpt_path: Optional[str | Path] = None,
+    strict: bool = False,
 ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
     """Extract (item_codes[N, L], optional codebook_weights[L, K, D_cb]) from RQ-VAE artifacts."""
     num_layers = int(sid_payload["num_layers"])
@@ -279,17 +310,43 @@ def extract_rqvae_codebook_init(
 
     cb_weights: Optional[np.ndarray] = None
     if rqvae_ckpt_path is not None and Path(rqvae_ckpt_path).exists():
+        err_msg: Optional[str] = None
         try:
-            sd = torch.load(rqvae_ckpt_path, map_location="cpu", weights_only=True)
-            layers = []
+            raw_sd = torch.load(rqvae_ckpt_path, map_location="cpu", weights_only=True)
+            if isinstance(raw_sd, Mapping):
+                sd: Mapping[str, Any] = raw_sd.get("model_state_dict", raw_sd.get("state_dict", raw_sd))
+            else:
+                sd = {}
+            layers: List[np.ndarray] = []
             for l in range(num_layers):
-                key = f"codebooks.{l}.weight"
-                if key in sd and tuple(sd[key].shape[:2]) == (codebook_size, sd[key].shape[1]):
-                    layers.append(sd[key].detach().float().numpy())
-            if len(layers) == num_layers:
-                cb_weights = np.stack(layers, axis=0)  # (L, K, D_cb)
-        except Exception:
-            cb_weights = None
+                cand_keys = (
+                    f"quantizers.{l}.embedding.weight",
+                    f"codebooks.{l}.weight",
+                    f"quantizers.{l}.weight",
+                )
+                matched = None
+                for key in cand_keys:
+                    if key in sd:
+                        t = sd[key]
+                        if isinstance(t, torch.Tensor) and t.ndim == 2 and int(t.shape[0]) == codebook_size:
+                            matched = t.detach().float().cpu().numpy()
+                            break
+                if matched is not None:
+                    layers.append(matched)
+            if len(layers) == num_layers and len({arr.shape[1] for arr in layers}) == 1:
+                cb_weights = np.stack(layers, axis=0).astype(np.float32)  # (L, K, D_cb)
+            else:
+                sample_keys = sorted(str(k) for k in sd.keys())[:12] if isinstance(sd, Mapping) else []
+                err_msg = (
+                    f"Failed to extract {num_layers}x({codebook_size}, D) RQ-VAE codebook weights from "
+                    f"{rqvae_ckpt_path} (matched={len(layers)}/{num_layers}, sample_keys={sample_keys})."
+                )
+        except Exception as exc:
+            err_msg = f"Failed to load RQ-VAE checkpoint {rqvae_ckpt_path}: {exc}"
+        if cb_weights is None and err_msg is not None:
+            warnings.warn(err_msg, RuntimeWarning, stacklevel=2)
+            if strict:
+                raise RuntimeError(err_msg)
     return item_codes, cb_weights
 
 
@@ -837,9 +894,9 @@ class BackboneNeuralResidualCritic:
                     h_tr_t[sel_t], i_tr_t[sel_t], y_res_t[sel_t], e_all_t, h_pop_t, device, seed=self.seed + 401 * f + 17 * b_i
                 ))
 
-            self.fold_eb_mu.append(eb_mu)
-            self.fold_eb_se.append(eb_se)
-            self.fold_hate.append(hate_eb)
+            self.fold_eb_mu.append(eb_mu.astype(np.float32))
+            self.fold_eb_se.append(eb_se.astype(np.float32))
+            self.fold_hate.append(hate_eb.astype(np.float32))
             self.fold_members.append(members)
 
             oof_s1[va_idx] = eb_mu[i_ids[va_idx]]
@@ -889,17 +946,56 @@ class BackboneNeuralResidualCritic:
         }
         return self.provenance
 
+    def _pooled_stage1_1d(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return pooled 1D float32 `(num_items,)` Stage-1 (mu, std, hate) vectors (~30 KB each)."""
+        mu_arr = np.stack(self.fold_eb_mu, axis=0).astype(np.float32)
+        se_arr = np.stack(self.fold_eb_se, axis=0).astype(np.float32)
+        ht_arr = np.stack(self.fold_hate, axis=0).astype(np.float32)
+        s1_mu = np.mean(mu_arr, axis=0, dtype=np.float32)
+        s1_var = np.mean(se_arr * se_arr, axis=0, dtype=np.float32) + np.var(mu_arr, axis=0, dtype=np.float32)
+        return s1_mu, np.sqrt(np.maximum(0.0, s1_var)).astype(np.float32), np.mean(ht_arr, axis=0, dtype=np.float32)
+
+    @torch.no_grad()
+    def _fold_s2_chunk(self, sub_h: torch.Tensor, e_t: torch.Tensor, f: int) -> Tuple[np.ndarray, np.ndarray]:
+        members = self.fold_members[f]
+        n_m = float(len(members))
+        m_sum = np.zeros((int(sub_h.shape[0]), self.num_items), dtype=np.float32)
+        m_sq = np.zeros_like(m_sum)
+        for m in members:
+            p = m.forward_full_catalog(sub_h, e_t).numpy().astype(np.float32, copy=False)
+            m_sum += p
+            m_sq += p * p
+        mu = m_sum / n_m
+        var = np.maximum(0.0, m_sq / n_m - mu * mu)
+        return mu, var
+
+    @torch.no_grad()
+    def _pooled_s2_chunk(self, sub_h: torch.Tensor, e_t: torch.Tensor) -> Tuple[np.ndarray, np.ndarray]:
+        k = float(len(self.fold_members))
+        sum_mu = np.zeros((int(sub_h.shape[0]), self.num_items), dtype=np.float32)
+        sum_mu_sq = np.zeros_like(sum_mu)
+        sum_var = np.zeros_like(sum_mu)
+        for f in range(len(self.fold_members)):
+            f_mu, f_var = self._fold_s2_chunk(sub_h, e_t, f)
+            sum_mu += f_mu
+            sum_mu_sq += f_mu * f_mu
+            sum_var += f_var
+        mu = sum_mu / k
+        tot_var = np.maximum(0.0, sum_var / k + np.maximum(0.0, sum_mu_sq / k - mu * mu))
+        return mu, np.sqrt(tot_var).astype(np.float32)
+
     @torch.no_grad()
     def predict_full_catalog_decomposed(
         self,
         h_batch: np.ndarray,
         user_ids: Optional[Sequence[int]] = None,
         oof_mode: bool = False,
+        chunk_size: int = 1024,
     ) -> Dict[str, np.ndarray]:
-        """Predict `(B, num_items)` Stage-1 item LCB & Stage-2 neural residual mean/std across full catalog."""
+        """Predict float32 Stage-1 (1D broadcast when pooled) & chunked Stage-2 residual mean/std."""
         assert self.all_item_embs_np is not None
-        bsz = int(len(h_batch))
-        n_items = self.num_items
+        bsz, n_items = int(len(h_batch)), self.num_items
+        cs = max(1, int(chunk_size))
         if bsz == 0:
             z = np.zeros((0, n_items), dtype=np.float32)
             return {"s1_mu": z, "s1_std": z, "s2_mu": z, "s2_std": z, "hate": z}
@@ -907,45 +1003,37 @@ class BackboneNeuralResidualCritic:
         k = len(self.fold_members)
         e_t = torch.from_numpy(self.all_item_embs_np)
         h_t = torch.from_numpy(np.ascontiguousarray(h_batch, dtype=np.float32))
-
-        def _fold_eval(sub_h: torch.Tensor, f: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-            nb = int(sub_h.shape[0])
-            s1_m = np.broadcast_to(self.fold_eb_mu[f][None, :], (nb, n_items)).copy()
-            s1_s = np.broadcast_to(self.fold_eb_se[f][None, :], (nb, n_items)).copy()
-            ht = np.broadcast_to(self.fold_hate[f][None, :], (nb, n_items)).copy()
-            mp = np.stack([m.forward_full_catalog(sub_h, e_t).numpy() for m in self.fold_members[f]], axis=0)
-            return s1_m, s1_s, mp.mean(axis=0), mp.std(axis=0), ht
+        p_s1_mu, p_s1_std, p_hate = self._pooled_stage1_1d()
+        s2_mu = np.empty((bsz, n_items), dtype=np.float32)
+        s2_std = np.empty((bsz, n_items), dtype=np.float32)
 
         if oof_mode and user_ids is not None and self.oof_user_fold_map:
-            s1_mu, s1_std = np.empty((bsz, n_items), dtype=np.float32), np.empty((bsz, n_items), dtype=np.float32)
-            s2_mu, s2_std = np.empty((bsz, n_items), dtype=np.float32), np.empty((bsz, n_items), dtype=np.float32)
+            s1_mu = np.empty((bsz, n_items), dtype=np.float32)
+            s1_std = np.empty((bsz, n_items), dtype=np.float32)
             hate = np.empty((bsz, n_items), dtype=np.float32)
             uf = np.array([self.oof_user_fold_map.get(int(u), -1) for u in user_ids], dtype=np.int64)
             for f in range(k):
-                mf = uf == f
-                if not np.any(mf):
+                idx = np.flatnonzero(uf == f)
+                if idx.size == 0:
                     continue
-                a, b, c, d, h = _fold_eval(h_t[torch.from_numpy(np.flatnonzero(mf))], f)
-                s1_mu[mf], s1_std[mf], s2_mu[mf], s2_std[mf], hate[mf] = a, b, c, d, h
-            unseen = uf < 0
-            if np.any(unseen):
-                u_t = h_t[torch.from_numpy(np.flatnonzero(unseen))]
-                cs = [_fold_eval(u_t, f) for f in range(k)]
-                s1_mu[unseen] = np.mean([x[0] for x in cs], axis=0)
-                s1_std[unseen] = np.sqrt(np.mean([x[1] ** 2 for x in cs], axis=0) + np.var([x[0] for x in cs], axis=0))
-                s2_mu[unseen] = np.mean([x[2] for x in cs], axis=0)
-                s2_std[unseen] = np.sqrt(np.mean([x[3] ** 2 for x in cs], axis=0) + np.var([x[2] for x in cs], axis=0))
-                hate[unseen] = np.mean([x[4] for x in cs], axis=0)
+                s1_mu[idx] = self.fold_eb_mu[f]
+                s1_std[idx] = self.fold_eb_se[f]
+                hate[idx] = self.fold_hate[f]
+                for s in range(0, idx.size, cs):
+                    sub = idx[s : s + cs]
+                    fm, fv = self._fold_s2_chunk(h_t[torch.from_numpy(sub)], e_t, f)
+                    s2_mu[sub], s2_std[sub] = fm, np.sqrt(fv).astype(np.float32)
+            unseen = np.flatnonzero(uf < 0)
+            if unseen.size > 0:
+                s1_mu[unseen], s1_std[unseen], hate[unseen] = p_s1_mu, p_s1_std, p_hate
+                for s in range(0, unseen.size, cs):
+                    sub = unseen[s : s + cs]
+                    s2_mu[sub], s2_std[sub] = self._pooled_s2_chunk(h_t[torch.from_numpy(sub)], e_t)
             return {"s1_mu": s1_mu, "s1_std": s1_std, "s2_mu": s2_mu, "s2_std": s2_std, "hate": hate}
 
-        cs = [_fold_eval(h_t, f) for f in range(k)]
-        return {
-            "s1_mu": np.mean([x[0] for x in cs], axis=0).astype(np.float32),
-            "s1_std": np.sqrt(np.mean([x[1] ** 2 for x in cs], axis=0) + np.var([x[0] for x in cs], axis=0)).astype(np.float32),
-            "s2_mu": np.mean([x[2] for x in cs], axis=0).astype(np.float32),
-            "s2_std": np.sqrt(np.mean([x[3] ** 2 for x in cs], axis=0) + np.var([x[2] for x in cs], axis=0)).astype(np.float32),
-            "hate": np.mean([x[4] for x in cs], axis=0).astype(np.float32),
-        }
+        for s in range(0, bsz, cs):
+            s2_mu[s : s + cs], s2_std[s : s + cs] = self._pooled_s2_chunk(h_t[s : s + cs], e_t)
+        return {"s1_mu": p_s1_mu, "s1_std": p_s1_std, "s2_mu": s2_mu, "s2_std": s2_std, "hate": p_hate}
 
     def predict_full_catalog_lcb(
         self,
@@ -956,13 +1044,22 @@ class BackboneNeuralResidualCritic:
         lambda_hate: float = 0.0,
         user_ids: Optional[Sequence[int]] = None,
         oof_mode: bool = False,
+        chunk_size: int = 1024,
     ) -> np.ndarray:
-        d = self.predict_full_catalog_decomposed(h_batch, user_ids=user_ids, oof_mode=oof_mode)
-        return (
-            (d["s1_mu"] - float(alpha_item) * d["s1_std"])
-            + float(gamma) * (d["s2_mu"] - float(alpha_res) * d["s2_std"])
-            - float(lambda_hate) * d["hate"]
-        ).astype(np.float32)
+        bsz, n_items = int(len(h_batch)), self.num_items
+        if bsz == 0:
+            return np.zeros((0, n_items), dtype=np.float32)
+        cs = max(1, int(chunk_size))
+        out = np.empty((bsz, n_items), dtype=np.float32)
+        for s in range(0, bsz, cs):
+            u_sub = user_ids[s : s + cs] if user_ids is not None else None
+            d = self.predict_full_catalog_decomposed(h_batch[s : s + cs], user_ids=u_sub, oof_mode=oof_mode, chunk_size=cs)
+            out[s : s + cs] = (
+                (d["s1_mu"] - float(alpha_item) * d["s1_std"])
+                + float(gamma) * (d["s2_mu"] - float(alpha_res) * d["s2_std"])
+                - float(lambda_hate) * d["hate"]
+            )
+        return out
 
 
 @torch.no_grad()
@@ -997,81 +1094,105 @@ def select_soft_awr_hyperparams_on_cal_val(
     is_ad = np.asarray(item_is_ad, dtype=np.int64)
     org_idx = np.flatnonzero(is_ad == 0)
     ad_idx = np.flatnonzero(is_ad == 1)
+    k_o = min(len(org_idx), max(top_k, top_k - target_ad_slots + 2))
+    k_a = min(len(ad_idx), max(target_ad_slots + 2, 4))
+    eff_gammas = (0.0,) if critic.p0_critic_gate.get("recommended_fallback_gamma0", False) else tuple(float(g) for g in gamma_grid)
+    betas_o = tuple(float(b) for b in beta_org_grid)
+    betas_a = tuple(float(b) for b in beta_ad_grid)
+    cfgs = [(g, bo, ba) for g in eff_gammas for bo in betas_o for ba in betas_a]
 
-    # Precompute frozen ref_model full-catalog logits & critic OOF decomposed predictions once!
-    def _precompute_split(u_ctxs: Mapping[int, Mapping[str, np.ndarray]], oof: bool) -> Tuple[List[int], np.ndarray, Dict[str, np.ndarray]]:
+    def _row_topk(scores: np.ndarray, k_top: int) -> Tuple[np.ndarray, np.ndarray]:
+        n_rows, n_cols = scores.shape
+        if k_top <= 0 or n_cols == 0:
+            return np.zeros((n_rows, 0), dtype=np.int64), np.zeros((n_rows, 0), dtype=np.float32)
+        if n_cols > k_top:
+            idx = np.argpartition(-scores, k_top - 1, axis=1)[:, :k_top]
+            vals = np.take_along_axis(scores, idx, axis=1)
+        else:
+            idx = np.broadcast_to(np.arange(n_cols, dtype=np.int64)[None, :], (n_rows, n_cols)).copy()
+            vals = scores
+        order = np.argsort(-vals, axis=1, kind="mergesort")
+        return np.take_along_axis(idx, order, axis=1), np.take_along_axis(vals, order, axis=1)
+
+    def _stream_decode_split(
+        u_ctxs: Mapping[int, Mapping[str, np.ndarray]], oof: bool, chunk_size: int = 1024
+    ) -> Dict[Tuple[float, float, float], Dict[int, List[int]]]:
+        """Stream users in float32 chunks (peak RAM < 0.5 GiB even at 27k x 7.5k)."""
+        recs_by_cfg: Dict[Tuple[float, float, float], Dict[int, List[int]]] = {c: {} for c in cfgs}
         users = sorted(int(u) for u in u_ctxs.keys())
-        h_map, _ = extract_backbone_user_hidden(ref_model, u_ctxs, device, user_features=user_features)
-        h_arr = np.stack([h_map[u] for u in users], axis=0) if users else np.zeros((0, ref_model.d_model), dtype=np.float32)
+        if not users:
+            return recs_by_cfg
+        ref_model.eval()
         all_e = ref_model.get_all_item_embeddings()
-        logits_chunks = []
-        for s in range(0, len(users), 256):
-            hb = torch.from_numpy(h_arr[s : s + 256]).to(device)
-            logits_chunks.append(ref_model.score_full_catalog(hb, all_item_embs=all_e).float().cpu().numpy())
-        logits_all = np.concatenate(logits_chunks, axis=0) if logits_chunks else np.zeros((0, ref_model.num_items), dtype=np.float32)
-        dec = critic.predict_full_catalog_decomposed(h_arr, user_ids=users, oof_mode=oof)
-        return users, logits_all, dec
+        use_uf = user_features is not None and ref_model.user_feat_dim > 0
+        cs = max(1, int(chunk_size))
+        for s in range(0, len(users), cs):
+            u_chunk = users[s : s + cs]
+            h_list, lg_list = [], []
+            for b0 in range(0, len(u_chunk), 256):
+                ub = u_chunk[b0 : b0 + 256]
+                it_t, fb_t, dt_t, rec_t, d2q_t, lens = collate_causal_contexts([u_ctxs[u] for u in ub], ref_model.max_seq_len, device)
+                uf_t = torch.from_numpy(np.stack([user_features[u] for u in ub], axis=0).astype(np.float32)).to(device) if use_uf else None
+                hb = ref_model.encode_user_hidden(it_t, fb_t, dt_t, rec_t, d2q_t, lens, user_features=uf_t, all_item_embs=all_e)
+                h_list.append(hb.detach().float().cpu().numpy())
+                lg_list.append(ref_model.score_full_catalog(hb, all_item_embs=all_e).float().cpu().numpy())
+            h_arr = np.concatenate(h_list, axis=0)
+            base_l = np.concatenate(lg_list, axis=0)
+            dec = critic.predict_full_catalog_decomposed(h_arr, user_ids=u_chunk, oof_mode=oof, chunk_size=cs)
+            s1_base = (dec["s1_mu"] - float(alpha_item) * dec["s1_std"]).astype(np.float32, copy=False)
+            s2_base = (dec["s2_mu"] - float(alpha_res) * dec["s2_std"]).astype(np.float32, copy=False)
+            lo = base_l[:, org_idx]
+            po = np.exp(lo - lo.max(axis=1, keepdims=True)); po /= np.maximum(po.sum(axis=1, keepdims=True), 1e-12)
+            la = base_l[:, ad_idx]
+            pa = np.exp(la - la.max(axis=1, keepdims=True)); pa /= np.maximum(pa.sum(axis=1, keepdims=True), 1e-12)
 
-    cal_users, cal_logits, cal_dec = _precompute_split(cal_contexts, oof=True)
-    val_users, val_logits, val_dec = _precompute_split(val_contexts, oof=False)
+            for gam in eff_gammas:
+                lcb = s1_base + float(gam) * s2_base
+                lcb_o = lcb[:, org_idx]
+                ao = lcb_o - np.sum(po * lcb_o, axis=1, keepdims=True)
+                lcb_a = lcb[:, ad_idx]
+                aa = lcb_a - np.sum(pa * lcb_a, axis=1, keepdims=True)
+                org_top = {bo: _row_topk(lo + (1.0 / max(bo, 1e-6)) * ao, k_o) for bo in betas_o}
+                ad_top = {ba: _row_topk(la + (1.0 / max(ba, 1e-6)) * aa, k_a) for ba in betas_a}
+                for bo in betas_o:
+                    oi, ov = org_top[bo]
+                    for ba in betas_a:
+                        ai, av = ad_top[ba]
+                        dst = recs_by_cfg[(gam, bo, ba)]
+                        for r, uid in enumerate(u_chunk):
+                            dst[uid] = _interleave_mix_slate(
+                                org_cands=[(int(org_idx[j]), float(sc)) for j, sc in zip(oi[r].tolist(), ov[r].tolist())],
+                                ad_cands=[(int(ad_idx[j]), float(sc)) for j, sc in zip(ai[r].tolist(), av[r].tolist())],
+                                top_k=int(top_k), target_ad_slots=int(target_ad_slots),
+                                ad_slot_min=min(1, int(target_ad_slots)), ad_slot_max=int(target_ad_slots),
+                                ad_slot_strategy=ad_slot_strategy,
+                            )
+        return recs_by_cfg
 
-    def _decode_from_scores(users: List[int], base_l: np.ndarray, lcb: np.ndarray, bo: float, ba: float) -> Dict[int, List[int]]:
-        recs: Dict[int, List[int]] = {}
-        k_o = min(len(org_idx), max(top_k, top_k - target_ad_slots + 2))
-        k_a = min(len(ad_idx), max(target_ad_slots + 2, 4))
-        for r, uid in enumerate(users):
-            lo = base_l[r, org_idx]
-            po = np.exp(lo - lo.max()); po /= max(po.sum(), 1e-12)
-            ao = lcb[r, org_idx] - float(np.sum(po * lcb[r, org_idx]))
-            so = lo + (1.0 / max(bo, 1e-6)) * ao
-            top_o = np.argpartition(-so, max(0, k_o - 1))[:k_o] if len(so) > k_o else np.arange(len(so))
-            top_o = top_o[np.argsort(-so[top_o], kind="mergesort")]
-
-            la = base_l[r, ad_idx]
-            pa = np.exp(la - la.max()); pa /= max(pa.sum(), 1e-12)
-            aa = lcb[r, ad_idx] - float(np.sum(pa * lcb[r, ad_idx]))
-            sa = la + (1.0 / max(ba, 1e-6)) * aa
-            top_a = np.argpartition(-sa, max(0, k_a - 1))[:k_a] if len(sa) > k_a else np.arange(len(sa))
-            top_a = top_a[np.argsort(-sa[top_a], kind="mergesort")]
-
-            recs[uid] = _interleave_mix_slate(
-                org_cands=[(int(org_idx[j]), float(so[j])) for j in top_o.tolist()],
-                ad_cands=[(int(ad_idx[j]), float(sa[j])) for j in top_a.tolist()],
-                top_k=int(top_k), target_ad_slots=int(target_ad_slots),
-                ad_slot_min=min(1, int(target_ad_slots)), ad_slot_max=int(target_ad_slots),
-                ad_slot_strategy=ad_slot_strategy,
-            )
-        return recs
-
-    eff_gammas = (0.0,) if critic.p0_critic_gate.get("recommended_fallback_gamma0", False) else tuple(gamma_grid)
+    cal_recs_all = _stream_decode_split(cal_contexts, oof=True)
+    val_recs_all = _stream_decode_split(val_contexts, oof=False)
     frontier: List[Dict[str, Any]] = []
     best_feas: Optional[Dict[str, Any]] = None
     best_fb: Optional[Dict[str, Any]] = None
 
-    for gam in eff_gammas:
-        cal_lcb = (cal_dec["s1_mu"] - alpha_item * cal_dec["s1_std"]) + float(gam) * (cal_dec["s2_mu"] - alpha_res * cal_dec["s2_std"])
-        val_lcb = (val_dec["s1_mu"] - alpha_item * val_dec["s1_std"]) + float(gam) * (val_dec["s2_mu"] - alpha_res * val_dec["s2_std"])
-        for bo in beta_org_grid:
-            for ba in beta_ad_grid:
-                cal_recs = _decode_from_scores(cal_users, cal_logits, cal_lcb, float(bo), float(ba))
-                val_recs = _decode_from_scores(val_users, val_logits, val_lcb, float(bo), float(ba))
-                cal_ope = evaluate_policy_unbiased_ope(
-                    cal_recs, cal_norm, test_df=None, direct_model=None,
-                    top_k=top_k, utility_weights=utility_weights, n_bootstrap=20, seed=seed, min_ess=1.0,
-                )
-                val_rk = compute_real_test_ranking_metrics(val_recs, val_df, k=top_k, n_bootstrap=20, seed=seed)
-                row = {
-                    "gamma": float(gam), "beta_org": float(bo), "beta_ad": float(ba),
-                    "cal_oof_snips": round(float(cal_ope["item_snips"]), 6),
-                    "cal_oof_ess": round(float(cal_ope["ess"]), 2),
-                    "val_ndcg_at_10": round(float(val_rk["ndcg_at_10"]), 6),
-                    "feasible_val_ndcg": bool(val_rk["ndcg_at_10"] >= float(val_ndcg_floor)),
-                }
-                frontier.append(row)
-                if row["feasible_val_ndcg"] and (best_feas is None or row["cal_oof_snips"] > best_feas["cal_oof_snips"]):
-                    best_feas = row
-                if best_fb is None or (row["val_ndcg_at_10"], row["cal_oof_snips"]) > (best_fb["val_ndcg_at_10"], best_fb["cal_oof_snips"]):
-                    best_fb = row
+    for gam, bo, ba in cfgs:
+        cal_ope = evaluate_policy_unbiased_ope(
+            cal_recs_all[(gam, bo, ba)], cal_norm, test_df=None, direct_model=None,
+            top_k=top_k, utility_weights=utility_weights, n_bootstrap=20, seed=seed, min_ess=1.0,
+        )
+        val_rk = compute_real_test_ranking_metrics(val_recs_all[(gam, bo, ba)], val_df, k=top_k, n_bootstrap=20, seed=seed)
+        row = {
+            "gamma": float(gam), "beta_org": float(bo), "beta_ad": float(ba),
+            "cal_oof_snips": round(float(cal_ope["item_snips"]), 6),
+            "cal_oof_ess": round(float(cal_ope["ess"]), 2),
+            "val_ndcg_at_10": round(float(val_rk["ndcg_at_10"]), 6),
+            "feasible_val_ndcg": bool(val_rk["ndcg_at_10"] >= float(val_ndcg_floor)),
+        }
+        frontier.append(row)
+        if row["feasible_val_ndcg"] and (best_feas is None or row["cal_oof_snips"] > best_feas["cal_oof_snips"]):
+            best_feas = row
+        if best_fb is None or (row["val_ndcg_at_10"], row["cal_oof_snips"]) > (best_fb["val_ndcg_at_10"], best_fb["cal_oof_snips"]):
+            best_fb = row
 
     selected = best_feas if best_feas is not None else best_fb
     assert selected is not None
@@ -1187,7 +1308,8 @@ class FullCatalogSoftAWRAligner:
 
                 h_ref_np = np.stack([ref_h_map[u] for u in u_chunk], axis=0)
                 lcb_np = critic.predict_full_catalog_lcb(
-                    h_ref_np, gamma=gamma, alpha_item=alpha_item, alpha_res=alpha_res, oof_mode=False
+                    h_ref_np, gamma=gamma, alpha_item=alpha_item, alpha_res=alpha_res,
+                    user_ids=u_chunk, oof_mode=True,
                 )
                 lcb_t = torch.from_numpy(lcb_np).to(self.device)
                 with torch.no_grad():
@@ -1272,5 +1394,6 @@ class FullCatalogSoftAWRAligner:
             "gamma": float(gamma), "beta_org": float(beta_org), "beta_ad_effective": float(eff_beta_ad),
             "branch_weights": {"org": float(w_org), "ad": float(w_ad), "norm_org": round(nw_org, 4), "norm_ad": round(nw_ad, 4)},
             "epochs_run": int(len(ep_logs)), "epoch_logs": ep_logs,
+            "critic_oof_mode": True,
             "zero_online_reranker": True, "proxy_simulator_used": False, "rand_ope_touched": False,
         }
