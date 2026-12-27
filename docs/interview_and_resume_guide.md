@@ -1,10 +1,10 @@
-# AutoGenRec-Evo：TikTok「Agentic Rec × Auto Research」简历与面试指南（`v0.1 → v2.1` 终局大收官版）
+# AutoGenRec-Evo：TikTok「Agentic Rec × Auto Research」简历与面试指南（`v0.1 → v2.2` 三大工业基准终局版）
 
-> **叙事基调（Staff 级科研闭环口径）**：绝不把“同源模拟器刷高分”包装成算法突破。本项目 **`v0.1 → v2.1`** 完整收束为一条无可挑剔的五幕闭环：**「① 主动证伪（v1.2 揭露仿真器 Goodhart，`ρ=-0.3167`）→ ② 闭式登顶（v1.3→v1.4.2 废除仿真器，闭式 KL-LCB 刷新无偏新高 `2.3637`）→ ③ 零重排端到端三连跃（v1.5 A-GEN+ `+20.1%` 零 NDCG 掉点 → v2.0 激进无护栏 Soft-AWR `+31.2%` `2.3117` → **v2.1 等容量 19.5M + Hate 护栏 `gamma=0.75` `PASSED_V20_E2E_BREAKTHROUGH`，`+18.45%`、`hate_snips=0.00000`、`Recall@10>SFT`、`4.0–4.4s` 单次前向 `17.4×` 快于 Trie**）→ ④ 双基准冷启动 SID 完胜（KuaiRand 边界诊断 → KuaiRec 2.0 3-Seed Cold-30% 击败 Random-ID `+34.0% WR / +39.3% NDCG` 与 Text-kNN `+12.4% / +10.7%`）→ ⑤ 硬核 CUDA Infra（`v1.5.2` 真卡 T4 `34.15×` AMP、`151.38×` GEMM、`37.11×` 显存直降，`v2.1` `OPEEvalContext` 4 组配对仅 `2.76s`）」**。
+> **叙事基调（Staff 级科研闭环口径）**：绝不把“同源模拟器刷高分”包装成算法突破。本项目 **`v0.1 → v2.2`** 完整形成 **KuaiRand-Pure（无偏混排+零重排端到端）× KuaiRec 2.0（99.6% 稠密冷启动）× Taobao-MM（20 万大词表多模态 CTR + 195× 压缩）三大工业基准完整闭环**：**「① 主动证伪 Goodhart（v1.2 `ρ=-0.3167`）→ ② 闭式无偏登顶（v1.4.2 `2.3637`）→ ③ 零重排端到端三连跃（v1.5 零掉点 `+20.1%` → v2.0 激进 `+31.2%` → v2.1 等容量 19.5M + Hate=0 `PASSED_V20_E2E_BREAKTHROUGH` `4.0–4.4s` 单次前向）→ ④ 三数据集 SID 尺度相变闭环（KuaiRand 7.5K 低熵表格证伪 → KuaiRec 2.0 3-Seed Cold-30% 击败 Random-ID `+34.0% WR/+39.3% NDCG` & Text-kNN `+12.4%/+10.7%` → **真实淘宝 Taobao-MM 200K 商品 `195.31×` 参数压缩 / `27.5×/55×` 显存压缩、All-Test `ΔAUC +0.0505 / ΔGAUC +0.0341`、Cold `ΔNDCG +42.2%`、保留 `~64.5%` Dense 上界增益**）→ ⑤ 硬核 CUDA Infra（`34.15×` AMP、`151.38×` GEMM、`37.11×` 显存直降、`<7 GB` 流式加载与 `~100×` 向量化 Bootstrap）」**。
 
 ---
 
-## 〇、通俗业务指标映射 & `v0.1 → v2.1` 全周期王牌数据总表（面试一分钟讲清！）
+## 〇、通俗业务指标映射 & `v0.1 → v2.2` 全周期王牌数据总表（面试一分钟讲清！）
 
 ### 0.1 学术 / OPE 指标 → 短视频与广告混排通俗业务含义映射
 | 项目指标 | 一句话大白话（对标字节 / TikTok 线上 KPI） | 为什么重要（面试反杀点） |
@@ -15,22 +15,24 @@
 | **`PermGain`** | **“把推荐列表随机打乱人选配对后，个性化匹配本身贡献了多少净收益”** | 证明增益来自真个性化（人-货匹配），而非热门爆款红利 |
 | **`AdRatio=0.200` / `ConsecAdViol=0` / `hate_snips`** | **“每 10 条严格只插 2 条广告、绝不连出两条广告、且用户点踩/不感兴趣率清零”** | 商业化与生态安全硬红线，保证高收益不是靠透支用户体验换来的 |
 | **KuaiRec 2.0 `WatchRatio@10`** | **“在 99.62% 全观测真值矩阵上，推给用户的新冷启动视频真实平均完播率”** | 彻底消除逆倾向采样方差，零样本冷启动好不好一测便知 |
+| **Taobao-MM `AUC / GAUC` & `195×` 压缩** | **“20 万真实电商商品里，少用 195 倍 Embedding 参数还能把新老品点击排序和冷启召回全面拉高”** | 验证大词表稀疏场景下离散 Semantic ID 对 Random-ID 的结构性替代价值 |
 
-### 0.2 `v0.1 → v2.1` 全周期演进王牌数据总表（100% 原始 JSON 核验，`eval_locked/` 零改动，`138/138 pytest`）
-| 演进阶段 | 核心突破与里程碑版本 | 王牌实测硬数据（全量 27,076u / 3-Seed） | 科研 / 工程核心定位 |
+### 0.2 `v0.1 → v2.2` 全周期演进王牌数据总表（100% 原始 JSON 核验，`eval_locked/` 零改动，`148/148 pytest`）
+| 演进阶段 | 核心突破与里程碑版本 | 王牌实测硬数据（27K / 3-Seed / 200K 大词表） | 科研 / 工程核心定位 |
 | :--- | :--- | :--- | :--- |
 | **底座与防作弊** | `v0.1 → v1.1` | 六层零泄漏 Harness、`eval_locked/` 0 改动、9/9 AST 逃逸拦截、SFT 显存 `-48%`、Scaling Law $R^2=0.9872$ | 生产级可复现底座（已主动降级同源仿真器分数） |
 | **主动证伪** | **`v1.2.0`** | 全 9 臂 Proxy vs 无偏 DR **`ρ = -0.3167`**；单仿真器 RL 代理 `3.33×` 但真实 `SNIPS -0.374 / NDCG -60.9%` | 揭露离线仿真器 Goodhart 代理过优化 |
 | **闭式登顶** | **`v1.3 → v1.4.2`** | 废除仿真器；闭式 KL-LCB 刷新无偏新高 **`item_dr=2.3637 (+37.6%)`**, `PermGain=+0.4664`, `strict_dm_free=True` | 证明无仿真器先序 `rand_cal` 直接对齐稳赢 SFT |
 | **零重排 E2E ①** | **`v1.5.0`** (`19.47M`) | 8:2 全 Trie Token-KL A-GEN+：**`+20.1%` DR (`2.0660`) 且 `Real NDCG@10=0.0341` 严格零掉点**、`Recall/HR > SFT` | 首次实现零在线重排开销且相关性零损失 |
-| **冷启动双基准** | **`v1.5.1`** (KuaiRec 2.0) | 融合 12 列静态属性：`unique_emb=1.0000`、碰撞 **`0.65%–0.75%`**；**Cold-30% 3/3 胜 Random-ID (`+34.0% WR/+39.3% NDCG`) & Text-kNN (`+12.4%/+10.7%`)** | KuaiRand 边界诊断 → KuaiRec 2.0 3-Seed 全面反杀 |
+| **稠密冷启基准** | **`v1.5.1`** (KuaiRec 2.0) | 融合 12 列静态属性：`unique_emb=1.0000`、碰撞 **`0.65%–0.75%`**；**Cold-30% 3/3 胜 Random-ID (`+34.0% WR/+39.3% NDCG`) & Text-kNN (`+12.4%/+10.7%`)** | KuaiRand 边界诊断 → KuaiRec 2.0 3-Seed 全面反杀 |
 | **CUDA 极限提速** | **`v1.5.2`** (T4 真卡) | **`34.15×`** A-GEN+ AMP、**`151.38×`** GEMM、**`37.11×`** 显存直降 (`4,508.7→121.5 MB`)、**`7.34×`** 融合 Beam-128 | 0 NaN / 0 OOM 彻底击穿消费级显存墙 |
 | **零重排 E2E ②** | **`v2.0.0`** (`4.31M`) | 单次前向全库 Soft-AWR：**`item_dr=2.3117 (+31.2%)`、`item_snips=2.5600 (+25.4%)` 双 CI 严格 `>0`**（激进无 Hate 护栏极值） | 展示单次前向端到端效用上限，诚实定位容量边界 |
-| **终局全线通关** | **`v2.1.0`** (`19.5M` L4) | **`PASSED_V20_E2E_BREAKTHROUGH`**：`gamma=0.75, λ_hate=100`, **`item_dr=1.9715 (+18.45%)`**, **`hate_snips=0.00000`**, **`Recall@10>SFT`**, **`4.0–4.4s` (`17.4×`)** | **等容量 + 全套线上护栏 + 极速单次前向终局收官** |
+| **等容量双护栏** | **`v2.1.0`** (`19.5M` L4) | **`PASSED_V20_E2E_BREAKTHROUGH`**：`gamma=0.75, λ_hate=100`, **`item_dr=1.9715 (+18.45%)`**, **`hate_snips=0.00000`**, **`Recall@10>SFT`**, **`4.0–4.4s` (`17.4×`)** | **等容量 + 全套线上护栏 + 极速单次前向终局收官** |
+| **20万大词表缩放** | **`v2.2.0`** (Taobao-MM) | 20 万商品 **`195.31×`** 参数 / **`27.5×/55×`** 显存压缩、碰撞 `1.66%`；All-Test **`ΔAUC +0.0505 / ΔGAUC +0.0341`**、Cold **`ΔNDCG +42.2%`**、保留 **`~64.5%`** Dense 增益 | **三大工业基准完整闭环，实证大词表 SID 压缩与冷启统治力** |
 
 ---
 
-## 一、核心科研发现与工程实证复盘（100% 原始 JSON 核验，`eval_locked/` 零改动，`138/138 pytest`）
+## 一、核心科研发现与工程实证复盘（100% 原始 JSON 核验，`eval_locked/` 零改动，`148/148 pytest`）
 
 ### 1.1 终局第一卖点：`v1.2 → v2.1` 从证伪 Goodhart 到零在线重排端到端三连跃（`27,076` 全量用户 × `593,030` `rand_ope` 行）
 1. **第一幕 — 发现问题（v1.2 强证实 Goodhart 代理过优化）**：在 KuaiRand-Pure 稀缺的均匀随机曝光子集 `rand_ope`（`593,030` 行）上构建只读独立 `eval_ope/`，实测全 9 臂 Proxy vs 无偏 DR/SNIPS Spearman = **`-0.3167`**、Proxy vs Real `NDCG@10` = **`-0.3833`**；单模拟器无约束 GRPO 将代理效用推高 `3.33×`（`9.97 → 33.21`），却让真实无偏 `item_snips` 显著暴跌 **`-0.3742 [-0.700, -0.095]`**、真实 `NDCG@10` 崩跌 **`-60.9%`**；即便引入 K=5 悲观集成 `lcb_beta1.0`（相对同集成均值显著提升 **`ΔDR +0.1434 [+0.003, +0.286]`**）与等预算 35 布局 `learned_dynamic_slot`（**`ΔDR +0.2417 [+0.020, +0.499]`**），所有离线仿真器 RL 臂的绝对无偏效用（`1.24~1.59`）仍全部弱于纯 `sft`（`1.6965`）。
@@ -42,15 +44,14 @@
    - **v1.5 A-GEN+（`19.47M`，零掉点无偏标杆）**：8:2 ORG/AD 分支权重 + 全 Trie Token-KL 跑满 4 Ep，单次 Trie Beam 解码拿下 **`item_dr = 2.0660 (+20.1%, [+0.106, +0.599])`、`strict_dm_free=True`**，且 **`Real NDCG@10=0.0341` 严格零掉点**、`Recall/HR` 双反超 SFT。
    - **v2.0 激进无护栏极值（`4.31M` 轻量单次前向）**：P0 因果滚动去偏 SFT + P1 Hybrid Dense-SID（`PermGain=+0.3180` 登顶）+ P2 全库 Soft-AWR，零在线重排拿下 **`item_dr = 2.3117 (+31.2%, [+0.234, +0.893])`、`item_snips = 2.5600 (+25.4%, 双 95% CI 首次严格 >0)`、`strict_dm_free=True`**（DR `play_time +29.2%`、`ecpm +50.1%`），同时诚实定位 4.31M 容量差导致的 `NDCG@10=0.0312`、`gamma=0.0` 退化与 `hate_snips=0.00333` 边界。
    - **v2.1 等容量 19.5M + Hate 护栏终局通关（`PASSED_V20_E2E_BREAKTHROUGH`，L4 `4.70 CU`）**：将 `V20UnifiedGenRec` 扩容至 `19.68M/20.10M`（7L `d=384`, 12ep）与 SFT (`19.46M`) 严格等容量对齐，验证集 `val_ndcg` 双胜 SFT（**`+4.69% / +4.11%`**, 告警清零），Critic 5-Fold OOF 残差信号暴涨 **`+53%`**（`ΔR²=+0.02592`）；160 点双约束 Pareto 找到 `17` 个双可行解并解锁 **`gamma=0.75, λ_hate=100.0`**。单次前向解码全量 `27,076` 用户仅 **`4.0–4.4s`（`17.4×` 快于 Trie Beam-24 `76.24s`）**，拿下 **`item_dr = 1.9715 (+18.45%, [+0.066, +0.552])`、`pos_dr +22.07%`、`strict_dm_free=True`**、**`hate_snips = 0.00000`（-100%）**、DR `hate -42.6%`、4 项 DR 子指标全胜 SFT，且 **`Recall@10 = 0.0446 > SFT 0.0442`**、`Real NDCG@10 = 0.0335` 与 SFT (`0.0343`) 统计打平！`v2.0` 与 `v2.1` 联手刻画了工业界可调控的「效用–相关性–负反馈」三维 Pareto 运营前沿。
-4. **第四幕（双基准闭环王牌！）— KuaiRand-Pure 诚实负结论边界诊断 → 转战 KuaiRec 2.0 3-Seed Cold-30% 全面击败 Random-ID 与 Text-kNN（v1.3 → v1.5.1）**：
-   - **先证伪低熵表格边界（v1.3 → v1.5.0）**：在 KuaiRand-Pure 30% 零泄漏冷启动上先用 3-Seed 诚实证伪脱敏 14D SID（3/3 负于 Random-ID, `ΔDR=-0.2906±0.2358`, 碰撞 `27.72%`），再于 v1.4.2 证明 41D 对称表格元数据存在 `50.93%` 信息论碰撞下界并果断转战真实 **KuaiRec 2.0**（官方 Zenodo `18164998`, `1,411×3,327` **`99.62%` 全观测稠密矩阵**，零 OPE 方差）；v1.5.0 首次实测即精准剥离纯中文文本 `8.60%` 原始重名硬下界（RQ-VAE 净碰撞仅 `0.40%`）。
-   - **融合静态元数据打破碰撞下界、3-Seed 全面胜出（v1.5.1）**：在冻结 `BAAI/bge-small-zh-v1.5`（`text_cosine_share=96.15%`）上融合 12 列零交互静态物品元数据（`meta_weight=0.20`, `interaction_data_touched=False`），将 `unique_emb` 从 `0.9140` 推至 **`1.0000`（`10,728/10,728`）**，4L Sinkhorn LETTER RQ-VAE 3/3 保持 **`100%` 四层码本满载利用**，原始碰撞率骤降 `12.8×` 至 **`0.65%–0.75%`**（`cold_leaked=0`, `small_overlap=0`, 双臂对称启用 `Trie renorm=True`）。在 `seeds=[42, 1024, 2025]`（`N=1,411` 用户，仅耗 `~0.40 CU`）上，**`text_semantic_4l_sid` 实现 3/3 全显著横扫**：
-     - **Cold-30%（`998` 严格零样本冷品）**：`WatchRatio@10 = 1.1332 ± 0.0750`、`Graded NDCG@10 = 0.3178 ± 0.0141`，**3/3 显著击败 `random_id_ablation`（`+0.2876 / +34.0% WR`、`+0.0896 / +39.3% NDCG`）**、**强语义近邻 `text_knn`（`+0.1248 / +12.4% WR`、`+0.0307 / +10.7% NDCG`）** 与 `uniform_random`（`+29.1% / +32.7%`）；
-     - **Warm-70%（`2,329` 热品）与 Full Small (`3,327`)**：同样 3/3 显著全胜 `random_id_ablation`（Warm `+32.3% WR / +38.3% NDCG`）与 `text_knn`（Warm `+21.5% / +18.2%`），完整实证了「高熵多模态语义 + 低碰撞层级码本 + 序列协同泛化」产生冷启动净收益的充要条件！
+4. **第四幕（三大工业基准 SID 尺度相变闭环！）— KuaiRand 7.5K 证伪 → KuaiRec 2.0 3-Seed 冷启全胜 → 真实淘宝 `Taobao-MM` 20 万大词表 `195×` 压缩与全切片大胜（v1.3 → v2.2）**：
+   - **① 小词表脱敏表格证伪（KuaiRand-Pure 7.5K, v1.3–v1.4.2）**：在无文本/视觉的 7.5K 小库上，30% 零泄漏冷启 14D/41D 表格 SID 因低熵碰撞高达 `27.7%→50.9%`，3/3 负于零碰撞 Random-ID，精准划出“小词表+低熵表格不适用 SID”的边界。
+   - **② 稠密全观测中文冷启反杀（KuaiRec 2.0 10.7K, v1.5.1）**：转战 `99.62%` 全观测矩阵并融合 `BAAI/bge-small-zh-v1.5` + 12 列零交互静态属性后，`unique_emb=1.0000`、碰撞压至 **`0.65%–0.75%`**，**Cold-30% 3/3 显著击败 Random-ID (`+34.0% WR / +39.3% NDCG`) 与 Text-kNN (`+12.4% / +10.7%`)**，Warm-70% 同步 3/3 全胜（`~0.40 CU`）。
+   - **③ 20 万大词表真实电商缩放实证（`Taobao-MM` 200K, v2.2.0）**：在 `200,000` 真实淘宝商品（`170K` Train + `30K` Zero-Shot Cold, `5.9 GB < 7 GB`, `zero_test_leakage=True`, SCL 覆盖 `99.998%`）上，4L Sinkhorn RQ-VAE 达成 **`100%` 码本满载**与 **`1.6565%`** 碰撞率，实现 **`195.31×` 参数压缩**（`12.80M → 65.5K`）与 **`27.50× / 55.01×` 显存压缩**（`48.83 / 97.69 MB → 1.776 MB`）；因 Random-ID（`10.93M` 参数）在大词表稀疏交互下严重过拟合（Test `LogLoss=0.9711`, Cold `AUC=0.4970`），**`4L-SID`（仅 `115.3K` 可训练参数）在全切片碾压 Random-ID**：All-Test **`ΔAUC +0.0505 / ΔGAUC +0.0341 / ΔLogLoss -0.5807 / ΔNDCG@10 +0.0127`**，Zero-Shot Cold **`ΔAUC +0.0487 / ΔGAUC +0.0228 / ΔRecall@10 +35.9% / ΔNDCG@10 +42.2%`**，以 `1.776 MB` 保留 **`~64.5%`** 连续 Dense 上界 AUC 增益（**`81.1%/81.8%`** 冷启 Recall/NDCG 增益），仅耗 **`0.90 CU`**！
 
-### 1.2 第二卖点：生产级防泄漏 / 跨模型审计 / 真卡 CUDA `34×–151×` GPU Infra 工程底座（硬核可复现）
-- **六层零作弊 Harness**：外部 `v0.1-p0` Git 锚点 + SHA256 只读 `eval_locked/`（全程 `0` 字节改动）+ 双层 `config_overrides` 白名单 + 加固 AST 安全沙箱（**9/9 红队逃逸拦截**）+ 反事实测试标签/交互篡改零泄漏（`0.000e+00`）+ 四轮独立跨模型审计全部 0 Blocker PASS（v1.3/v1.4/v1.5/v2.0，`0` 密钥泄漏、**`138/138 pytest` 全绿**）。
-- **真卡 CUDA `34×–151×` 无损加速与算力 ROI 纪律（`v1.5.2 → v2.1`）**：Tesla T4 (`sm_75`) 真卡验证 **D1 A-GEN+ AMP `34.15×`**、**D2 GEMM `151.38×`**、**D3 `forward_split_prefix` 显存直降 `37.11×` (`4,508.7→121.5 MB`)**、融合 Beam-128 **`7.34×`**；v2.0 流式分块压 CPU RAM `~50×`（`43.6→0.723 GiB`）；**v2.1 L4 上单次前向全库解码 27K 用户仅 `4.0–4.4s`（`17.4×` 快于 Trie），`OPEEvalContext` 将 4 组 200-Bootstrap 配对压至 `2.76s` (`0.69s/组`)**，以 `4.70 CU` 跑完 4.6× 参数 × 4× Pareto 网格（`0 NaN / 0 OOM`，结余 **`827.72 CU`**, `0.00/hr`）。
+### 1.2 第二卖点：生产级防泄漏 / 五轮跨模型审计 / 真卡 CUDA `34×–151×` GPU Infra 工程底座（硬核可复现）
+- **六层零作弊 Harness**：外部 `v0.1-p0` Git 锚点 + SHA256 只读 `eval_locked/`（全程 `0` 字节改动）+ 双层 `config_overrides` 白名单 + 加固 AST 安全沙箱（**9/9 红队逃逸拦截**）+ 反事实测试标签/交互篡改零泄漏（`0.000e+00`）+ 五轮独立跨模型审计全部 0 Blocker PASS（v1.3/v1.4/v1.5/v2.0/v2.2，`0` 密钥泄漏、**`148/148 pytest` 全绿**）。
+- **真卡 CUDA `34×–151×` 无损加速与 `<7 GB` 流式工程纪律（`v1.5.2 → v2.2`）**：Tesla T4 真卡实证 **D1 A-GEN+ AMP `34.15×`**、**D2 GEMM `151.38×`**、**D3 `forward_split_prefix` 显存直降 `37.11×` (`4,508.7→121.5 MB`)**、融合 Beam-128 **`7.34×`**；v2.0 流式分块压 CPU RAM `~50×`（`43.6→0.723 GiB`）；v2.1 L4 单次前向解码 27K 仅 **`4.0–4.4s`（`17.4×` 快于 Trie）**、`OPEEvalContext` 4 组配对 `2.76s`；v2.2 PyArrow `<7 GB` 分块流式加载压 RAM 至 `3.08 GiB`、`~100×` 向量化 Bootstrap 让 200K 实测仅耗 **`20m 30s / 0.90 CU`**（账户结余 **`810.60 CU`**, `0.00/hr`）。
 - **可站住的离线优化与缩放规律**：v0.6 `item_level + fatigue_aware` 3-Seed 配对相对 `slate_level` 代理效用 `+1.70 ± 0.57`（`3/3` 全胜）；v1.0 Pillar D 12 模型 SFT **Loss 幂律 $R^2 = 0.9872$**、冷启动 `NDCG@10 +231%`（同时发现纯 SFT Loss 与 Proxy 效用解耦）。
 
 ### 1.3 主动降级为「工程 / 显存 / 延迟附注」的历史项（严禁夸大为算法主涨幅）
@@ -61,29 +62,31 @@
 
 ---
 
-## 二、简历 STAR 写法模板（中英双版，`v0.1 → v2.1` 终局大收官口径）
+## 二、简历 STAR 写法模板（中英双版，`v0.1 → v2.2` 三大工业基准终局口径）
 
 ### 中文版（投递字节跳动 / TikTok 搜广推算法实习）
-**AutoGenRec-Evo (`v0.1 → v2.1`)：短视频与广告混排的无仿真器端到端对齐、双基准冷启动语义 ID 与 `34×–151×` CUDA 推理系统**
-- **Situation & Task**：针对短视频推荐+广告混排中离线仿真器 **Goodhart 代理过优化**、在线重排高延迟与相关性折损、冷启动 Semantic ID 收益边界不清及生成式推理显存爆炸等核心痛点，在真实 **KuaiRand-Pure**（`27,076` 用户、`59.3` 万行 `rand_cal` + `59.3` 万行 `rand_ope` 均匀随机日志）与 **KuaiRec 2.0**（`99.62%` 全观测稠密矩阵 + 真实中文字幕）上构建全周期可复现平台。
+**AutoGenRec-Evo (`v0.1 → v2.2`)：三大工业基准下的无仿真器端到端混排、20 万大词表语义 ID 与 `34×–151×` CUDA 系统**
+- **Situation & Task**：针对短视频与电商推荐中离线仿真器 **Goodhart 代理过优化**、在线重排高延迟与相关性折损、冷启动及大词表 Semantic ID 收益边界不清与显存爆炸等核心痛点，在 **KuaiRand-Pure**（`27,076` 用户、`118.6` 万均匀随机曝光）、**KuaiRec 2.0**（`99.62%` 全观测稠密矩阵）与 **真实淘宝 `Taobao-MM`**（`200,000` 商品多模态 CTR）三大工业基准上构建完整科研与工程平台。
 - **Action**：
-  1. **证伪 Goodhart（v1.2）→ 闭式登顶（v1.4.2）→ 零重排端到端三连跃（v1.5 → v2.0 → v2.1）**：在只读 `eval_ope/` 建成 IPS/SNIPS/pos-DR + **5-Fold OOF-EB HistGBDT DR** 与无 DM 门禁；废除有偏仿真器后，先以 8:2 全 Trie Token-KL A-GEN+ 内化无偏收益（v1.5），再迭代至 **等容量 `19.5M` 因果滚动去偏 SFT + Hybrid Dense-SID + 双约束 160 点 Hate-Guardrail Pareto 全库 Soft-AWR**（v2.0→v2.1），零在线重排单次前向完成混排生成。
-  2. **双基准冷启动 SID 边界诊断与 KuaiRec 2.0 3-Seed 反杀（v1.3→v1.5.1）**：证伪 KuaiRand-Pure 低熵表格碰撞下界（`27.7%→50.9%`）后转战 **KuaiRec 2.0**，融合冻结 `BAAI/bge-small-zh-v1.5` 与 12 列零交互静态物品元数据（`meta_weight=0.20`, `cold_leaked=0`）驱动 4L Sinkhorn LETTER RQ-VAE，在 `99.62%` 全观测矩阵完成 3-Seed（`42/1024/2025`）零 OPE 方差评测。
-  3. **真卡 CUDA `34×–151×` 无损加速与六层零作弊 Harness**：落地 T4 FP16 AMP、`forward_split_prefix`、融合 Prefill+Beam-128、GEMM 布局与 **`OPEEvalContext` 缓存**；以 `v0.1-p0` Git 锚点 + 只读 `eval_locked/`（`0` 改动）+ 9/9 AST 沙箱 + 四轮跨模型审计 0 Blocker PASS（**`138/138 pytest`**）严守零泄漏。
-- **Result**（KuaiRand-Pure `27,076` 全量用户 + KuaiRec 2.0 3-Seed + L4/T4 真卡实测，`eval_locked/` 零改动）：
-  - **王牌成果 1 — 零在线重排端到端三维 Pareto 通关（KuaiRand-Pure `v1.5 → v2.1`）**：彻底扭转 v1.2 Goodhart（`ρ=-0.3167`），闭式重排最高达 `2.3637 (+37.6%)`；零重排端到端在 **`v1.5`** 拿下 `+20.1%` DR 且 `NDCG@10=0.0341` 零掉点，**`v2.0`** 激进无护栏冲至 **`item_dr=2.3117 (+31.2%)`、`item_snips=2.5600` 双 CI `>0`**，**`v2.1` 等容量 19.5M + Hate 护栏正式达成 `PASSED_V20_E2E_BREAKTHROUGH`**（`gamma=0.75, λ_hate=100`）：**`item_dr=1.9715 (+18.45%, strict_dm_free=True)`、`hate_snips=0.00000` (-100%)、DR `hate -42.6%`、`Recall@10 > SFT`**、全量 27K 单次前向解码仅 **`4.0–4.4s`（`17.4×` 快于 Trie）**！
-  - **王牌成果 2 — KuaiRec 2.0 3-Seed Cold-30% 全面胜出 & 真卡 CUDA `34×–151×` Infra**：KuaiRec 2.0 实现 `unique_emb=1.0000`、碰撞 **`0.65%–0.75%`**，**Cold-30%** 3/3 显著击败 **Random-ID (`+34.0% WR / +39.3% NDCG`)** 与 **Text-kNN (`+12.4% / +10.7%`)**；T4 真卡验证 **`34.15×` A-GEN+ AMP、`151.38×` GEMM、`37.11×` 显存直降 (`4,508.7→121.5 MB`)**，L4 `OPEEvalContext` 将 4 组 200-Bootstrap 配对压至 **`2.76s` (`0.69s/组`)**，全程 `0 NaN / 0 OOM`。
+  1. **KuaiRand-Pure 无偏混排与零重排端到端三连跃（v1.2 → v2.1）**：在只读 `eval_ope/` 建成 IPS/SNIPS/pos-DR + 5-Fold HistGBDT DR 与无 DM 门禁；揭露仿真器 Goodhart（`ρ=-0.3167`）后废除仿真器，闭式 KL-LCB 达 `2.3637`，继而演进至 8:2 全 Trie Token-KL A-GEN+（v1.5）与 **等容量 `19.5M` 因果滚动去偏 SFT + Hybrid Dense-SID + 160 点双约束 Hate-Guardrail 全库 Soft-AWR**（v2.0→v2.1），零在线重排单次前向完成混排生成。
+  2. **三数据集 Semantic-ID 尺度相变与 20 万大词表多模态缩放（v1.3 → v2.2）**：在 KuaiRand 7.5K 低熵表格证伪边界后，于 **KuaiRec 2.0** 融合中文 `bge-small-zh-v1.5` 与 12 列零交互静态属性完成 3-Seed 全观测冷启验证；再在 **淘宝 `Taobao-MM`** 实现 `<7 GB` PyArrow 分块流式加载与 200K 商品 4L Sinkhorn RQ-VAE + 同骨干 DIN 三臂公平评测（`zero_test_leakage=True`, `~100×` 向量化 Bootstrap）。
+  3. **真卡 CUDA `34×–151×` 无损加速与六层零作弊 Harness**：落地 T4 FP16 AMP、`forward_split_prefix`、GEMM 布局与 `OPEEvalContext` 缓存；以 `v0.1-p0` Git 锚点 + 只读 `eval_locked/`（`0` 改动）+ 9/9 AST 沙箱 + 五轮跨模型独立审计 0 Blocker PASS（**`148/148 pytest`**）严守零泄漏。
+- **Result**（三大真实工业基准实测，`eval_locked/` 零改动，`0 NaN / 0 OOM`）：
+  - **基准 1（KuaiRand-Pure 无偏混排 + 零重排端到端）**：零重排端到端在 `v1.5` 拿下 `+20.1%` DR 且 `NDCG@10=0.0341` 零掉点，`v2.0` 激进极值冲至 **`item_dr=2.3117 (+31.2%)`** 双 CI `>0`，**`v2.1` 等容量 19.5M + Hate 护栏达 `PASSED_V20_E2E_BREAKTHROUGH`**（`gamma=0.75, λ_hate=100`）：**`item_dr=1.9715 (+18.45%, strict_dm_free=True)`、`hate_snips=0.00000`、`Recall@10 > SFT`**、27K 单次前向仅 **`4.0–4.4s`（`17.4×` 快于 Trie）**。
+  - **基准 2（KuaiRec 2.0 `99.62%` 稠密冷启动）**：`unique_emb=1.0000`、碰撞 **`0.65%–0.75%`**，**Cold-30%** 3-Seed 全显著击败 **Random-ID (`+34.0% WR / +39.3% NDCG`)** 与 **Text-kNN (`+12.4% / +10.7%`)**。
+  - **基准 3（真实淘宝 `Taobao-MM` 20 万大词表 + CUDA Infra）**：200K 商品实现 **`195.31×` Embedding 参数压缩**与 **`27.5×/55×` 显存压缩**（`1.78 MB`）、4L 码本 `100%` 利用、碰撞 `1.66%`；All-Test **`ΔAUC +0.0505 / ΔGAUC +0.0341 / ΔLogLoss -0.5807`**、Zero-Shot Cold **`ΔAUC +0.0487 / ΔRecall@10 +35.9% / ΔNDCG@10 +42.2%`**，保留 **`~64.5%`** Dense AUC 上界增益（**`81.1%`** 冷启 Recall 增益）；T4 真卡验证 **`34.15×` AMP、`151.38×` GEMM、`37.11×` 显存直降**。
 
 ### English Version (TikTok — Agentic Rec × Auto Research Intern)
-**AutoGenRec-Evo (`v0.1 → v2.1`): Zero-Reranker End-to-End Unbiased Generative Alignment, Dual-Benchmark Cold-Start SID & `34×–151×` CUDA Inference System**
-- **S/T**: Tackled simulator Goodhart over-optimization, online reranking latency/relevance trade-offs, cold-start Semantic-ID boundaries, and generative VRAM bottlenecks across real **KuaiRand-Pure** (`27,076` users, `593K` `rand_cal` + `593K` `rand_ope`) and **KuaiRec 2.0** (`99.62%` dense matrix + Chinese captions).
+**AutoGenRec-Evo (`v0.1 → v2.2`): Triple-Benchmark Simulator-Free Generative Alignment, 200K Multimodal Semantic-ID Scaling & `34×–151×` CUDA System**
+- **S/T**: Tackled simulator Goodhart over-optimization, online reranking latency/relevance trade-offs, cold-start & large-catalog Semantic-ID scaling boundaries, and VRAM bottlenecks across three industrial benchmarks: **KuaiRand-Pure** (`27,076` users, `1.19M` uniform-random logs), **KuaiRec 2.0** (`99.62%` dense matrix), and real **Taobao-MM** (`200,000` multimodal e-commerce items).
 - **Action**:
-  1. **Falsified Goodhart (v1.2) → Zero-Reranker E2E Evolution (v1.5 → v2.0 → v2.1)**: Built read-only `eval_ope/` (IPS/SNIPS/pos-DR/5-Fold HistGBDT DR + `strict_dm_free_gain_passed`). Abolished biased simulators; evolved from 8:2 full-Trie Token-KL A-GEN+ (v1.5) to **equal-capacity `19.5M` causal rolling debiased SFT + Hybrid Dense-SID + dual-constrained 160-point Hate-Guardrail Pareto Soft-AWR** (v2.0→v2.1) for single-pass mixed-ranking without any online reranker.
-  2. **Dual-Benchmark Cold-Start SID Turnaround (v1.3→v1.5.1)**: Falsified KuaiRand-Pure tabular SID (`27.7%→50.9%` collision), pivoted to **KuaiRec 2.0**, and fused frozen `BAAI/bge-small-zh-v1.5` with 12 zero-interaction static attributes (`meta_weight=0.20`, `cold_leaked=0`) into 4L Sinkhorn LETTER RQ-VAE across 3 seeds (`42/1024/2025`).
-  3. **Real-GPU `34×–151×` CUDA Speedups & Zero-Leakage Harness**: Shipped T4 FP16 AMP, `forward_split_prefix`, fused Prefill+Beam-128, GEMM layout, streaming chunked Pareto (`43.6→0.723 GiB` RAM), and **`OPEEvalContext` caching**; enforced `v0.1-p0` Git anchor, read-only `eval_locked/` (0 diff), 9/9 AST sandbox, and 4 cross-model audits (**`138/138 pytest`**).
-- **Result** (Real KuaiRand-Pure `N=27,076` + KuaiRec 2.0 3-Seed + L4/T4 CUDA, 0 edits to `eval_locked/`):
-  - **Flagship 1 — Zero-Reranker E2E 3D Pareto Frontier (`v1.5 → v2.1`)**: Overturned v1.2 Goodhart (`ρ=-0.3167`) with closed-form peak `2.3637 (+37.6%)`; zero-reranker E2E achieved `+20.1%` DR / zero NDCG drop (`v1.5`), aggressive unguarded peak `item_dr=2.3117 (+31.2%)` & `item_snips=2.5600` with both 95% CIs > 0 (`v2.0`), and **`PASSED_V20_E2E_BREAKTHROUGH` (`v2.1`, equal-cap `19.5M`, `gamma=0.75, λ_hate=100`)**: **`item_dr=1.9715 (+18.45%, strict_dm_free=True)`, `hate_snips=0.00000` (-100%), DR `hate -42.6%`, `Recall@10 > SFT`, and `4.0–4.4s` single-pass decode (`17.4×` faster than Trie)** in `4.70 CU`.
-  - **Flagship 2 — KuaiRec 2.0 3-Seed Cold-30% Sweep & `34×–151×` CUDA Infra**: Achieved `unique_emb=1.0000` and `0.65%–0.75%` collision, beating **Random-ID (`+34.0% WR / +39.3% NDCG`, 3/3 sig)** and **Text-kNN (`+12.4% / +10.7%`, 3/3 sig)**. Real T4 CUDA verified **`34.15×` A-GEN+ AMP, `151.38×` GEMM, `37.11×` VRAM cut (`4,508.7→121.5 MB`)**, while L4 `OPEEvalContext` ran 4 paired 200-bootstraps in **`2.76s` (`0.69s` each)** with `0 NaN / 0 OOM`.
+  1. **KuaiRand-Pure Unbiased Alignment & Zero-Reranker E2E (`v1.2 → v2.1`)**: Built read-only `eval_ope/` (IPS/SNIPS/pos-DR/5-Fold HistGBDT DR + `strict_dm_free`). Falsified Goodhart (`ρ=-0.3167`), abolished simulators (closed-form peak `2.3637`), and evolved from 8:2 full-Trie Token-KL A-GEN+ (`v1.5`) to **equal-cap `19.5M` causal rolling debiased SFT + Hybrid Dense-SID + dual-constrained Hate-Guardrail Soft-AWR** (`v2.0→v2.1`).
+  2. **Triple-Benchmark SID Phase-Transition & 200K Taobao-MM Scaling (`v1.3 → v2.2`)**: Falsified low-entropy 7.5K tabular SID on KuaiRand, swept 3-seed zero-variance Cold-30% on **KuaiRec 2.0** (`bge-small-zh-v1.5` + 12 static attributes), then built `<7 GB` streaming PyArrow loader + 200K 4L Sinkhorn RQ-VAE + shared DIN 3-arm CTR benchmark on **Taobao-MM** (`zero_test_leakage=True`, `~100×` vectorized bootstrap).
+  3. **Real-GPU `34×–151×` CUDA Infra & Zero-Leakage Harness**: Shipped T4 FP16 AMP, `forward_split_prefix`, GEMM layout, and `OPEEvalContext`; enforced `v0.1-p0` Git anchor, read-only `eval_locked/` (0 diff), 9/9 AST sandbox, and 5 cross-model audits (**`148/148 pytest`**).
+- **Result** (3 Real Industrial Benchmarks, 0 edits to `eval_locked/`, `0 NaN / 0 OOM`):
+  - **Benchmark 1 (KuaiRand-Pure E2E)**: Zero-reranker E2E delivered `+20.1%` DR / zero NDCG drop (`v1.5`), aggressive peak `item_dr=2.3117 (+31.2%)` with both DR/SNIPS CIs > 0 (`v2.0`), and **`PASSED_V20_E2E_BREAKTHROUGH` (`v2.1`, 19.5M, `gamma=0.75, λ_hate=100`)**: **`item_dr=1.9715 (+18.45%, strict_dm_free=True)`, `hate_snips=0.00000`, `Recall@10 > SFT`, and `4.0–4.4s` single-pass decode (`17.4×` faster than Trie)**.
+  - **Benchmark 2 (KuaiRec 2.0 Dense Cold-Start)**: `unique_emb=1.0000`, `0.65%–0.75%` collision; **Cold-30%** beat **Random-ID (`+34.0% WR / +39.3% NDCG`, 3/3 sig)** and **Text-kNN (`+12.4% / +10.7%`, 3/3 sig)**.
+  - **Benchmark 3 (Taobao-MM 200K Scaling & CUDA Infra)**: Achieved **`195.31×` embedding param compression** and **`27.5×/55×` VRAM cut** (`1.78 MB`, `100%` 4L util, `1.66%` collision); beat Random-ID across all slices (**All-Test `+0.0505 AUC / +0.0341 GAUC / -0.5807 LogLoss`**, **Cold `+0.0487 AUC / +35.9% Recall@10 / +42.2% NDCG@10`**) while retaining **`~64.5%`** Dense AUC gain (**`81.1%`** cold Recall gain) in `0.90 CU`; real T4 CUDA verified **`34.15×` AMP, `151.38×` GEMM, and `37.11×` VRAM cut**.
 
 ---
 
@@ -100,11 +103,11 @@
      1. **单品随机池的静态爆款红利 vs 个性化崩塌**：`rand_ope` 衡量的是单品独立曝光效用，因此全站统一推全局高时长/高 eCPM 的 10 条爆款（`play_dr=28.50s`）必然占据无偏单品效用极点，但其真实留出个性化相关性 **`Real NDCG@10` 暴跌 `-75.8%` 至 `0.0080`**（`HR@10=0.0429`）。在线上连续多刷场景中，全站同质化推荐会立刻触发毁灭性审美疲劳与创作者生态坍塌。
      2. **可控 Pareto 前沿的工程价值**：闭式 KL-LCB 通过超参 `β` 给出连续可调的商业化-个性化权衡曲线——`sft (DR=1.75, NDCG=0.0330)` → `kl_lcb_rerank_random_id (DR=2.11, NDCG=0.0358, +20.5% DR 且 NDCG 高于 SFT)` → `kl_lcb_rerank_sft (DR=2.29, NDCG=0.0268, +30.7% DR 且保留 3.35× 于静态地板的个性化 NDCG)`。工业界上线时正是通过 `β` 精确卡在业务护栏允许的最优 Pareto 运营点上。
 
-3. **Q3（核心反杀 — 双基准冷启动 SID 完胜闭环）：为什么 Semantic ID 在 KuaiRand-Pure 冷启动输给 Random-ID，转战 KuaiRec 2.0 却 3-Seed 全面击败 Random-ID（`+34.0% WR / +39.3% NDCG`）和 Text-kNN（`+12.4% / +10.7%`）？**
-   - **反杀答法**：用「边界诊断 → 数学拆解 → 精准修复 → 3-Seed 实证」四步讲透 Semantic ID 的真实生效条件：
-     1. **KuaiRand-Pure 诚实证伪低熵边界（v1.3 → v1.4.2）**：KuaiRand-Pure 全脱敏、无标题/视觉特征，30% 零泄漏冷启动（`cold_leaked=0`）14D 去毒 SID 碰撞高达 `27.72%`、3/3 负于 Random-ID；v1.4.2 补齐 41D 对称表格后仍因 82%/95% 冷品作者/音乐缺省导致 `50.93%` 信息论碰撞下界。我们果断止损，不做无效调参。
-     2. **KuaiRec 2.0 拆解 `9.00% = 8.60% + 0.40%` 并一击破局（v1.5.0 → v1.5.1）**：迁至真实中文字幕 + `99.62%` 全观测稠密矩阵的 KuaiRec 2.0 后，v1.5.0 发现纯 `bge-small-zh-v1.5` 嵌入唯一率仅 `91.40%`（原始字幕有 `8.60%` 重名视频，RQ-VAE 净碰撞仅 `0.40%`）。v1.5.1 融合 12 列零交互静态物品属性（`meta_weight=0.20`, `text_cosine_share=96.15%`, `interaction_data_touched=False`），立刻把 **`unique_emb` 推至 `1.0000`**、4L 碰撞率从 `9.00%` 骤降 `12.8×` 至 **`0.65%–0.75%`**（4L 码本 `100%` 满载）。
-     3. **零 OPE 方差 3-Seed 全面胜出（且赢过强语义基线 Text-kNN）**：在 `99.62%` 全观测 `small_matrix`（`N=1,411` 用户, `cold_leaked=0`, `small_overlap=0`, 对称 `Trie renorm=True`）上，`text_semantic_4l_sid` 在 **Cold-30%**（`1.1332±0.0750` WR / `0.3178±0.0141` NDCG）**3/3 显著击败 Random-ID（`+34.0% WR / +39.3% NDCG`）与共享同款中文向量的 Text-kNN（`+12.4% / +10.7%`）**，并在 **Warm-70%** 同步 3/3 全胜（`+32.3% / +38.3%` vs RID），证明了自回归层级语义树不仅能做零样本语义泛化，更能学出超越纯向量近邻的高阶序列协同偏好！
+3. **Q3（核心反杀 — 三大工业基准 SID 尺度相变闭环）：为什么 Semantic ID 在 KuaiRand-Pure 7.5K 输给 Random-ID，而在 KuaiRec 2.0 和淘宝 `Taobao-MM` 20 万大词表上却全面碾压 Random-ID？**
+   - **反杀答法**：用三数据集完整实证讲透 Semantic ID 的**物理尺度相变定律**：
+     1. **7.5K 小词表 + 脱敏低熵表格（KuaiRand-Pure, v1.3–v1.4.2）→ 诚实证伪边界**：Random-ID 在 7.5K 小库上能无损记忆；而脱敏 14D/41D 表格缺乏多模态语义导致碰撞高达 `27.7%→50.9%`，量化损失大于泛化收益，故 SID 3/3 负于 Random-ID。
+     2. **10.7K 真实中文语义 + `99.62%` 稠密全观测（KuaiRec 2.0, v1.5.1）→ 3-Seed 冷启全胜**：用 `bge-small-zh-v1.5` + 12 列零交互静态元数据打破纯文本 `8.60%` 重名下界后，`unique_emb=1.0000`、碰撞压至 **`0.65%–0.75%`**，**Cold-30%** 3/3 显著击败 Random-ID（`+34.0% WR / +39.3% NDCG`）与强语义基线 Text-kNN（`+12.4% / +10.7%`）。
+     3. **20 万真实电商大词表（`Taobao-MM`, v2.2.0）→ 压缩与泛化双重统治力**：在 `200,000` 商品、`687K` 稀疏交互（~4 次/商品）下，`random_id`（`10.93M` 参数）迅速记忆过拟合（Test `LogLoss=0.9711`, Cold `AUC=0.4970`）；而 `4L-SID`（`100%` 码本利用、碰撞 `1.66%`）以 **`195.31×` 参数压缩 / `27.5×/55×` 显存压缩（`1.78 MB`）**在全切片大胜 Random-ID（All-Test **`+0.0505 AUC / +0.0341 GAUC / -0.5807 LogLoss`**，Zero-Shot Cold **`+0.0487 AUC / +35.9% R@10 / +42.2% NDCG`**），并保留 **`~64.5%`** 连续 Dense 上界 AUC 增益（**`81.1%`** 冷启 Recall 增益）！这彻底证明：大词表稀疏 + 强多模态语义正是工业界 Semantic ID 爆发结构性红利的临界条件。
 
 4. **Q4：你们 v1.3 怎么防范 `rand_cal` 共用导致的“策略与 DR 评估器噪声耦合”以及“双向交叉拟合时间穿越”？**
    - **答**：这正是我们在跨模型审计（Claude Opus 初审检出 B1 + Gemini Carbon 复验 PASS）中重点闭合的两道因果红线：
@@ -127,7 +130,7 @@
    - **答**：逐一坦诚拆解：(1) `util = watch/10 + 0.8*ecpm - 40*hate` 中 hate 占比不足 `0.15%`，因此早期 hate 下降主要是副产物，正确形态是**受约束 RL（Constraint-Active PID/Lagrangian）**——我们在 v1.2 `learned_dynamic_slot` 中首次观察到 PID 真实激活（`final_hate_lambda = 9.7144`）；(2) 早期“单 seed `32.47 > Oracle-1 (32.32)`”因约束集不同（`Oracle-1` 锁 `{3,6}`，GRPO 用 `[7,9]`），真正证明的是广告版位布局存在巨大 headroom（`Oracle-2 = 36.67`），直接催生了 v1.2 `learned_dynamic_slot`；(3) Pillar C Multi-Turn MDP 的 `+52.8%` LTV 中，`Heuristic_Ad_Decay` 已覆盖约 50% 增益（靠降广告密度+跨轮去重），后续应把静态用户响应升级为从真实留出会话学习的序列 hazard 模型后再测净增益。
 
 9. **Q9：Auto-Research 允许 LLM Agent 改配置甚至改 Python 代码时，怎么防作弊、防越权和防数据泄漏？**
-   - **答**：构建**六层纵深防御 Harness**（全仓 **`138/138 pytest`** 守护）：(1) 外部 `v0.1-p0` Git 锚点 + SHA256 只读 `eval_locked/`（全程 `0` 字节改动）；(2) 双层 `config_overrides` 白名单防止篡改效用权重/路径；(3) 加固 AST 沙箱将代码写入锁死在 `posttrain/evolvable_strategy.py`，限制裸导入仅 `{"math", "torch"}`、封禁 `_` 前缀/栈帧/IO 属性，**9/9 红队逃逸载荷 100% 拦截**；(4) 预处理、冷启动与滚动上下文管线物理隔离 `rand_cal`/`rand_ope` 与未来事件（`strict_lt_violations=0`, `cold_interactions_leaked=0`, `small_matrix_pair_overlap=0`），反事实篡改测试标签/交互最大差异 **`0.000e+00`**；(5) v1.3/v1.4/v1.5/v2.0 四轮独立跨模型审计全部 0 Blocker PASS（强制核验毫秒时间戳、时序因果、嵌套 3-way 拆袋与 DM-free 门禁）；(6) 全链路 API 密钥自动 `[REDACTED]`（0 泄漏）。
+   - **答**：构建**六层纵深防御 Harness**（全仓 **`148/148 pytest`** 守护）：(1) 外部 `v0.1-p0` Git 锚点 + SHA256 只读 `eval_locked/`（全程 `0` 字节改动）；(2) 双层 `config_overrides` 白名单防止篡改效用权重/路径；(3) 加固 AST 沙箱将代码写入锁死在 `posttrain/evolvable_strategy.py`，限制裸导入仅 `{"math", "torch"}`、封禁 `_` 前缀/栈帧/IO 属性，**9/9 红队逃逸载荷 100% 拦截**；(4) 预处理、冷启动与滚动上下文管线物理隔离 `rand_cal`/`rand_ope` 与未见冷品（`strict_lt_violations=0`, `cold_interactions_leaked=0`, `zero_test_leakage=True`），反事实篡改测试标签/冷物品最大差异 **`0.000e+00`**；(5) v1.3/v1.4/v1.5/v2.0/v2.2 五轮独立跨模型审计全部 0 Blocker PASS；(6) 全链路 API 密钥自动 `[REDACTED]`（0 泄漏）。
 
-10. **Q10：GPU Infra 怎么把训练推理提速 `34×–151×`、显存压降 `37×`？如果把这套 `v0.1 → v2.1` 经验搬到 TikTok 线上混排，你最优先落地哪两件事？**
-    - **答**：Infra 侧靠**消除逐用户同步 + Split-Prefix KV 复用 + CUDA FP16/BF16 Tensor Core + 流式分块 + `OPEEvalContext` 缓存**：`v1.5.2` 在 T4 真卡实证 **D1 A-GEN+ AMP `34.15×`**、**D2 GEMM `151.38×`**、**D3 `forward_split_prefix` 显存直降 `37.11×` (`4,508.7→121.5 MB`)**、融合 Beam-128 **`7.34×`**；`v2.1` 在 L4 上单次前向 27K 全量解码仅 **`4.0–4.4s`（`17.4×` 快于 Trie）**、`OPEEvalContext` 将 4 组 200-Bootstrap 配对压至 **`2.76s` (`0.69s/组`)**，4.6× 参数 × 4× 网格仅耗 **`4.70 CU`**（`0 NaN / 0 OOM`，结余 `827.72 CU`, `0.00/hr`）。若落地 TikTok 线上混排，最优先推进：(1) **线上 MAR 随机小流量驱动的等容量双约束零重排端到端对齐（v2.1 Soft-AWR / v1.5 A-GEN+）**：零额外重排延迟、单次前向 `17.4×` 提速，在 `hate=0` 与 `Recall > SFT` 红线下稳拿 `+18.5% ~ +31.2%` 无偏收益；(2) **多模态语义+静态属性联合 SID + 动态广告版位编排**：打破重名下界（`unique_emb=1.0000`, 碰撞 `0.65%–0.75%`）在冷启动全面击败 Random-ID (`+34% WR / +39.3% NDCG`) 与 Text-kNN (`+12.4% / +10.7%`)，再叠加广告动态槽位与序列外部性优化。
+10. **Q10：GPU Infra 怎么把训练推理提速 `34×–151×`、显存压降 `37×`？如果把这套 `v0.1 → v2.2` 三大基准经验搬到 TikTok 线上混排，你最优先落地哪两件事？**
+    - **答**：Infra 侧靠**消除逐用户同步 + Split-Prefix KV 复用 + CUDA FP16/BF16 Tensor Core + 流式分块 + 缓存复用**：`v1.5.2` 在 T4 真卡实证 **D1 A-GEN+ AMP `34.15×`**、**D2 GEMM `151.38×`**、**D3 `forward_split_prefix` 显存直降 `37.11×`**、融合 Beam-128 **`7.34×`**；`v2.1` 单次前向 27K 全量解码仅 **`4.0–4.4s`（`17.4×` 快于 Trie）**、`OPEEvalContext` 4 组配对仅 **`2.76s`**；`v2.2` `<7 GB` 流式加载压 RAM 至 `3.08 GiB`、`~100×` 向量化 Bootstrap 让 200K 实测仅耗 **`0.90 CU`**（结余 `810.60 CU`, `0.00/hr`）。若落地 TikTok 线上混排，最优先推进：(1) **线上 MAR 随机小流量驱动的等容量双约束零重排端到端对齐（v2.1 Soft-AWR / v1.5 A-GEN+）**：零额外重排延迟、单次前向 `17.4×` 提速，在 `hate=0` 与 `Recall > SFT` 红线下稳拿 `+18.5% ~ +31.2%` 无偏收益；(2) **千万~亿级多模态 Semantic ID + 动态广告版位编排**：如 KuaiRec 2.0 与淘宝 `Taobao-MM` 200K 所实证，高熵多模态 4L Sinkhorn 码本能以 **`195×` 参数 / `55×` 显存压缩**在全切片与冷启动显著击败 Random-ID 并保留 `~64.5%` Dense AUC 增益（`81%` 冷启 Recall 增益），为海量冷启短视频解锁端到端生成式检索与广告混排红利。
