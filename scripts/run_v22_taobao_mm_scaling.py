@@ -196,14 +196,30 @@ def train_taobao_mm_sinkhorn_rqvae(
     for vq, flg in zip(model.quantizers, prev_flags):
         vq.use_sinkhorn = flg
 
-    valid_codes = codes[1:]
-    layer_util = [round(float(len(np.unique(valid_codes[:, l])) / codebook_size), 6) for l in range(int(num_layers))]
-    uniq_tuples = np.unique(valid_codes, axis=0) if len(valid_codes) > 0 else np.empty((0, int(num_layers)))
-    raw_collisions = int(len(valid_codes) - len(uniq_tuples))
-    raw_collision_rate = float(raw_collisions / max(1, len(valid_codes)))
+    # W3: Evaluate codebook utilization & raw collision strictly on items with valid SCL embeddings
+    all_codes = codes[1:]
+    has_scl_items = np.asarray(item_has_scl[1:], dtype=np.bool_)
+    scl_valid_codes = all_codes[has_scl_items]
+    n_scl_valid = int(len(scl_valid_codes))
+    n_missing_scl = int(len(all_codes) - n_scl_valid)
+    scl_cov = float(n_scl_valid / max(1, len(all_codes)))
+
+    if n_scl_valid > 0:
+        layer_util = [round(float(len(np.unique(scl_valid_codes[:, l])) / codebook_size), 6) for l in range(int(num_layers))]
+        uniq_tuples = np.unique(scl_valid_codes, axis=0)
+        raw_collisions = int(n_scl_valid - len(uniq_tuples))
+        raw_collision_rate = float(raw_collisions / n_scl_valid)
+    else:
+        layer_util = [0.0 for _ in range(int(num_layers))]
+        raw_collisions = 0
+        raw_collision_rate = 0.0
+
     stats = {
         "num_train_items_used": int(len(warm_idx)),
-        "num_items_encoded": int(len(valid_codes)),
+        "num_items_encoded": int(len(all_codes)),
+        "num_scl_valid_items": n_scl_valid,
+        "num_missing_scl_items": n_missing_scl,
+        "scl_item_coverage": round(scl_cov, 6),
         "num_layers": int(num_layers),
         "codebook_size": int(codebook_size),
         "sinkhorn_last_layer_only": True,
@@ -231,17 +247,21 @@ class TaobaoMMCTRModel(nn.Module):
         sid_codes: Optional[np.ndarray] = None,
         codebook_size: int = 256,
         num_layers: int = 4,
+        num_train_vocab_items: Optional[int] = None,
     ) -> None:
         super().__init__()
         self.arm = str(arm)
         self.d_model = int(d_model)
         self.num_items = int(num_items)
+        # B4: random_id_baseline allocates embedding table strictly on train vocab size (unseen test cold -> <UNK>=0)
+        self.num_train_vocab_items = int(num_train_vocab_items) if num_train_vocab_items is not None else self.num_items
 
         if self.arm == "random_id_baseline":
-            self.item_emb = nn.Embedding(self.num_items + 1, self.d_model, padding_idx=0)
+            self.item_emb = nn.Embedding(self.num_train_vocab_items + 1, self.d_model, padding_idx=0)
             nn.init.normal_(self.item_emb.weight, mean=0.0, std=0.02)
             with torch.no_grad():
                 self.item_emb.weight[0].zero_()
+            self.id_norm = nn.LayerNorm(self.d_model)  # W2: symmetric LayerNorm across all 3 arms
         elif self.arm == "multimodal_dense_baseline":
             if item_embeddings is None:
                 raise ValueError("multimodal_dense_baseline requires item_embeddings")
@@ -250,7 +270,8 @@ class TaobaoMMCTRModel(nn.Module):
         elif self.arm == "semantic_4l_sinkhorn_sid":
             if sid_codes is None:
                 raise ValueError("semantic_4l_sinkhorn_sid requires sid_codes")
-            self.register_buffer("sid_table", torch.from_numpy(np.ascontiguousarray(sid_codes, dtype=np.int64)))
+            # W2: store sid_table in int16 (2 bytes/token) to match VRAM compression accounting
+            self.register_buffer("sid_table", torch.from_numpy(np.ascontiguousarray(sid_codes, dtype=np.int16)))
             self.sid_embs = nn.ModuleList([nn.Embedding(int(codebook_size), self.d_model) for _ in range(int(num_layers))])
             for emb in self.sid_embs:
                 nn.init.normal_(emb.weight, mean=0.0, std=0.02)
@@ -273,12 +294,14 @@ class TaobaoMMCTRModel(nn.Module):
     def encode_items(self, item_ids: torch.Tensor) -> torch.Tensor:
         pad_mask = (item_ids == 0).unsqueeze(-1)
         if self.arm == "random_id_baseline":
-            return self.item_emb(item_ids)
+            unk_mask = (item_ids <= 0) | (item_ids > self.num_train_vocab_items)
+            safe_ids = torch.where(unk_mask, torch.zeros_like(item_ids), item_ids)
+            return self.id_norm(self.item_emb(safe_ids)).masked_fill(unk_mask.unsqueeze(-1), 0.0)
         if self.arm == "multimodal_dense_baseline":
             x = self.dense_proj(self.dense_table[item_ids])
             return x.masked_fill(pad_mask, 0.0)
         # semantic_4l_sinkhorn_sid: sum of L semantic codebook embeddings + LayerNorm
-        codes = self.sid_table[item_ids]  # (..., L)
+        codes = self.sid_table[item_ids].long()  # (..., L)
         acc = torch.zeros((*item_ids.shape, self.d_model), device=item_ids.device, dtype=self.sid_embs[0].weight.dtype)
         for l_idx, emb in enumerate(self.sid_embs):
             acc = acc + emb(codes[..., l_idx])
@@ -315,15 +338,18 @@ def train_and_predict_ctr_arm(
     batch_size: int = 512,
     lr: float = 2e-3,
     seed: int = 42,
+    state_dict_out: Optional[Dict[str, np.ndarray]] = None,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Train one CTR arm with T4-safe FP16 AMP and return test click probabilities + metadata."""
     set_seed(seed)
     t0 = time.perf_counter()
+    n_train_vocab = int(dataset.metadata.get("num_train_vocab_items", dataset.num_items))
     model = TaobaoMMCTRModel(
         arm=arm, num_items=dataset.num_items, d_model=d_model,
         item_embeddings=dataset.item_embeddings if arm == "multimodal_dense_baseline" else None,
         sid_codes=sid_codes if arm == "semantic_4l_sinkhorn_sid" else None,
         codebook_size=codebook_size, num_layers=num_layers,
+        num_train_vocab_items=n_train_vocab,
     ).to(device)
 
     tr_ds = TensorDataset(
@@ -333,7 +359,9 @@ def train_and_predict_ctr_arm(
     )
     te_ds = TensorDataset(torch.from_numpy(dataset.test_hist_items), torch.from_numpy(dataset.test_item_ids))
     dl_kw = build_dataloader_kwargs(device, num_workers=0)
-    tr_loader = DataLoader(tr_ds, batch_size=int(batch_size), shuffle=True, **dl_kw)
+    gen = torch.Generator()
+    gen.manual_seed(int(seed))
+    tr_loader = DataLoader(tr_ds, batch_size=int(batch_size), shuffle=True, generator=gen, **dl_kw)
     te_loader = DataLoader(te_ds, batch_size=int(batch_size) * 2, shuffle=False, **dl_kw)
 
     opt = build_adamw(model.parameters(), lr=float(lr), weight_decay=1e-4, device=device)
@@ -372,6 +400,9 @@ def train_and_predict_ctr_arm(
                 probs = torch.sigmoid(model(bh, bi)).float().cpu().numpy()
             preds.append(probs)
     y_prob = np.concatenate(preds, axis=0) if preds else np.zeros(0, dtype=np.float32)
+    if state_dict_out is not None:
+        for k_name, param in model.named_parameters():
+            state_dict_out[k_name] = param.detach().cpu().numpy().copy()
     trainable_params = int(sum(p.numel() for p in model.parameters() if p.requires_grad))
     info = {
         "arm": arm,
@@ -382,59 +413,135 @@ def train_and_predict_ctr_arm(
     return y_prob, info
 
 
+def _eval_per_user_stats(
+    y_true: np.ndarray,
+    y_prob: np.ndarray,
+    user_ids: np.ndarray,
+    k: int = 10,
+    num_neg_sample: int = 99,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Compute exact point metrics + per-user sufficient stats for fast vectorized Bootstrap (B2+W1).
+
+    - GAUC: strictly weighted over users with 0 < n_pos < cnt; returns None (never falls back to AUC) when 0 valid users.
+    - Recall@K / NDCG@K: evaluated per positive against a fixed shared negative pool (M=99 negs + 1 pos = 100 candidates)
+      with strict deterministic random tie-breaking so constant 0.5 gets ~K/(M+1) and reversed gets 0.0.
+    """
+    n = int(len(y_true))
+    if n == 0:
+        return {
+            "point": {"auc": 0.5, "logloss": 0.693147, "gauc": None, f"recall@{k}": 0.0, f"ndcg@{k}": 0.0},
+            "gauc_valid_users": 0, "num_users": 0, "num_samples": 0,
+        }
+
+    p_clip = np.clip(np.asarray(y_prob, dtype=np.float64), 1e-6, 1.0 - 1e-6)
+    y_bin = np.asarray(y_true, dtype=np.float64)
+    auc = float(roc_auc_score(y_bin, p_clip)) if (0.0 < y_bin.mean() < 1.0) else 0.5
+    sample_ll = -(y_bin * np.log(p_clip) + (1.0 - y_bin) * np.log(1.0 - p_clip))
+    ll = float(np.mean(sample_ll))
+
+    # Group by user
+    order_u = np.argsort(user_ids, kind="mergesort")
+    u_sorted = user_ids[order_u]
+    y_sorted = y_bin[order_u]
+    p_sorted = p_clip[order_u]
+    ll_sorted = sample_ll[order_u]
+    _, split_idx = np.unique(u_sorted, return_index=True)
+    ends = np.append(split_idx[1:], n)
+    n_u = int(len(split_idx))
+
+    # Map each original sample to its user-group index [0..n_u-1]
+    u_group_of_sample = np.empty(n, dtype=np.int64)
+    u_ll_sum = np.zeros(n_u, dtype=np.float64)
+    u_cnt = np.zeros(n_u, dtype=np.float64)
+    u_gauc_num = np.zeros(n_u, dtype=np.float64)
+    u_gauc_w = np.zeros(n_u, dtype=np.float64)
+    gauc_valid_users = 0
+
+    for g, (s, e) in enumerate(zip(split_idx.tolist(), ends.tolist())):
+        u_group_of_sample[order_u[s:e]] = g
+        cnt = e - s
+        u_cnt[g] = float(cnt)
+        u_ll_sum[g] = float(ll_sorted[s:e].sum())
+        yu = y_sorted[s:e]
+        n_pos = float(yu.sum())
+        if n_pos > 0.0 and n_pos < float(cnt):
+            u_auc = float(roc_auc_score(yu, p_sorted[s:e]))
+            u_gauc_num[g] = u_auc * float(cnt)
+            u_gauc_w[g] = float(cnt)
+            gauc_valid_users += 1
+
+    gauc_den = float(u_gauc_w.sum())
+    gauc: Optional[float] = float(u_gauc_num.sum() / gauc_den) if gauc_valid_users > 0 and gauc_den > 0.0 else None
+
+    # B2: Sampled ranking Recall@K & NDCG@K against shared fixed negative pool with random tie-breaking
+    pos_idx = np.nonzero(y_bin > 0.5)[0]
+    neg_idx = np.nonzero(y_bin <= 0.5)[0]
+    u_hit_sum = np.zeros(n_u, dtype=np.float64)
+    u_ndcg_sum = np.zeros(n_u, dtype=np.float64)
+    u_pos_cnt = np.zeros(n_u, dtype=np.float64)
+
+    if len(pos_idx) > 0 and len(neg_idx) > 0:
+        rng = np.random.default_rng(int(seed) + 17)
+        m_neg = min(int(num_neg_sample), len(neg_idx))
+        # Deterministic shared negative matrix (N_pos, m_neg) identical across all 3 arms
+        neg_draws = rng.integers(0, len(neg_idx), size=(len(pos_idx), m_neg))
+        neg_scores = p_clip[neg_idx[neg_draws]]  # (N_pos, m_neg)
+        pos_scores = p_clip[pos_idx][:, None]  # (N_pos, 1)
+        # Random tie-breaking: strictly greater + half-expected/random tie count
+        strictly_higher = (neg_scores > pos_scores).sum(axis=1)
+        tied = (neg_scores == pos_scores)
+        tie_wins = (tied & (rng.random(size=tied.shape) < 0.5)).sum(axis=1)
+        ranks = strictly_higher + tie_wins  # 0-indexed rank among (1 + m_neg) candidates
+        hits = (ranks < int(k)).astype(np.float64)
+        ndcgs = np.where(ranks < int(k), 1.0 / np.log2(ranks.astype(np.float64) + 2.0), 0.0)
+        pos_g = u_group_of_sample[pos_idx]
+        np.add.at(u_hit_sum, pos_g, hits)
+        np.add.at(u_ndcg_sum, pos_g, ndcgs)
+        np.add.at(u_pos_cnt, pos_g, 1.0)
+        recall_k = float(hits.mean())
+        ndcg_k = float(ndcgs.mean())
+    else:
+        recall_k, ndcg_k = 0.0, 0.0
+
+    return {
+        "point": {"auc": auc, "logloss": ll, "gauc": gauc, f"recall@{k}": recall_k, f"ndcg@{k}": ndcg_k},
+        "gauc_valid_users": gauc_valid_users, "num_users": n_u, "num_samples": n,
+        "u_group_of_sample": u_group_of_sample, "u_ll_sum": u_ll_sum, "u_cnt": u_cnt,
+        "u_gauc_num": u_gauc_num, "u_gauc_w": u_gauc_w,
+        "u_hit_sum": u_hit_sum, "u_ndcg_sum": u_ndcg_sum, "u_pos_cnt": u_pos_cnt,
+        "p_clip": p_clip, "y_bin": y_bin,
+    }
+
+
 def _compute_point_metrics(
     y_true: np.ndarray,
     y_prob: np.ndarray,
     user_ids: np.ndarray,
     k: int = 10,
-) -> Dict[str, float]:
-    """Compute CTR AUC, LogLoss, Group-AUC (GAUC), Recall@K, and NDCG@K."""
-    n = int(len(y_true))
-    if n == 0:
-        return {"auc": 0.5, "logloss": 0.693147, "gauc": 0.5, f"recall@{k}": 0.0, f"ndcg@{k}": 0.0}
+    seed: int = 42,
+) -> Dict[str, Optional[float]]:
+    """Compute CTR AUC, LogLoss, strict GAUC, and tie-broken Recall@K / NDCG@K."""
+    return _eval_per_user_stats(y_true, y_prob, user_ids, k=k, seed=seed)["point"]
 
-    p_clip = np.clip(np.asarray(y_prob, dtype=np.float64), 1e-6, 1.0 - 1e-6)
-    y_bin = np.asarray(y_true, dtype=np.float64)
-    auc = float(roc_auc_score(y_bin, p_clip)) if (0.0 < y_bin.mean() < 1.0) else 0.5
-    ll = float(log_loss(y_bin, p_clip, labels=[0.0, 1.0]))
 
-    # Group-AUC (weighted by impression count) & per-user Recall@K / NDCG@K
-    order_u = np.argsort(user_ids, kind="mergesort")
-    u_sorted = user_ids[order_u]
-    y_sorted = y_bin[order_u]
-    p_sorted = p_clip[order_u]
-    _, split_idx = np.unique(u_sorted, return_index=True)
-    ends = np.append(split_idx[1:], n)
-
-    gauc_num, gauc_den = 0.0, 0.0
-    recalls: List[float] = []
-    ndcgs: List[float] = []
-    discounts = 1.0 / np.log2(np.arange(2, int(k) + 2, dtype=np.float64))
-
-    for s, e in zip(split_idx.tolist(), ends.tolist()):
-        yu = y_sorted[s:e]
-        pu = p_sorted[s:e]
-        n_pos = float(yu.sum())
-        cnt = e - s
-        if n_pos > 0.0 and n_pos < float(cnt):
-            gauc_num += float(roc_auc_score(yu, pu)) * float(cnt)
-            gauc_den += float(cnt)
-        if n_pos > 0.0:
-            rank = np.argsort(-pu, kind="mergesort")[: int(k)]
-            rel = yu[rank]
-            recalls.append(float(rel.sum() / n_pos))
-            dcg = float(np.sum(rel * discounts[: len(rel)]))
-            ideal_len = min(int(n_pos), int(k))
-            idcg = float(np.sum(discounts[:ideal_len]))
-            ndcgs.append(dcg / max(idcg, 1e-9))
-
-    return {
-        "auc": auc,
-        "logloss": ll,
-        "gauc": (gauc_num / gauc_den) if gauc_den > 0.0 else auc,
-        f"recall@{k}": float(np.mean(recalls)) if recalls else 0.0,
-        f"ndcg@{k}": float(np.mean(ndcgs)) if ndcgs else 0.0,
-    }
+def _histogram_weighted_auc(
+    score_bins: np.ndarray,
+    y_bin: np.ndarray,
+    sample_weights: np.ndarray,
+    n_bins: int,
+) -> float:
+    """O(N + B) exact trapezoidal ROC-AUC on binned scores with cluster weights."""
+    pos_h = np.bincount(score_bins, weights=sample_weights * y_bin, minlength=n_bins)
+    neg_h = np.bincount(score_bins, weights=sample_weights * (1.0 - y_bin), minlength=n_bins)
+    tot_pos = float(pos_h.sum())
+    tot_neg = float(neg_h.sum())
+    if tot_pos <= 0.0 or tot_neg <= 0.0:
+        return 0.5
+    # Integrate from high score to low score
+    cum_neg_below = np.cumsum(neg_h) - neg_h
+    concordant = float(np.sum(pos_h * (cum_neg_below + 0.5 * neg_h)))
+    return concordant / (tot_pos * tot_neg)
 
 
 def evaluate_slice_with_bootstrap_ci(
@@ -445,49 +552,72 @@ def evaluate_slice_with_bootstrap_ci(
     n_bootstrap: int = 100,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """Evaluate a test slice with point estimates and 95% user-clustered Bootstrap CIs."""
-    point = _compute_point_metrics(y_true, y_prob, user_ids, k=k)
-    n = int(len(y_true))
-    uniq_u = np.unique(user_ids)
-    n_u = int(len(uniq_u))
+    """Evaluate a test slice with exact point estimates & fast vectorized user-cluster Bootstrap CI (W1)."""
+    st = _eval_per_user_stats(y_true, y_prob, user_ids, k=k, seed=seed)
+    point = st["point"]
+    n = int(st["num_samples"])
+    n_u = int(st["num_users"])
+    gauc_valid = int(st["gauc_valid_users"])
+
+    def _round_opt(val: Optional[float]) -> Optional[float]:
+        return round(float(val), 6) if val is not None else None
+
     if n < 4 or n_u < 2 or int(n_bootstrap) <= 1:
-        ci = {m: [round(v, 6), round(v, 6)] for m, v in point.items()}
+        ci = {m: ([round(v, 6), round(v, 6)] if v is not None else None) for m, v in point.items()}
         return {
-            "num_samples": n,
-            "num_users": n_u,
-            "metrics": {m: round(v, 6) for m, v in point.items()},
-            "ci_95": ci,
+            "num_samples": n, "num_users": n_u, "gauc_valid_users": gauc_valid,
+            "metrics": {m: _round_opt(v) for m, v in point.items()}, "ci_95": ci,
         }
 
-    # Pre-index user groups for fast user-level cluster bootstrap
-    u_to_idx: Dict[int, np.ndarray] = {}
-    order_u = np.argsort(user_ids, kind="mergesort")
-    u_sorted = user_ids[order_u]
-    u_vals, split_idx = np.unique(u_sorted, return_index=True)
-    ends = np.append(split_idx[1:], n)
-    groups = [order_u[s:e] for s, e in zip(split_idx.tolist(), ends.tolist())]
-    del u_to_idx, u_vals
+    # Pre-bin scores into 1024 quantile/linear bins once for O(N) vectorized AUC bootstrap
+    n_bins = 1024
+    p_clip = st["p_clip"]
+    y_bin = st["y_bin"]
+    p_min, p_max = float(p_clip.min()), float(p_clip.max())
+    if p_max > p_min:
+        score_bins = np.clip(((p_clip - p_min) / (p_max - p_min) * (n_bins - 1)).astype(np.int64), 0, n_bins - 1)
+    else:
+        score_bins = np.zeros(n, dtype=np.int64)
+
+    u_g = st["u_group_of_sample"]
+    u_ll_sum, u_cnt = st["u_ll_sum"], st["u_cnt"]
+    u_gauc_num, u_gauc_w = st["u_gauc_num"], st["u_gauc_w"]
+    u_hit_sum, u_ndcg_sum, u_pos_cnt = st["u_hit_sum"], st["u_ndcg_sum"], st["u_pos_cnt"]
 
     rng = np.random.default_rng(int(seed))
-    boot: Dict[str, List[float]] = {m: [] for m in point}
-    for _ in range(int(n_bootstrap)):
-        sampled_g = rng.integers(0, len(groups), size=len(groups))
-        idx = np.concatenate([groups[g] for g in sampled_g])
-        # Assign distinct synthetic user IDs per resampled cluster to preserve GAUC grouping
-        synth_u = np.concatenate([np.full(len(groups[g]), j, dtype=np.int64) for j, g in enumerate(sampled_g)])
-        res = _compute_point_metrics(y_true[idx], y_prob[idx], synth_u, k=k)
-        for m, v in res.items():
-            boot[m].append(v)
+    n_b = int(n_bootstrap)
+    # Draw user-cluster bootstrap weights: shape (n_b, n_u)
+    probs = np.full(n_u, 1.0 / float(n_u), dtype=np.float64)
+    w_mat = rng.multinomial(n_u, probs, size=n_b).astype(np.float64)
+
+    # Vectorized LogLoss, GAUC, Recall@K, NDCG@K across all n_b resamples in milliseconds
+    ll_boot = (w_mat @ u_ll_sum) / np.maximum(w_mat @ u_cnt, 1e-9)
+    rec_boot = (w_mat @ u_hit_sum) / np.maximum(w_mat @ u_pos_cnt, 1e-9)
+    ndcg_boot = (w_mat @ u_ndcg_sum) / np.maximum(w_mat @ u_pos_cnt, 1e-9)
+
+    gauc_den_b = w_mat @ u_gauc_w
+    valid_gauc_b = gauc_den_b > 0.0
+    gauc_boot = (w_mat[valid_gauc_b] @ u_gauc_num) / gauc_den_b[valid_gauc_b] if np.any(valid_gauc_b) else np.empty(0)
+
+    auc_boot = np.empty(n_b, dtype=np.float64)
+    for b_idx in range(n_b):
+        auc_boot[b_idx] = _histogram_weighted_auc(score_bins, y_bin, w_mat[b_idx][u_g], n_bins)
+
+    def _ci_arr(arr: np.ndarray) -> Optional[List[float]]:
+        if arr.size == 0:
+            return None
+        return [round(float(np.percentile(arr, 2.5)), 6), round(float(np.percentile(arr, 97.5)), 6)]
 
     ci_95 = {
-        m: [round(float(np.percentile(vals, 2.5)), 6), round(float(np.percentile(vals, 97.5)), 6)]
-        for m, vals in boot.items()
+        "auc": _ci_arr(auc_boot),
+        "logloss": _ci_arr(ll_boot),
+        "gauc": _ci_arr(gauc_boot) if point["gauc"] is not None else None,
+        f"recall@{k}": _ci_arr(rec_boot),
+        f"ndcg@{k}": _ci_arr(ndcg_boot),
     }
     return {
-        "num_samples": n,
-        "num_users": n_u,
-        "metrics": {m: round(v, 6) for m, v in point.items()},
-        "ci_95": ci_95,
+        "num_samples": n, "num_users": n_u, "gauc_valid_users": gauc_valid,
+        "metrics": {m: _round_opt(v) for m, v in point.items()}, "ci_95": ci_95,
     }
 
 
@@ -558,16 +688,18 @@ def render_v22_markdown_report(summary: Mapping[str, Any]) -> str:
             sdata = arms[arm_name]["slices"][sl]
             m = sdata["metrics"]
             ci = sdata["ci_95"]["auc"]
+            gauc_str = f"{m['gauc']:.4f}" if m["gauc"] is not None else "N/A"
             lines.append(
                 f"| `{arm_name}` | {m['auc']:.4f} [{ci[0]:.4f}, {ci[1]:.4f}] | "
-                f"{m['logloss']:.4f} | {m['gauc']:.4f} | {m['recall@10']:.4f} | {m['ndcg@10']:.4f} |"
+                f"{m['logloss']:.4f} | {gauc_str} | {m['recall@10']:.4f} | {m['ndcg@10']:.4f} |"
             )
     deltas = summary.get("sid_vs_random_id_delta", {})
     if deltas:
         lines.extend(["", "## 4. Semantic-ID vs Random-ID Delta (`SID - RandomID`)"])
         for sl, d in deltas.items():
+            dg_str = f"{d['delta_gauc']:+.4f}" if d["delta_gauc"] is not None else "N/A"
             lines.append(
-                f"- `{sl}`: ΔAUC `{d['delta_auc']:+.4f}`, ΔGAUC `{d['delta_gauc']:+.4f}`, "
+                f"- `{sl}`: ΔAUC `{d['delta_auc']:+.4f}`, ΔGAUC `{dg_str}`, "
                 f"ΔLogLoss `{d['delta_logloss']:+.4f}`, ΔNDCG@10 `{d['delta_ndcg@10']:+.4f}`"
             )
     return "\n".join(lines) + "\n"
@@ -611,7 +743,7 @@ def run_v22_benchmark(args: argparse.Namespace) -> Dict[str, Any]:
     sid_codes, rq_stats = train_taobao_mm_sinkhorn_rqvae(
         item_embeddings=dataset.item_embeddings,
         item_has_scl=dataset.item_has_scl,
-        train_item_counts=dataset.train_item_counts,
+        train_item_counts=dataset.train_seen_counts,
         device=device,
         num_layers=int(args.num_layers),
         codebook_size=int(args.codebook_size),
@@ -647,13 +779,14 @@ def run_v22_benchmark(args: argparse.Namespace) -> Dict[str, Any]:
         )
         arms_out[arm_name] = {"train": train_info, "slices": slices}
 
-    deltas: Dict[str, Dict[str, float]] = {}
+    deltas: Dict[str, Dict[str, Optional[float]]] = {}
     for sl in ("all_test", "warm", "long_tail", "zero_shot_cold"):
         m_sid = arms_out["semantic_4l_sinkhorn_sid"]["slices"][sl]["metrics"]
         m_rid = arms_out["random_id_baseline"]["slices"][sl]["metrics"]
+        dg = round(m_sid["gauc"] - m_rid["gauc"], 6) if (m_sid["gauc"] is not None and m_rid["gauc"] is not None) else None
         deltas[sl] = {
             "delta_auc": round(m_sid["auc"] - m_rid["auc"], 6),
-            "delta_gauc": round(m_sid["gauc"] - m_rid["gauc"], 6),
+            "delta_gauc": dg,
             "delta_logloss": round(m_sid["logloss"] - m_rid["logloss"], 6),
             "delta_recall@10": round(m_sid["recall@10"] - m_rid["recall@10"], 6),
             "delta_ndcg@10": round(m_sid["ndcg@10"] - m_rid["ndcg@10"], 6),
