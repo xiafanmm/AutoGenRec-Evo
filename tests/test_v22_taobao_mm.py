@@ -184,3 +184,241 @@ def test_v22_taobao_mm_smoke_three_arms_e2e(tmp_path: Path) -> None:
     rid_cold_auc = loaded["arms"]["random_id_baseline"]["slices"]["zero_shot_cold"]["metrics"]["auc"]
     assert sid_cold_auc > rid_cold_auc + 0.05
     assert summary["sid_vs_random_id_delta"]["zero_shot_cold"]["delta_auc"] > 0.05
+
+
+def test_b1_streaming_hist_truncation_and_post_vocab_scl_filter(monkeypatch, tmp_path: Path) -> None:
+    """B1: Parquet reader must truncate 1000-len histories in-batch & filter SCL only after <=max_items."""
+    import sys
+    import types
+    import data.taobao_mm_loader as loader_mod
+
+    class _FakeCol:
+        def __init__(self, data):
+            self._data = data
+        def to_pylist(self):
+            return list(self._data)
+        def to_numpy(self, zero_copy_only: bool = False):
+            return np.asarray(self._data, dtype=np.int64)
+
+    class _FakeSchema:
+        def __init__(self, names):
+            self.names = list(names)
+        def get_field_index(self, name):
+            return self.names.index(name)
+
+    class _FakeBatch:
+        def __init__(self, cols):
+            self._cols = cols
+            self.schema = _FakeSchema(list(cols.keys()))
+            self.num_rows = len(next(iter(cols.values())))
+        def column(self, idx):
+            return _FakeCol(self._cols[self.schema.names[idx]])
+        def slice(self, offset, length):
+            return _FakeBatch({k: v[offset : offset + length] for k, v in self._cols.items()})
+
+    long_hist = list(range(1, 1001))
+    cols_tr = {
+        COL_USER_ID: list(range(200)),
+        COL_ITEM_ID: list(range(1000, 1200)),
+        COL_LABEL: [[0, 1] if i % 2 == 0 else [1, 0] for i in range(200)],
+        COL_HIST_ITEMS: [long_hist for _ in range(200)],
+    }
+    cols_te = {
+        COL_USER_ID: list(range(100)),
+        COL_ITEM_ID: list(range(1150, 1250)),
+        COL_LABEL: [[0, 1] if i % 2 == 0 else [1, 0] for i in range(100)],
+        COL_HIST_ITEMS: [long_hist for _ in range(100)],
+    }
+
+    class _FakePF:
+        def __init__(self, path: str):
+            self._cols = cols_tr if "train" in path else cols_te
+            self.schema_arrow = _FakeSchema(list(self._cols.keys()))
+        def iter_batches(self, batch_size=65536, columns=None):
+            yield _FakeBatch({c: self._cols[c] for c in columns})
+
+    fake_pa = types.ModuleType("pyarrow")
+    fake_pq = types.ModuleType("pyarrow.parquet")
+    fake_pq.ParquetFile = _FakePF
+    monkeypatch.setitem(sys.modules, "pyarrow", fake_pa)
+    monkeypatch.setitem(sys.modules, "pyarrow.parquet", fake_pq)
+
+    seen_scl_targets: list[int] = []
+    def _fake_stream_scl(path, target_raw_item_ids, batch_size=65536, emb_dim=128):
+        seen_scl_targets.append(len(target_raw_item_ids))
+        return {int(rid): np.ones(emb_dim, dtype=np.float32) / np.sqrt(emb_dim) for rid in target_raw_item_ids}
+
+    monkeypatch.setattr(loader_mod, "stream_filter_scl_embeddings", _fake_stream_scl)
+
+    # Create dummy sentinel files so existence check passes
+    (tmp_path / "train").mkdir(); (tmp_path / "test").mkdir(); (tmp_path / "raw").mkdir()
+    (tmp_path / "train/train-shard-000000.parquet").touch()
+    (tmp_path / "test/test-shard-000000.parquet").touch()
+    (tmp_path / "raw/scl_embedding_int8_p90.parquet").touch()
+
+    df_read = loader_mod._read_parquet_shards(
+        [tmp_path / "train/train-shard-000000.parquet"],
+        [COL_USER_ID, COL_ITEM_ID, COL_LABEL, COL_HIST_ITEMS],
+        max_hist_len=16,
+    )
+    assert all(len(s) == 16 and s == list(range(985, 1001)) for s in df_read[COL_HIST_ITEMS].tolist())
+
+    ds = loader_mod.load_taobao_mm_dataset(
+        tmp_path, num_train_shards=1, num_test_shards=1, max_items=50, max_hist_len=16
+    )
+    assert ds.num_items <= 50
+    assert seen_scl_targets and seen_scl_targets[0] <= 50
+
+
+def test_b2_ranking_metrics_tie_breaking_and_strict_gauc() -> None:
+    """B2: Constant 0.5 & reversed predictors must fail Recall@10/NDCG@10; 1-imp/user GAUC must be None."""
+    from scripts.run_v22_taobao_mm_scaling import evaluate_slice_with_bootstrap_ci
+
+    ds = generate_synthetic_taobao_mm_smoke(num_items=300, num_users=80, num_train=1000, num_test=600, seed=19)
+    y = ds.test_labels
+    u = ds.test_user_ids
+
+    # Constant 0.5 predictor: Recall@10 ~0.10, NDCG@10 ~0.045 (never inflated by row order!)
+    const_res = evaluate_slice_with_bootstrap_ci(y, np.full_like(y, 0.5), u, k=10, n_bootstrap=20, seed=42)
+    assert const_res["metrics"]["auc"] == 0.5
+    assert const_res["metrics"]["recall@10"] < 0.25
+    assert const_res["metrics"]["ndcg@10"] < 0.15
+
+    # Reversed predictor: AUC=0.0, Recall@10=0.0, NDCG@10=0.0
+    rev_res = evaluate_slice_with_bootstrap_ci(y, 1.0 - y, u, k=10, n_bootstrap=20, seed=42)
+    assert rev_res["metrics"]["auc"] == 0.0
+    assert rev_res["metrics"]["recall@10"] == 0.0
+    assert rev_res["metrics"]["ndcg@10"] == 0.0
+
+    # 1 impression per user: GAUC must be None (never silently fallback to AUC), reversed Recall@10=0.0
+    u_single = np.arange(200, dtype=np.int64)
+    y_single = np.array([1.0 if i % 2 == 0 else 0.0 for i in range(200)], dtype=np.float32)
+    single_rev = evaluate_slice_with_bootstrap_ci(y_single, 1.0 - y_single, u_single, k=10, n_bootstrap=10, seed=42)
+    assert single_rev["gauc_valid_users"] == 0
+    assert single_rev["metrics"]["gauc"] is None
+    assert single_rev["ci_95"]["gauc"] is None
+    assert single_rev["metrics"]["recall@10"] == 0.0
+    assert single_rev["metrics"]["ndcg@10"] == 0.0
+
+
+def test_b3_zero_shot_cold_excludes_train_history_items() -> None:
+    """B3: Items seen in train histories (150_2_180) must NOT be classified as zero_shot_cold."""
+    rng = np.random.default_rng(13)
+    scl_map = {
+        rid: dequantize_and_l2_normalize_int8(rng.integers(-100, 101, size=128, dtype=np.int8))
+        for rid in (100, 101, 888, 999)
+    }
+    train_df = pd.DataFrame({
+        COL_USER_ID: [1, 2, 3, 4, 5],
+        COL_ITEM_ID: [100, 100, 100, 101, 101],
+        COL_LABEL: [[0, 1], [1, 0], [0, 1], [1, 0], [0, 1]],
+        # Item 999 appears 5 times in train histories (0 times in train targets); item 888 never appears
+        COL_HIST_ITEMS: [[999, 100]] * 5,
+    })
+    test_df = pd.DataFrame({
+        COL_USER_ID: [1, 2, 3],
+        COL_ITEM_ID: [100, 999, 888],
+        COL_LABEL: [[0, 1], [1, 0], [0, 1]],
+        COL_HIST_ITEMS: [[100], [100], [100]],
+    })
+    ds = build_taobao_mm_dataset_from_tables(train_df, test_df, scl_map, max_items=50, max_hist_len=8)
+    cid_999 = ds.raw_to_compact[999]
+    cid_888 = ds.raw_to_compact[888]
+    assert ds.train_item_counts[cid_999] == 0
+    assert ds.train_seen_counts[cid_999] == 5
+    assert ds.train_seen_counts[cid_888] == 0
+
+    idx_999 = int(np.where(ds.test_item_ids == cid_999)[0][0])
+    idx_888 = int(np.where(ds.test_item_ids == cid_888)[0][0])
+    assert int(ds.test_slices[idx_999]) == SLICE_WARM
+    assert int(ds.test_slices[idx_888]) == SLICE_ZERO_SHOT_COLD
+    assert ds.metadata["num_test_only_cold_items"] == 1
+
+
+def test_b4_random_id_weight_invariance_and_w2_sid_int16() -> None:
+    """B4+W2: Adding/removing cold test items yields exact 0.0 weight diff on random_id_baseline; sid_table is int16."""
+    from scripts.run_v22_taobao_mm_scaling import TaobaoMMCTRModel, train_and_predict_ctr_arm
+
+    rng = np.random.default_rng(29)
+    scl_map = {
+        rid: dequantize_and_l2_normalize_int8(rng.integers(-100, 101, size=128, dtype=np.int8))
+        for rid in range(100, 140)
+    }
+    train_df = pd.DataFrame({
+        COL_USER_ID: [1, 1, 2, 2, 3, 3, 4, 4],
+        COL_ITEM_ID: [100, 100, 101, 101, 102, 102, 103, 103],
+        COL_LABEL: [[0, 1], [1, 0], [0, 1], [1, 0], [0, 1], [1, 0], [0, 1], [1, 0]],
+        COL_HIST_ITEMS: [[100, 101]] * 8,
+    })
+    test_a = pd.DataFrame({
+        COL_USER_ID: [1, 2],
+        COL_ITEM_ID: [100, 120],
+        COL_LABEL: [[0, 1], [1, 0]],
+        COL_HIST_ITEMS: [[100, 101]] * 2,
+    })
+    # Add 10 extra unseen cold items in test_b
+    test_b = pd.DataFrame({
+        COL_USER_ID: list(range(1, 13)),
+        COL_ITEM_ID: [100, 120] + list(range(121, 131)),
+        COL_LABEL: [[0, 1], [1, 0]] * 6,
+        COL_HIST_ITEMS: [[100, 101]] * 12,
+    })
+    ds_a = build_taobao_mm_dataset_from_tables(train_df, test_a, scl_map, max_items=50, max_hist_len=8)
+    ds_b = build_taobao_mm_dataset_from_tables(train_df, test_b, scl_map, max_items=50, max_hist_len=8)
+    assert ds_a.num_items != ds_b.num_items
+
+    sd_a: dict[str, np.ndarray] = {}
+    sd_b: dict[str, np.ndarray] = {}
+    train_and_predict_ctr_arm("random_id_baseline", ds_a, torch.device("cpu"), d_model=16, epochs=2, batch_size=4, seed=42, state_dict_out=sd_a)
+    train_and_predict_ctr_arm("random_id_baseline", ds_b, torch.device("cpu"), d_model=16, epochs=2, batch_size=4, seed=42, state_dict_out=sd_b)
+    assert set(sd_a.keys()) == set(sd_b.keys())
+    for k_name in sd_a:
+        assert sd_a[k_name].shape == sd_b[k_name].shape
+        assert float(np.max(np.abs(sd_a[k_name] - sd_b[k_name]))) == 0.0
+
+    # W2 checks: int16 sid_table and symmetric LayerNorm on random_id_baseline
+    m_rid = TaobaoMMCTRModel("random_id_baseline", num_items=10, d_model=16, num_train_vocab_items=4)
+    assert hasattr(m_rid, "id_norm")
+    m_sid = TaobaoMMCTRModel("semantic_4l_sinkhorn_sid", num_items=10, d_model=16, sid_codes=np.zeros((11, 4), dtype=np.int64), codebook_size=16)
+    assert m_sid.sid_table.dtype == torch.int16
+
+
+def test_w1_fast_vectorized_bootstrap_and_w3_edge_cases() -> None:
+    """W1: 200 resamples on 20k rows <5s. W3: float one-hot, NaN guards, missing-SCL collision exclusion."""
+    import time
+    import pytest
+    from scripts.run_v22_taobao_mm_scaling import evaluate_slice_with_bootstrap_ci
+
+    # W1 speed test
+    rng = np.random.default_rng(77)
+    n_rows = 20000
+    u_ids = rng.integers(0, 2000, size=n_rows, dtype=np.int64)
+    y_true = rng.integers(0, 2, size=n_rows).astype(np.float32)
+    y_prob = np.clip(0.3 + 0.4 * y_true + 0.15 * rng.normal(size=n_rows), 0.01, 0.99)
+    t0 = time.perf_counter()
+    res = evaluate_slice_with_bootstrap_ci(y_true, y_prob, u_ids, k=10, n_bootstrap=200, seed=42)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 5.0
+    assert res["metrics"]["auc"] > 0.85
+    assert res["ci_95"]["auc"][0] <= res["metrics"]["auc"] <= res["ci_95"]["auc"][1]
+
+    # W3: float one-hot & invalid labels
+    assert parse_click_labels([[0.2, 0.8], [0.9, 0.1]]).tolist() == [1.0, 0.0]
+    for bad in ([None], [float("nan")], [[]], [[0, 0]]):
+        with pytest.raises(ValueError):
+            parse_click_labels(bad)
+
+    # W3: missing-SCL zero-vector items excluded from raw_collision_rate
+    emb = np.zeros((101, 128), dtype=np.float32)
+    has_scl = np.zeros(101, dtype=np.bool_)
+    tr_cnt = np.ones(101, dtype=np.int64); tr_cnt[0] = 0
+    valid_vecs = dequantize_and_l2_normalize_int8(rng.integers(-120, 121, size=(60, 128), dtype=np.int8))
+    emb[1:61] = valid_vecs
+    has_scl[1:61] = True  # items 61..100 missing SCL (40 zero vectors)
+    _, st = train_taobao_mm_sinkhorn_rqvae(
+        emb, has_scl, tr_cnt, device=torch.device("cpu"), num_layers=4, codebook_size=16, epochs=25, batch_size=32, seed=42
+    )
+    assert st["num_scl_valid_items"] == 60
+    assert st["num_missing_scl_items"] == 40
+    assert abs(st["scl_item_coverage"] - 0.6) < 1e-5
+    assert st["raw_collision_rate"] < 0.05

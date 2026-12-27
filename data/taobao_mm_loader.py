@@ -51,7 +51,8 @@ class TaobaoMMDataset:
     emb_dim: int
     item_embeddings: np.ndarray  # (num_items + 1, emb_dim) float32, row 0 = zeros
     item_has_scl: np.ndarray  # (num_items + 1,) bool
-    train_item_counts: np.ndarray  # (num_items + 1,) int64, strictly from train split
+    train_item_counts: np.ndarray  # (num_items + 1,) int64, train target (205) counts
+    train_seen_counts: np.ndarray  # (num_items + 1,) int64, train target + train history counts
     raw_to_compact: Dict[int, int]
     # Train arrays
     train_user_ids: np.ndarray  # (N_tr,) int64
@@ -68,17 +69,33 @@ class TaobaoMMDataset:
 
 
 def parse_click_labels(values: Sequence[Any] | np.ndarray) -> np.ndarray:
-    """Convert Taobao-MM `label_0` ([1,0]->0, [0,1]->1) or scalar 0/1 to float32 array."""
+    """Convert Taobao-MM `label_0` ([1,0]->0, [0,1]->1) or scalar 0/1 to float32 array.
+
+    Handles float one-hot (e.g. [0.2, 0.8] -> 1.0) and rejects None/NaN/empty/[0,0] cleanly.
+    """
     n = len(values)
     out = np.zeros(n, dtype=np.float32)
     for idx, val in enumerate(values):
+        if val is None:
+            raise ValueError(f"Invalid label at row {idx}: None")
         if isinstance(val, (list, tuple, np.ndarray)):
+            if len(val) == 0:
+                raise ValueError(f"Invalid empty label list at row {idx}")
             if len(val) >= 2:
-                out[idx] = 1.0 if int(val[1]) > 0 else 0.0
-            elif len(val) == 1:
-                out[idx] = 1.0 if int(val[0]) > 0 else 0.0
-        elif val is not None:
-            out[idx] = 1.0 if float(val) > 0.5 else 0.0
+                v0, v1 = float(val[0]), float(val[1])
+                if np.isnan(v0) or np.isnan(v1) or (v0 == 0.0 and v1 == 0.0):
+                    raise ValueError(f"Invalid one-hot label at row {idx}: {val}")
+                out[idx] = 1.0 if v1 > v0 else 0.0
+            else:
+                v0 = float(val[0])
+                if np.isnan(v0):
+                    raise ValueError(f"Invalid NaN label at row {idx}")
+                out[idx] = 1.0 if v0 > 0.5 else 0.0
+        else:
+            vf = float(val)
+            if np.isnan(vf):
+                raise ValueError(f"Invalid NaN scalar label at row {idx}")
+            out[idx] = 1.0 if vf > 0.5 else 0.0
     return out
 
 
@@ -173,8 +190,10 @@ def stream_filter_scl_embeddings(
     batch_size: int = 65536,
     emb_dim: int = SCL_EMB_DIM,
 ) -> Dict[int, np.ndarray]:
-    """Read `raw/scl_embedding_int8_p90.parquet` in pyarrow chunks and filter in <4 GB RAM."""
+    """Read `raw/scl_embedding_int8_p90.parquet` in pyarrow chunks with Arrow C++ `pc.is_in` filter."""
     try:
+        import pyarrow as pa
+        import pyarrow.compute as pc
         import pyarrow.parquet as pq
     except ImportError as exc:
         raise ImportError(
@@ -184,12 +203,36 @@ def stream_filter_scl_embeddings(
 
     pf = pq.ParquetFile(str(scl_parquet_path))
     wanted = {int(x) for x in target_raw_item_ids}
+    if not wanted:
+        return {}
+    wanted_pa = pa.array(sorted(wanted), type=pa.int64())
 
     def _iter_batches() -> Iterable[Tuple[Sequence[int], Sequence[Sequence[int]]]]:
         for rb in pf.iter_batches(batch_size=int(batch_size), columns=[COL_ITEM_ID, COL_SCL_EMB]):
-            yield rb.column(0).to_numpy(zero_copy_only=False), rb.column(1).to_pylist()
+            mask = pc.is_in(rb.column(0), value_set=wanted_pa)
+            sub = rb.filter(mask)
+            if sub.num_rows > 0:
+                yield sub.column(0).to_numpy(zero_copy_only=False), sub.column(1).to_pylist()
 
     return filter_scl_embedding_batches(_iter_batches(), wanted, emb_dim=emb_dim)
+
+
+def _safe_hist_tail(seq: Any, max_hist_len: int) -> List[int]:
+    """Safely extract up to the last `max_hist_len` integer item IDs, handling None/NaN."""
+    if seq is None or isinstance(seq, (float, np.floating)):
+        return []
+    n = len(seq)
+    if n == 0:
+        return []
+    tail = seq[-max_hist_len:]
+    out: List[int] = []
+    for x in tail:
+        if x is None:
+            continue
+        if isinstance(x, (float, np.floating)) and np.isnan(x):
+            continue
+        out.append(int(x))
+    return out
 
 
 def _encode_history_matrix(
@@ -202,12 +245,11 @@ def _encode_history_matrix(
     L = max(1, int(max_hist_len))
     mat = np.zeros((n, L), dtype=np.int64)
     for row_idx, seq in enumerate(hist_series):
-        if seq is None or len(seq) == 0:
+        tail = _safe_hist_tail(seq, L)
+        if not tail:
             continue
-        tail = seq[-L:]
-        mapped = [raw_to_compact.get(int(x), 0) for x in tail]
-        if mapped:
-            mat[row_idx, L - len(mapped) :] = mapped
+        mapped = [raw_to_compact.get(rid, 0) for rid in tail]
+        mat[row_idx, L - len(mapped) :] = mapped
     return mat
 
 
@@ -218,10 +260,33 @@ def _label_column_name(df: pd.DataFrame) -> str:
     raise KeyError(f"Expected label column '{COL_LABEL}' (or 'clk'/'label'), got {list(df.columns)}")
 
 
+def populate_scl_embeddings(
+    raw_to_compact: Mapping[int, int],
+    scl_emb_map: Optional[Mapping[int, np.ndarray]],
+    num_items: int,
+    emb_dim: int = SCL_EMB_DIM,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Assemble compact float32 L2-normalized SCL embedding table for `raw_to_compact`."""
+    item_embeddings = np.zeros((int(num_items) + 1, int(emb_dim)), dtype=np.float32)
+    item_has_scl = np.zeros(int(num_items) + 1, dtype=np.bool_)
+    if not scl_emb_map:
+        return item_embeddings, item_has_scl
+    for raw_id, cid in raw_to_compact.items():
+        vec = scl_emb_map.get(int(raw_id))
+        if vec is not None:
+            v = np.asarray(vec, dtype=np.float32)
+            if v.shape == (int(emb_dim),):
+                norm = float(np.linalg.norm(v))
+                if norm > 1e-6:
+                    item_embeddings[cid] = v / norm
+                    item_has_scl[cid] = True
+    return item_embeddings, item_has_scl
+
+
 def build_taobao_mm_dataset_from_tables(
     train_df: pd.DataFrame,
     test_df: pd.DataFrame,
-    scl_emb_map: Mapping[int, np.ndarray],
+    scl_emb_map: Optional[Mapping[int, np.ndarray]] = None,
     max_items: int = 200000,
     max_hist_len: int = 50,
     long_tail_max_train_count: int = 2,
@@ -250,10 +315,7 @@ def build_taobao_mm_dataset_from_tables(
     if len(train_raw_to_compact) < train_cap and COL_HIST_ITEMS in train_df.columns:
         hist_counter: Dict[int, int] = {}
         for seq in train_df[COL_HIST_ITEMS]:
-            if seq is None:
-                continue
-            for raw_id in seq[-int(max_hist_len) :]:
-                rid = int(raw_id)
+            for rid in _safe_hist_tail(seq, int(max_hist_len)):
                 if rid not in train_raw_to_compact:
                     hist_counter[rid] = hist_counter.get(rid, 0) + 1
         for rid, _ in sorted(hist_counter.items(), key=lambda kv: (-kv[1], kv[0])):
@@ -291,6 +353,14 @@ def build_taobao_mm_dataset_from_tables(
         if cid > 0:
             train_item_counts[cid] = int(cnt)
 
+    # B3: train_seen_counts includes BOTH train targets (205) AND train histories (150_2_180)
+    train_seen_counts = train_item_counts.copy()
+    if train_hist_items.size > 0:
+        nz_hist = train_hist_items[train_hist_items > 0]
+        if nz_hist.size > 0:
+            hist_cnt = np.bincount(nz_hist, minlength=num_items + 1)
+            train_seen_counts += hist_cnt[: num_items + 1]
+
     # Filter test rows to kept items & label exact Warm / Long-Tail / Zero-Shot Cold slices
     te_compact_all = np.array([raw_to_compact.get(int(x), 0) for x in te_raw_items], dtype=np.int64)
     te_keep = te_compact_all > 0
@@ -304,23 +374,15 @@ def build_taobao_mm_dataset_from_tables(
         else np.zeros((len(te_df_f), max(1, int(max_hist_len))), dtype=np.int64)
     )
 
-    te_tr_counts = train_item_counts[test_item_ids]
+    te_seen_counts = train_seen_counts[test_item_ids]
     test_slices = np.full(len(test_item_ids), SLICE_WARM, dtype=np.int8)
-    test_slices[(te_tr_counts >= 1) & (te_tr_counts <= int(long_tail_max_train_count))] = SLICE_LONG_TAIL
-    test_slices[te_tr_counts == 0] = SLICE_ZERO_SHOT_COLD
+    test_slices[(te_seen_counts >= 1) & (te_seen_counts <= int(long_tail_max_train_count))] = SLICE_LONG_TAIL
+    test_slices[te_seen_counts == 0] = SLICE_ZERO_SHOT_COLD
 
     # 3. Assemble compact float32 L2-normalized SCL embedding table
-    item_embeddings = np.zeros((num_items + 1, int(emb_dim)), dtype=np.float32)
-    item_has_scl = np.zeros(num_items + 1, dtype=np.bool_)
-    for raw_id, cid in raw_to_compact.items():
-        vec = scl_emb_map.get(int(raw_id))
-        if vec is not None:
-            v = np.asarray(vec, dtype=np.float32)
-            if v.shape == (int(emb_dim),):
-                norm = float(np.linalg.norm(v))
-                if norm > 1e-6:
-                    item_embeddings[cid] = v / norm
-                    item_has_scl[cid] = True
+    item_embeddings, item_has_scl = populate_scl_embeddings(
+        raw_to_compact=raw_to_compact, scl_emb_map=scl_emb_map, num_items=num_items, emb_dim=int(emb_dim)
+    )
 
     slice_counts = {
         SLICE_NAMES[s]: int(np.sum(test_slices == s))
@@ -329,7 +391,7 @@ def build_taobao_mm_dataset_from_tables(
     metadata = {
         "num_items": int(num_items),
         "num_train_vocab_items": int(len(train_raw_to_compact)),
-        "num_test_only_cold_items": int(num_items - len(train_raw_to_compact)),
+        "num_test_only_cold_items": int(np.sum(train_seen_counts[1:] == 0)),
         "num_train_rows": int(len(train_item_ids)),
         "num_test_rows": int(len(test_item_ids)),
         "max_hist_len": int(max_hist_len),
@@ -346,6 +408,7 @@ def build_taobao_mm_dataset_from_tables(
         item_embeddings=item_embeddings,
         item_has_scl=item_has_scl,
         train_item_counts=train_item_counts,
+        train_seen_counts=train_seen_counts,
         raw_to_compact=raw_to_compact,
         train_user_ids=train_user_ids,
         train_item_ids=train_item_ids,
@@ -365,8 +428,9 @@ def _read_parquet_shards(
     columns: Sequence[str],
     max_rows: Optional[int] = None,
     batch_size: int = 65536,
+    max_hist_len: int = 50,
 ) -> pd.DataFrame:
-    """Read Parquet shards incrementally up to `max_rows` using pyarrow."""
+    """Read Parquet shards incrementally, truncating `150_2_180` to `max_hist_len` inside each batch (B1)."""
     try:
         import pyarrow.parquet as pq
     except ImportError as exc:
@@ -377,17 +441,28 @@ def _read_parquet_shards(
 
     frames: List[pd.DataFrame] = []
     remaining = int(max_rows) if max_rows is not None else None
+    L = max(1, int(max_hist_len))
     for path in paths:
         pf = pq.ParquetFile(str(path))
         avail = set(pf.schema_arrow.names)
         use_cols = [c for c in columns if c in avail]
         for rb in pf.iter_batches(batch_size=int(batch_size), columns=use_cols):
-            df_chunk = rb.to_pandas()
-            if remaining is not None and len(df_chunk) > remaining:
-                df_chunk = df_chunk.iloc[:remaining].copy()
-            frames.append(df_chunk)
+            n_rows = rb.num_rows
+            if remaining is not None and n_rows > remaining:
+                rb = rb.slice(0, remaining)
+                n_rows = rb.num_rows
+            chunk: Dict[str, Any] = {}
+            for col_name in use_cols:
+                col = rb.column(rb.schema.get_field_index(col_name))
+                if col_name == COL_HIST_ITEMS:
+                    chunk[col_name] = [_safe_hist_tail(seq, L) for seq in col.to_pylist()]
+                elif col_name in (COL_LABEL, "clk", "label"):
+                    chunk[col_name] = parse_click_labels(col.to_pylist())
+                else:
+                    chunk[col_name] = col.to_numpy(zero_copy_only=False)
+            frames.append(pd.DataFrame(chunk))
             if remaining is not None:
-                remaining -= len(df_chunk)
+                remaining -= n_rows
                 if remaining <= 0:
                     return pd.concat(frames, ignore_index=True)
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=list(columns))
@@ -405,7 +480,7 @@ def load_taobao_mm_dataset(
     scl_batch_size: int = 65536,
     auto_download: bool = False,
 ) -> TaobaoMMDataset:
-    """Load real Taobao-MM shards (<7 GB disk) and stream-filter 128-d SCL embeddings (<4 GB RAM)."""
+    """Load real Taobao-MM shards (<7 GB disk) with in-batch truncation & post-vocab SCL filter (<4 GiB RAM)."""
     root = Path(data_dir)
     train_paths = [root / f"train/train-shard-{i:06d}.parquet" for i in range(int(num_train_shards))]
     test_paths = [root / f"test/test-shard-{j:06d}.parquet" for j in range(int(num_test_shards))]
@@ -422,32 +497,30 @@ def load_taobao_mm_dataset(
             root, num_train_shards=num_train_shards, num_test_shards=num_test_shards, include_scl=True
         )
 
-    need_cols = [COL_USER_ID, COL_ITEM_ID, COL_LABEL, COL_HIST_ITEMS, COL_ITEM_CAT]
-    train_df = _read_parquet_shards(train_paths, need_cols, max_rows=max_train_rows)
-    test_df = _read_parquet_shards(test_paths, need_cols, max_rows=max_test_rows)
+    need_cols = [COL_USER_ID, COL_ITEM_ID, COL_LABEL, COL_HIST_ITEMS]
+    train_df = _read_parquet_shards(train_paths, need_cols, max_rows=max_train_rows, max_hist_len=max_hist_len)
+    test_df = _read_parquet_shards(test_paths, need_cols, max_rows=max_test_rows, max_hist_len=max_hist_len)
 
-    # Pre-collect active raw item IDs (train targets + test targets + recent history) for streaming filter
-    active_raw: set[int] = set(train_df[COL_ITEM_ID].astype(np.int64).tolist())
-    active_raw.update(test_df[COL_ITEM_ID].astype(np.int64).tolist())
-    for df in (train_df, test_df):
-        if COL_HIST_ITEMS in df.columns:
-            for seq in df[COL_HIST_ITEMS]:
-                if seq is not None:
-                    for raw_id in seq[-int(max_hist_len) :]:
-                        active_raw.add(int(raw_id))
-
-    scl_map = stream_filter_scl_embeddings(
-        scl_path, target_raw_item_ids=active_raw, batch_size=int(scl_batch_size), emb_dim=SCL_EMB_DIM
-    )
+    # B1: Build <=max_items compact vocab FIRST and release raw DataFrames BEFORE streaming SCL
     ds = build_taobao_mm_dataset_from_tables(
         train_df=train_df,
         test_df=test_df,
-        scl_emb_map=scl_map,
+        scl_emb_map=None,
         max_items=int(max_items),
         max_hist_len=int(max_hist_len),
         long_tail_max_train_count=int(long_tail_max_train_count),
         emb_dim=SCL_EMB_DIM,
     )
+    del train_df, test_df
+
+    scl_map = stream_filter_scl_embeddings(
+        scl_path, target_raw_item_ids=set(ds.raw_to_compact.keys()),
+        batch_size=int(scl_batch_size), emb_dim=SCL_EMB_DIM,
+    )
+    ds.item_embeddings, ds.item_has_scl = populate_scl_embeddings(
+        ds.raw_to_compact, scl_map, num_items=ds.num_items, emb_dim=SCL_EMB_DIM
+    )
+    ds.metadata["scl_coverage"] = round(float(ds.item_has_scl[1:].mean()) if ds.num_items > 0 else 0.0, 6)
     ds.metadata["source"] = "taobao_mm_real"
     ds.metadata["num_train_shards"] = int(num_train_shards)
     ds.metadata["num_test_shards"] = int(num_test_shards)
@@ -550,6 +623,7 @@ def generate_synthetic_taobao_mm_smoke(
                 rng.choice(same_c if len(same_c) else pool, size=n_match, replace=True),
                 rng.choice(diff_c if len(diff_c) else pool, size=n_other, replace=True),
             ])
+            rng.shuffle(chosen)
             for it in chosen.tolist():
                 te_u.append(1000 + u); te_i.append(int(raw_item_ids[it]))
                 te_y.append(_sample_click(u, it)); te_h.append(user_histories[u])
