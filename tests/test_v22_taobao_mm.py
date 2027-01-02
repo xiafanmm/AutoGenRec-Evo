@@ -278,14 +278,25 @@ def test_b2_ranking_metrics_tie_breaking_and_strict_gauc() -> None:
     y = ds.test_labels
     u = ds.test_user_ids
 
-    # Constant 0.5 predictor: Recall@10 ~0.10, NDCG@10 ~0.045 (never inflated by row order!)
-    const_res = evaluate_slice_with_bootstrap_ci(y, np.full_like(y, 0.5), u, k=10, n_bootstrap=20, seed=42)
+    # Without same_user_cand_scores, Recall@10/NDCG@10 return None (never cross-user fallback)
+    no_cand = evaluate_slice_with_bootstrap_ci(y, np.full_like(y, 0.5), u, k=10, n_bootstrap=10, seed=42)
+    assert no_cand["metrics"]["recall@10"] is None and no_cand["metrics"]["ndcg@10"] is None
+
+    # Constant 0.5 same-user candidate predictor: Recall@10 ~0.10, NDCG@10 ~0.045 (never inflated by row order!)
+    const_cands = np.full((len(y), 100), 0.5, dtype=np.float32)
+    const_res = evaluate_slice_with_bootstrap_ci(
+        y, np.full_like(y, 0.5), u, k=10, n_bootstrap=20, seed=42, same_user_cand_scores=const_cands
+    )
     assert const_res["metrics"]["auc"] == 0.5
     assert const_res["metrics"]["recall@10"] < 0.25
     assert const_res["metrics"]["ndcg@10"] < 0.15
 
-    # Reversed predictor: AUC=0.0, Recall@10=0.0, NDCG@10=0.0
-    rev_res = evaluate_slice_with_bootstrap_ci(y, 1.0 - y, u, k=10, n_bootstrap=20, seed=42)
+    # Reversed predictor (pos=0.0 < all 99 same-user negs=1.0): AUC=0.0, Recall@10=0.0, NDCG@10=0.0
+    rev_cands = np.ones((len(y), 100), dtype=np.float32)
+    rev_cands[:, 0] = 0.0
+    rev_res = evaluate_slice_with_bootstrap_ci(
+        y, 1.0 - y, u, k=10, n_bootstrap=20, seed=42, same_user_cand_scores=rev_cands
+    )
     assert rev_res["metrics"]["auc"] == 0.0
     assert rev_res["metrics"]["recall@10"] == 0.0
     assert rev_res["metrics"]["ndcg@10"] == 0.0
@@ -293,12 +304,74 @@ def test_b2_ranking_metrics_tie_breaking_and_strict_gauc() -> None:
     # 1 impression per user: GAUC must be None (never silently fallback to AUC), reversed Recall@10=0.0
     u_single = np.arange(200, dtype=np.int64)
     y_single = np.array([1.0 if i % 2 == 0 else 0.0 for i in range(200)], dtype=np.float32)
-    single_rev = evaluate_slice_with_bootstrap_ci(y_single, 1.0 - y_single, u_single, k=10, n_bootstrap=10, seed=42)
+    single_cands = np.ones((200, 100), dtype=np.float32)
+    single_cands[:, 0] = 0.0
+    single_rev = evaluate_slice_with_bootstrap_ci(
+        y_single, 1.0 - y_single, u_single, k=10, n_bootstrap=10, seed=42, same_user_cand_scores=single_cands
+    )
     assert single_rev["gauc_valid_users"] == 0
     assert single_rev["metrics"]["gauc"] is None
     assert single_rev["ci_95"]["gauc"] is None
     assert single_rev["metrics"]["recall@10"] == 0.0
     assert single_rev["metrics"]["ndcg@10"] == 0.0
+
+
+def test_same_user_candidate_ranking_fixes_cross_user_calibration_bug() -> None:
+    """Verify same-user 1+99 ranking is invariant to per-user score offsets & excludes user-interacted items."""
+    from scripts.run_v22_taobao_mm_scaling import (
+        TaobaoMMCTRModel,
+        evaluate_slice_with_bootstrap_ci,
+        predict_same_user_candidate_scores,
+        sample_same_user_negatives,
+    )
+
+    ds = generate_synthetic_taobao_mm_smoke(num_items=300, num_users=40, num_train=600, num_test=240, seed=23)
+    pos_idx, neg_mat = sample_same_user_negatives(ds, num_neg_sample=99, seed=23)
+    assert neg_mat.shape == (len(pos_idx), 99)
+    for p_i, r_idx in enumerate(pos_idx.tolist()):
+        u = int(ds.test_user_ids[r_idx])
+        negs = set(neg_mat[p_i].tolist())
+        assert len(negs) == 99 and min(negs) >= 1 and max(negs) <= ds.num_items
+        assert int(ds.test_item_ids[r_idx]) not in negs
+        assert len(negs & set(ds.test_hist_items[r_idx][ds.test_hist_items[r_idx] > 0].tolist())) == 0
+        u_tr_pos = set(ds.train_item_ids[(ds.train_user_ids == u) & (ds.train_labels > 0.5)].tolist())
+        u_te_pos = set(ds.test_item_ids[(ds.test_user_ids == u) & (ds.test_labels > 0.5)].tolist())
+        assert len(negs & (u_tr_pos | u_te_pos)) == 0
+
+    model = TaobaoMMCTRModel(
+        "multimodal_dense_baseline", num_items=ds.num_items, d_model=16, item_embeddings=ds.item_embeddings
+    ).eval()
+    cands_full = predict_same_user_candidate_scores(model, ds, pos_idx, neg_mat, torch.device("cpu"), batch_size=64)
+    # Exact equivalence between score_candidates batching and per-candidate forward()
+    r0 = int(pos_idx[0])
+    h0 = torch.from_numpy(ds.test_hist_items[r0 : r0 + 1])
+    with torch.no_grad():
+        assert np.isclose(cands_full[r0, 0], float(model(h0, torch.tensor([ds.test_item_ids[r0]])).item()), atol=1e-5)
+        assert np.isclose(cands_full[r0, 7], float(model(h0, torch.tensor([neg_mat[0, 6]])).item()), atol=1e-5)
+
+    # Per-user large calibration shift (+50 * user_id in float64) keeps same-user Recall@10/NDCG@10 exact
+    y_prob = 1.0 / (1.0 + np.exp(-np.clip(cands_full[:, 0], -20, 20)))
+    cands_f64 = cands_full.astype(np.float64)
+    base_res = evaluate_slice_with_bootstrap_ci(
+        ds.test_labels, y_prob, ds.test_user_ids, k=10, n_bootstrap=10, seed=7, same_user_cand_scores=cands_f64
+    )
+    shifted_cands = cands_f64 + (ds.test_user_ids[:, None].astype(np.float64) * 50.0)
+    shift_res = evaluate_slice_with_bootstrap_ci(
+        ds.test_labels, y_prob, ds.test_user_ids, k=10, n_bootstrap=10, seed=7, same_user_cand_scores=shifted_cands
+    )
+    assert base_res["metrics"]["recall@10"] == shift_res["metrics"]["recall@10"]
+    assert base_res["metrics"]["ndcg@10"] == shift_res["metrics"]["ndcg@10"]
+
+    # Explicit cross-user calibration trap: User A ranks pos LAST (0.88 < 0.95), User B ranks pos FIRST (0.15 > 0.05)
+    cands_ab = np.vstack([np.r_[0.88, np.full(99, 0.95)], np.r_[0.15, np.full(99, 0.05)]])
+    res_a = evaluate_slice_with_bootstrap_ci(
+        np.array([1.0]), np.array([0.88]), np.array([10]), k=10, n_bootstrap=1, seed=1, same_user_cand_scores=cands_ab[:1]
+    )
+    res_b = evaluate_slice_with_bootstrap_ci(
+        np.array([1.0]), np.array([0.15]), np.array([20]), k=10, n_bootstrap=1, seed=1, same_user_cand_scores=cands_ab[1:]
+    )
+    assert res_a["metrics"]["recall@10"] == 0.0 and res_b["metrics"]["recall@10"] == 1.0
+    assert res_a["metrics"]["ndcg@10"] == 0.0 and res_b["metrics"]["ndcg@10"] == 1.0
 
 
 def test_b3_zero_shot_cold_excludes_train_history_items() -> None:

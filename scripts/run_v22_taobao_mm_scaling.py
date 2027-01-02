@@ -325,6 +325,123 @@ class TaobaoMMCTRModel(nn.Module):
         feat = torch.cat([t_emb, h_mean, h_attn, t_emb * h_attn, t_emb - h_attn], dim=-1)
         return self.mlp(feat).squeeze(-1)
 
+    def score_candidates(self, hist_items: torch.Tensor, candidate_items: torch.Tensor) -> torch.Tensor:
+        """Score C candidates [i_pos, i_neg_1..M] per user under identical history context (B, L)."""
+        h_emb = self.encode_items(hist_items)  # (B, L, D)
+        t_emb = self.encode_items(candidate_items)  # (B, C, D)
+        valid = (hist_items > 0)  # (B, L)
+        valid_f = valid.unsqueeze(-1).to(h_emb.dtype)
+        denom = valid_f.sum(dim=1).clamp_min(1.0)
+        h_mean = ((h_emb * valid_f).sum(dim=1) / denom).unsqueeze(1).expand(-1, candidate_items.size(1), -1)
+
+        scores = torch.bmm(t_emb, h_emb.transpose(1, 2)) * self.attn_scale  # (B, C, L)
+        scores = scores.masked_fill(~valid.unsqueeze(1), -1e4)
+        attn_w = torch.softmax(scores, dim=-1) * valid.unsqueeze(1).to(scores.dtype)
+        attn_w = attn_w / attn_w.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+        h_attn = torch.bmm(attn_w, h_emb)  # (B, C, D)
+
+        feat = torch.cat([t_emb, h_mean, h_attn, t_emb * h_attn, t_emb - h_attn], dim=-1)
+        return self.mlp(feat).squeeze(-1)
+
+
+def sample_same_user_negatives(
+    dataset: TaobaoMMDataset,
+    num_neg_sample: int = 99,
+    seed: int = 42,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Sample M=99 uninteracted catalog items per positive test row for same-user candidate ranking."""
+    pos_test_idx = np.nonzero(dataset.test_labels > 0.5)[0].astype(np.int64)
+    n_pos = int(len(pos_test_idx))
+    num_items = int(dataset.num_items)
+    m_neg = min(int(num_neg_sample), max(1, num_items - 1))
+    if n_pos == 0 or num_items <= 1:
+        return pos_test_idx, np.zeros((n_pos, 0), dtype=np.int64)
+
+    pos_users = {int(u) for u in dataset.test_user_ids[pos_test_idx].tolist()}
+    user_interacted: Dict[int, set[int]] = {u: set() for u in pos_users}
+    for u_arr, i_arr, y_arr, h_mat in (
+        (dataset.train_user_ids, dataset.train_item_ids, dataset.train_labels, dataset.train_hist_items),
+        (dataset.test_user_ids, dataset.test_item_ids, dataset.test_labels, dataset.test_hist_items),
+    ):
+        for r_idx, u_raw in enumerate(u_arr.tolist()):
+            u = int(u_raw)
+            if u not in user_interacted:
+                continue
+            if float(y_arr[r_idx]) > 0.5 and int(i_arr[r_idx]) > 0:
+                user_interacted[u].add(int(i_arr[r_idx]))
+            nz_h = h_mat[r_idx][h_mat[r_idx] > 0]
+            if nz_h.size > 0:
+                user_interacted[u].update(int(x) for x in nz_h.tolist())
+
+    rng = np.random.default_rng(int(seed) + 17)
+    neg_mat = np.empty((n_pos, m_neg), dtype=np.int64)
+    pre_draws = rng.integers(1, num_items + 1, size=(n_pos, m_neg + 48), dtype=np.int64)
+    all_items: Optional[np.ndarray] = None
+    for p_i, row_idx in enumerate(pos_test_idx.tolist()):
+        u = int(dataset.test_user_ids[row_idx])
+        i_pos = int(dataset.test_item_ids[row_idx])
+        forbid = user_interacted[u] | {i_pos}
+        if num_items - len(forbid) >= m_neg * 2:
+            chosen: List[int] = []
+            seen: set[int] = set()
+            for cand in pre_draws[p_i].tolist():
+                c_id = int(cand)
+                if c_id not in forbid and c_id not in seen:
+                    seen.add(c_id)
+                    chosen.append(c_id)
+                    if len(chosen) == m_neg:
+                        break
+            while len(chosen) < m_neg:
+                c_id = int(rng.integers(1, num_items + 1))
+                if c_id not in forbid and c_id not in seen:
+                    seen.add(c_id)
+                    chosen.append(c_id)
+            neg_mat[p_i] = chosen
+        else:
+            if all_items is None:
+                all_items = np.arange(1, num_items + 1, dtype=np.int64)
+            forbid_arr = np.fromiter(forbid, dtype=np.int64, count=len(forbid))
+            avail = np.setdiff1d(all_items, forbid_arr, assume_unique=False)
+            if avail.size == 0:
+                avail = all_items[all_items != i_pos]
+            neg_mat[p_i] = rng.choice(avail, size=m_neg, replace=(avail.size < m_neg))
+    return pos_test_idx, neg_mat
+
+
+def predict_same_user_candidate_scores(
+    model: TaobaoMMCTRModel,
+    dataset: TaobaoMMDataset,
+    pos_test_idx: np.ndarray,
+    neg_item_ids: np.ndarray,
+    device: torch.device,
+    batch_size: int = 512,
+) -> np.ndarray:
+    """Score [i_pos, i_neg_1..M] for each positive test row under its own user history context."""
+    n_test = int(len(dataset.test_labels))
+    m_neg = int(neg_item_ids.shape[1]) if neg_item_ids.ndim == 2 else 0
+    cand_scores = np.zeros((n_test, 1 + m_neg), dtype=np.float32)
+    if len(pos_test_idx) == 0 or m_neg == 0:
+        return cand_scores
+
+    pos_hists = dataset.test_hist_items[pos_test_idx]
+    pos_items = dataset.test_item_ids[pos_test_idx][:, None]
+    all_cands = np.concatenate([pos_items, neg_item_ids], axis=1)
+    use_cuda = device.type == "cuda"
+    eff_bs = max(16, int(batch_size) // 2)
+
+    model.eval()
+    chunks: List[np.ndarray] = []
+    with torch.no_grad():
+        for start in range(0, len(pos_test_idx), eff_bs):
+            end = min(len(pos_test_idx), start + eff_bs)
+            bh = torch.from_numpy(pos_hists[start:end]).to(device, non_blocking=use_cuda)
+            bc = torch.from_numpy(all_cands[start:end]).to(device, non_blocking=use_cuda)
+            with amp_autocast_context(device, allow_fp16=True):
+                logits = model.score_candidates(bh, bc).float().cpu().numpy()
+            chunks.append(logits)
+    cand_scores[pos_test_idx] = np.concatenate(chunks, axis=0)
+    return cand_scores
+
 
 def train_and_predict_ctr_arm(
     arm: str,
@@ -339,6 +456,8 @@ def train_and_predict_ctr_arm(
     lr: float = 2e-3,
     seed: int = 42,
     state_dict_out: Optional[Dict[str, np.ndarray]] = None,
+    ranking_candidates: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+    cand_scores_out: Optional[Dict[str, np.ndarray]] = None,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Train one CTR arm with T4-safe FP16 AMP and return test click probabilities + metadata."""
     set_seed(seed)
@@ -403,6 +522,16 @@ def train_and_predict_ctr_arm(
     if state_dict_out is not None:
         for k_name, param in model.named_parameters():
             state_dict_out[k_name] = param.detach().cpu().numpy().copy()
+    if ranking_candidates is not None and cand_scores_out is not None:
+        pos_idx_r, neg_ids_r = ranking_candidates
+        cand_scores_out["cand_scores"] = predict_same_user_candidate_scores(
+            model=model,
+            dataset=dataset,
+            pos_test_idx=pos_idx_r,
+            neg_item_ids=neg_ids_r,
+            device=device,
+            batch_size=int(batch_size),
+        )
     trainable_params = int(sum(p.numel() for p in model.parameters() if p.requires_grad))
     info = {
         "arm": arm,
@@ -418,14 +547,15 @@ def _eval_per_user_stats(
     y_prob: np.ndarray,
     user_ids: np.ndarray,
     k: int = 10,
-    num_neg_sample: int = 99,
     seed: int = 42,
+    same_user_cand_scores: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """Compute exact point metrics + per-user sufficient stats for fast vectorized Bootstrap (B2+W1).
 
     - GAUC: strictly weighted over users with 0 < n_pos < cnt; returns None (never falls back to AUC) when 0 valid users.
-    - Recall@K / NDCG@K: evaluated per positive against a fixed shared negative pool (M=99 negs + 1 pos = 100 candidates)
-      with strict deterministic random tie-breaking so constant 0.5 gets ~K/(M+1) and reversed gets 0.0.
+    - Recall@K / NDCG@K: strictly same-user candidate ranking over [i_pos, i_neg_1..M] scored under the same user's
+      history context (never cross-user negative scores), with deterministic random tie-breaking; returns None if
+      same_user_cand_scores is not provided.
     """
     n = int(len(y_true))
     if n == 0:
@@ -474,35 +604,46 @@ def _eval_per_user_stats(
     gauc_den = float(u_gauc_w.sum())
     gauc: Optional[float] = float(u_gauc_num.sum() / gauc_den) if gauc_valid_users > 0 and gauc_den > 0.0 else None
 
-    # B2: Sampled ranking Recall@K & NDCG@K against shared fixed negative pool with random tie-breaking
+    # Same-user candidate ranking Recall@K & NDCG@K (never cross-user negative draws)
     pos_idx = np.nonzero(y_bin > 0.5)[0]
-    neg_idx = np.nonzero(y_bin <= 0.5)[0]
     u_hit_sum = np.zeros(n_u, dtype=np.float64)
     u_ndcg_sum = np.zeros(n_u, dtype=np.float64)
     u_pos_cnt = np.zeros(n_u, dtype=np.float64)
+    recall_k: Optional[float]
+    ndcg_k: Optional[float]
 
-    if len(pos_idx) > 0 and len(neg_idx) > 0:
-        rng = np.random.default_rng(int(seed) + 17)
-        m_neg = min(int(num_neg_sample), len(neg_idx))
-        # Deterministic shared negative matrix (N_pos, m_neg) identical across all 3 arms
-        neg_draws = rng.integers(0, len(neg_idx), size=(len(pos_idx), m_neg))
-        neg_scores = p_clip[neg_idx[neg_draws]]  # (N_pos, m_neg)
-        pos_scores = p_clip[pos_idx][:, None]  # (N_pos, 1)
-        # Random tie-breaking: strictly greater + half-expected/random tie count
-        strictly_higher = (neg_scores > pos_scores).sum(axis=1)
-        tied = (neg_scores == pos_scores)
-        tie_wins = (tied & (rng.random(size=tied.shape) < 0.5)).sum(axis=1)
-        ranks = strictly_higher + tie_wins  # 0-indexed rank among (1 + m_neg) candidates
-        hits = (ranks < int(k)).astype(np.float64)
-        ndcgs = np.where(ranks < int(k), 1.0 / np.log2(ranks.astype(np.float64) + 2.0), 0.0)
-        pos_g = u_group_of_sample[pos_idx]
-        np.add.at(u_hit_sum, pos_g, hits)
-        np.add.at(u_ndcg_sum, pos_g, ndcgs)
-        np.add.at(u_pos_cnt, pos_g, 1.0)
-        recall_k = float(hits.mean())
-        ndcg_k = float(ndcgs.mean())
+    if same_user_cand_scores is None:
+        recall_k, ndcg_k = None, None
     else:
-        recall_k, ndcg_k = 0.0, 0.0
+        cand_arr = np.asarray(same_user_cand_scores, dtype=np.float64)
+        if cand_arr.ndim != 2 or cand_arr.shape[1] < 2:
+            raise ValueError(f"Expected same_user_cand_scores shape (N, 1+M) with M>=1, got {cand_arr.shape}")
+        if cand_arr.shape[0] == n:
+            pos_cands = cand_arr[pos_idx]
+        elif cand_arr.shape[0] == len(pos_idx):
+            pos_cands = cand_arr
+        else:
+            raise ValueError(
+                f"same_user_cand_scores row count {cand_arr.shape[0]} matches neither slice len {n} nor pos len {len(pos_idx)}"
+            )
+        if len(pos_idx) > 0:
+            rng = np.random.default_rng(int(seed) + 17)
+            pos_scores = pos_cands[:, :1]  # (N_pos, 1) score(u, hist_u, i_pos)
+            neg_scores = pos_cands[:, 1:]  # (N_pos, M) score(u, hist_u, i_neg_1..M) for SAME user u
+            strictly_higher = (neg_scores > pos_scores).sum(axis=1)
+            tied = (neg_scores == pos_scores)
+            tie_wins = (tied & (rng.random(size=tied.shape) < 0.5)).sum(axis=1)
+            ranks = strictly_higher + tie_wins
+            hits = (ranks < int(k)).astype(np.float64)
+            ndcgs = np.where(ranks < int(k), 1.0 / np.log2(ranks.astype(np.float64) + 2.0), 0.0)
+            pos_g = u_group_of_sample[pos_idx]
+            np.add.at(u_hit_sum, pos_g, hits)
+            np.add.at(u_ndcg_sum, pos_g, ndcgs)
+            np.add.at(u_pos_cnt, pos_g, 1.0)
+            recall_k = float(hits.mean())
+            ndcg_k = float(ndcgs.mean())
+        else:
+            recall_k, ndcg_k = 0.0, 0.0
 
     return {
         "point": {"auc": auc, "logloss": ll, "gauc": gauc, f"recall@{k}": recall_k, f"ndcg@{k}": ndcg_k},
@@ -520,9 +661,12 @@ def _compute_point_metrics(
     user_ids: np.ndarray,
     k: int = 10,
     seed: int = 42,
+    same_user_cand_scores: Optional[np.ndarray] = None,
 ) -> Dict[str, Optional[float]]:
-    """Compute CTR AUC, LogLoss, strict GAUC, and tie-broken Recall@K / NDCG@K."""
-    return _eval_per_user_stats(y_true, y_prob, user_ids, k=k, seed=seed)["point"]
+    """Compute CTR AUC, LogLoss, strict GAUC, and same-user tie-broken Recall@K / NDCG@K."""
+    return _eval_per_user_stats(
+        y_true, y_prob, user_ids, k=k, seed=seed, same_user_cand_scores=same_user_cand_scores
+    )["point"]
 
 
 def _histogram_weighted_auc(
@@ -551,9 +695,12 @@ def evaluate_slice_with_bootstrap_ci(
     k: int = 10,
     n_bootstrap: int = 100,
     seed: int = 42,
+    same_user_cand_scores: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """Evaluate a test slice with exact point estimates & fast vectorized user-cluster Bootstrap CI (W1)."""
-    st = _eval_per_user_stats(y_true, y_prob, user_ids, k=k, seed=seed)
+    st = _eval_per_user_stats(
+        y_true, y_prob, user_ids, k=k, seed=seed, same_user_cand_scores=same_user_cand_scores
+    )
     point = st["point"]
     n = int(st["num_samples"])
     n_u = int(st["num_users"])
@@ -592,8 +739,10 @@ def evaluate_slice_with_bootstrap_ci(
 
     # Vectorized LogLoss, GAUC, Recall@K, NDCG@K across all n_b resamples in milliseconds
     ll_boot = (w_mat @ u_ll_sum) / np.maximum(w_mat @ u_cnt, 1e-9)
-    rec_boot = (w_mat @ u_hit_sum) / np.maximum(w_mat @ u_pos_cnt, 1e-9)
-    ndcg_boot = (w_mat @ u_ndcg_sum) / np.maximum(w_mat @ u_pos_cnt, 1e-9)
+    pos_den_b = w_mat @ u_pos_cnt
+    valid_pos_b = pos_den_b > 0.0
+    rec_boot = (w_mat[valid_pos_b] @ u_hit_sum) / pos_den_b[valid_pos_b] if np.any(valid_pos_b) else np.empty(0)
+    ndcg_boot = (w_mat[valid_pos_b] @ u_ndcg_sum) / pos_den_b[valid_pos_b] if np.any(valid_pos_b) else np.empty(0)
 
     gauc_den_b = w_mat @ u_gauc_w
     valid_gauc_b = gauc_den_b > 0.0
@@ -612,8 +761,8 @@ def evaluate_slice_with_bootstrap_ci(
         "auc": _ci_arr(auc_boot),
         "logloss": _ci_arr(ll_boot),
         "gauc": _ci_arr(gauc_boot) if point["gauc"] is not None else None,
-        f"recall@{k}": _ci_arr(rec_boot),
-        f"ndcg@{k}": _ci_arr(ndcg_boot),
+        f"recall@{k}": _ci_arr(rec_boot) if point[f"recall@{k}"] is not None else None,
+        f"ndcg@{k}": _ci_arr(ndcg_boot) if point[f"ndcg@{k}"] is not None else None,
     }
     return {
         "num_samples": n, "num_users": n_u, "gauc_valid_users": gauc_valid,
@@ -624,14 +773,18 @@ def evaluate_slice_with_bootstrap_ci(
 def evaluate_all_slices(
     dataset: TaobaoMMDataset,
     y_prob: np.ndarray,
+    same_user_cand_scores: np.ndarray,
     k: int = 10,
     n_bootstrap: int = 100,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """Evaluate predictions on All-Test, Warm, Long-Tail, and Zero-Shot Cold slices."""
+    """Evaluate predictions on All-Test, Warm, Long-Tail, and Zero-Shot Cold slices using same-user candidates."""
+    if same_user_cand_scores is None or len(same_user_cand_scores) != len(dataset.test_labels):
+        raise ValueError("evaluate_all_slices requires full-test same_user_cand_scores aligned to dataset.test_labels")
     out: Dict[str, Any] = {}
     out["all_test"] = evaluate_slice_with_bootstrap_ci(
-        dataset.test_labels, y_prob, dataset.test_user_ids, k=k, n_bootstrap=n_bootstrap, seed=seed
+        dataset.test_labels, y_prob, dataset.test_user_ids,
+        k=k, n_bootstrap=n_bootstrap, seed=seed, same_user_cand_scores=same_user_cand_scores,
     )
     for slice_id in (SLICE_WARM, SLICE_LONG_TAIL, SLICE_ZERO_SHOT_COLD):
         name = SLICE_NAMES[slice_id]
@@ -643,6 +796,7 @@ def evaluate_all_slices(
             k=k,
             n_bootstrap=n_bootstrap,
             seed=seed + int(slice_id) + 1,
+            same_user_cand_scores=same_user_cand_scores[mask],
         )
     return out
 
@@ -759,8 +913,10 @@ def run_v22_benchmark(args: argparse.Namespace) -> Dict[str, Any]:
             f"{rq_stats['max_collision_rate_gate']:.2%}. Aborting before downstream CTR training."
         )
 
+    ranking_cands = sample_same_user_negatives(dataset, num_neg_sample=99, seed=int(args.seed))
     arms_out: Dict[str, Any] = {}
     for arm_name in ("random_id_baseline", "multimodal_dense_baseline", "semantic_4l_sinkhorn_sid"):
+        cand_out: Dict[str, np.ndarray] = {}
         y_prob, train_info = train_and_predict_ctr_arm(
             arm=arm_name,
             dataset=dataset,
@@ -773,9 +929,16 @@ def run_v22_benchmark(args: argparse.Namespace) -> Dict[str, Any]:
             batch_size=int(args.batch_size),
             lr=float(args.lr),
             seed=int(args.seed),
+            ranking_candidates=ranking_cands,
+            cand_scores_out=cand_out,
         )
         slices = evaluate_all_slices(
-            dataset, y_prob, k=10, n_bootstrap=int(args.n_bootstrap), seed=int(args.seed)
+            dataset,
+            y_prob,
+            same_user_cand_scores=cand_out["cand_scores"],
+            k=10,
+            n_bootstrap=int(args.n_bootstrap),
+            seed=int(args.seed),
         )
         arms_out[arm_name] = {"train": train_info, "slices": slices}
 
@@ -794,6 +957,7 @@ def run_v22_benchmark(args: argparse.Namespace) -> Dict[str, Any]:
 
     summary = {
         "version": "v2.2-taobao-mm-scaling",
+        "ranking_protocol": "same_user_1pos_99uninteracted_catalog_neg",
         "device_perf": perf,
         "dataset": dataset.metadata,
         "embedding_compression": comp,
